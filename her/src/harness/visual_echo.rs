@@ -1,11 +1,73 @@
 //! Keep automatic visual input out of replies, reasoning and tool calls.
 use serde_json::Value;
 use std::cell::LazyCell;
-use std::collections::HashSet;
+use std::collections::{hash_map::RandomState, HashSet};
+use std::hash::BuildHasher;
+use tokio::sync::SemaphorePermit;
 
 const BLOCK: usize = 64;
 
-pub(super) fn refuses<'a>(raw: &Value, submitted: impl Iterator<Item = &'a str>) -> bool {
+/// Evicted submissions no longer need a full URI. Keep one private,
+/// process-random fingerprint per aligned block, accepting only misses.
+/// Never evict a submitted original if retaining its proof would fail.
+#[derive(Default)]
+pub(super) struct Retired {
+    hasher: RandomState,
+    sources: Vec<Index>,
+    bytes: usize,
+}
+
+struct Index {
+    blocks: Box<[u64]>,
+    short: Box<[u8]>,
+    _space: SemaphorePermit<'static>,
+}
+
+impl Retired {
+    pub(super) fn remember(&mut self, uri: &str, limit: usize) -> bool {
+        let Some((_, data)) = uri.split_once(',') else {
+            return false;
+        };
+        let blocks = data.as_bytes().as_chunks::<BLOCK>().0;
+        let short = if blocks.is_empty() {
+            data.as_bytes()
+        } else {
+            &[]
+        };
+        let bytes = blocks.len() * size_of::<u64>() + short.len() + size_of::<Index>();
+        if self.bytes + bytes > limit {
+            return false;
+        }
+        let Some(space) = crate::media::visual::reserve_encoded(bytes) else {
+            return false;
+        };
+        let mut blocks = blocks
+            .iter()
+            .map(|v| self.hasher.hash_one(v))
+            .collect::<Vec<_>>();
+        blocks.sort_unstable();
+        self.sources.push(Index {
+            blocks: blocks.into_boxed_slice(),
+            short: short.into(),
+            _space: space,
+        });
+        self.bytes += bytes;
+        true
+    }
+
+    fn contains(&self, window: &[u8; BLOCK]) -> bool {
+        let hash = self.hasher.hash_one(window);
+        self.sources
+            .iter()
+            .any(|s| s.blocks.binary_search(&hash).is_ok())
+    }
+}
+
+pub(super) fn refuses<'a>(
+    raw: &Value,
+    submitted: impl Iterator<Item = &'a str>,
+    retired: Option<&'a Retired>,
+) -> bool {
     let mut originals = Vec::new();
     let mut short = Vec::new();
     for uri in submitted {
@@ -18,7 +80,17 @@ pub(super) fn refuses<'a>(raw: &Value, submitted: impl Iterator<Item = &'a str>)
             originals.push(data.as_bytes().as_chunks::<BLOCK>().0);
         }
     }
-    if originals.is_empty() && short.is_empty() {
+    let retired = retired.filter(|r| !r.sources.is_empty());
+    if let Some(retired) = retired {
+        short.extend(
+            retired
+                .sources
+                .iter()
+                .map(|s| s.short.as_ref())
+                .filter(|s| !s.is_empty()),
+        );
+    }
+    if originals.is_empty() && short.is_empty() && retired.is_none() {
         return false;
     }
 
@@ -43,7 +115,8 @@ pub(super) fn refuses<'a>(raw: &Value, submitted: impl Iterator<Item = &'a str>)
             }
             window[used] = byte;
             used += 1;
-            if (used == BLOCK && blocks.contains(&window))
+            if (used == BLOCK
+                && (blocks.contains(&window) || retired.is_some_and(|r| r.contains(&window))))
                 || short.iter().any(|data| window[..used].ends_with(data))
             {
                 return true;

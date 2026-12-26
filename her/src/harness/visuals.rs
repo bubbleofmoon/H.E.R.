@@ -37,8 +37,9 @@ pub(super) struct Wake {
     opening: Option<wake::Inbox>,
     guard: Arc<wake::Guard>,
     pub batch: Batch,
+    pub retired: super::visual_echo::Retired,
     ordinal: usize,
-    pending: Vec<Pending>,
+    candidates: Vec<Row>,
     rows: Vec<Row>,
 }
 
@@ -112,46 +113,12 @@ impl Wake {
             opening,
             inbox: grant.channel.clone(),
             batch: Batch::new(grant.permission.clone(), Some(guard.clone())),
+            retired: Default::default(),
             guard,
             ordinal: 0,
-            pending: Vec::new(),
+            candidates: Vec::new(),
             rows: Vec::new(),
         })
-    }
-
-    fn offer(
-        &mut self,
-        receipt: wake::Receipt,
-        shown: &Value,
-        required: u16,
-        call: Option<Arc<Call>>,
-        request: &TurnRequest,
-    ) {
-        if receipt.row != *shown {
-            return;
-        }
-        let Some(sources) = receipt.sources(
-            &self.batch.permission,
-            &request.generation,
-            &self.guard,
-            required,
-        ) else {
-            return;
-        };
-        let Some(seq) = shown["seq"].as_i64() else {
-            return;
-        };
-        self.pending.push(Pending {
-            row: Row {
-                seq,
-                shown: shown.clone(),
-                required,
-                call,
-                start: 0,
-                count: sources.len(),
-            },
-            sources,
-        });
     }
 
     /// Called on a handler result before credential stripping. Preparation can
@@ -202,8 +169,15 @@ impl Wake {
             let Some(seq) = shown["seq"].as_i64() else {
                 continue;
             };
-            if let Some(receipt) = self.inbox.take(seq) {
-                self.offer(receipt, shown, required, Some(call.clone()), request);
+            if self.inbox.matches(seq, shown) {
+                self.candidates.push(Row {
+                    seq,
+                    shown: shown.clone(),
+                    required,
+                    call: Some(call.clone()),
+                    start: 0,
+                    count: 0,
+                });
             }
         }
     }
@@ -233,6 +207,62 @@ impl Wake {
         visible
     }
 
+    /// The previous delivery and the new candidates can overlap only while
+    /// preparing a step. Prefer the actual fitting items. If a submitted
+    /// source cannot be archived, decline new data before losing echo proof.
+    pub(super) fn trim(
+        &mut self,
+        base: &Request,
+        destination: &Destination<'_>,
+        view: &Value,
+        preserve: bool,
+    ) {
+        let limit = self.batch.body_limit();
+        let mut excess = self
+            .batch
+            .items
+            .iter()
+            .map(|item| item.uri.len())
+            .sum::<usize>()
+            .saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        let keep = draft(
+            base,
+            destination,
+            destination.capacity,
+            Some(&self.batch),
+            view,
+            Some(self),
+            preserve,
+        )
+        .map(|draft| draft.selected)
+        .unwrap_or_default();
+        let mut index = 0;
+        self.batch.items.retain(|item| {
+            let selected = keep.contains(&index);
+            index += 1;
+            if excess == 0
+                || selected
+                || (item.submitted() && !self.retired.remember(&item.uri, limit))
+            {
+                return true;
+            }
+            excess = excess.saturating_sub(item.uri.len());
+            false
+        });
+        if excess > 0 {
+            self.batch.items.retain(|item| {
+                if excess == 0 || item.submitted() {
+                    return true;
+                }
+                excess = excess.saturating_sub(item.uri.len());
+                false
+            });
+        }
+    }
+
     pub(super) fn scope(&self) -> u16 {
         self.guard.mask()
     }
@@ -254,20 +284,49 @@ impl Wake {
         let Some(view) = View::new(base) else {
             return false;
         };
-        if let Some(mut inbox) = self.opening.take() {
+        let mut opening = self.opening.take();
+        if opening.is_some() {
             for shown in &view.opening {
                 let Some(seq) = shown["seq"].as_i64() else {
                     continue;
                 };
-                if let Some(receipt) = inbox.take(seq).or_else(|| self.inbox.take(seq)) {
-                    self.offer(receipt, shown, INLINE | UNREAD, None, request);
+                if shown["textTruncated"] != true {
+                    self.candidates.push(Row {
+                        seq,
+                        shown: shown.clone(),
+                        required: INLINE | UNREAD,
+                        call: None,
+                        start: 0,
+                        count: 0,
+                    });
                 }
             }
         }
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.retain(|entry| {
-            self.guard.allows(entry.row.required) && view.position(&entry.row).is_some()
-        });
+        // The first complete, authorized delivery consumes the receipt. A
+        // clipped preview may be followed by another read in the same group.
+        let mut pending = Vec::new();
+        for mut row in std::mem::take(&mut self.candidates) {
+            if !self.guard.allows(row.required) || view.position(&row).is_none() {
+                continue;
+            }
+            let receipt = opening
+                .as_mut()
+                .and_then(|queue| queue.take(row.seq))
+                .or_else(|| self.inbox.take(row.seq));
+            let Some(receipt) = receipt.filter(|r| r.row == row.shown) else {
+                continue;
+            };
+            let Some(sources) = receipt.sources(
+                &self.batch.permission,
+                &request.generation,
+                &self.guard,
+                row.required,
+            ) else {
+                continue;
+            };
+            row.count = sources.len();
+            pending.push(Pending { row, sources });
+        }
         if pending.is_empty() {
             return false;
         }
@@ -329,6 +388,7 @@ impl Wake {
             .await
             .is_err()
         {
+            self.batch.revoke();
             crate::safe_eprintln!("[media] visual preparation worker stopped");
         }
         true
@@ -402,6 +462,18 @@ pub(super) struct Wire {
     pub payload: Value,
     pub size: Size,
     pub selected: Vec<usize>,
+    pub space: tokio::sync::SemaphorePermit<'static>,
+}
+
+enum Part {
+    Label(Value),
+    Original(usize),
+}
+
+struct Draft {
+    size: Size,
+    selected: Vec<usize>,
+    blocks: BTreeMap<usize, Vec<Part>>,
 }
 
 // Count the JSON framing exactly. Local inline data URIs are ASCII and contain
@@ -505,7 +577,7 @@ fn omitted(batch: &Batch, selected: &[usize]) -> String {
     format!("（附件{}重复、不可用或超出请求限制）", ranges.join("、"))
 }
 
-pub(super) fn fit(
+fn draft(
     base: &Request,
     destination: &Destination<'_>,
     capacity: u64,
@@ -513,7 +585,7 @@ pub(super) fn fit(
     view: &Value,
     wake: Option<&Wake>,
     preserve_base: bool,
-) -> Option<Wire> {
+) -> Option<Draft> {
     let visible = if let Some(wake) = wake {
         batch?;
         let slots = wake.visible(base);
@@ -632,11 +704,11 @@ pub(super) fn fit(
     } else {
         suffixes.iter().position(|s| fits(s, added))?
     };
-    let mut blocks: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+    let mut blocks: BTreeMap<usize, Vec<Part>> = BTreeMap::new();
     for (&i, (after, caption)) in selected.iter().zip(parts).rev() {
         let block = blocks.entry(after).or_default();
-        block.push(caption);
-        block.push(media_part(items[i].kind, &items[i].uri));
+        block.push(Part::Label(caption));
+        block.push(Part::Original(i));
     }
     let mut missing: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     if let Some(slots) = visible {
@@ -672,7 +744,10 @@ pub(super) fn fit(
             with_notice.append(&candidate);
             if fits(&suffixes[dropped], with_notice) {
                 added = with_notice;
-                blocks.entry(after).or_default().push(candidate);
+                blocks
+                    .entry(after)
+                    .or_default()
+                    .push(Part::Label(candidate));
                 break;
             }
         }
@@ -681,9 +756,47 @@ pub(super) fn fit(
         return None;
     }
     let size = suffixes[dropped].size(added, base.size.omitted_rounds + dropped);
+    Some(Draft {
+        size,
+        selected,
+        blocks,
+    })
+}
+
+pub(super) fn fit(
+    base: &Request,
+    destination: &Destination<'_>,
+    capacity: u64,
+    batch: Option<&Batch>,
+    view: &Value,
+    wake: Option<&Wake>,
+    preserve_base: bool,
+) -> Option<Wire> {
+    let Draft {
+        size,
+        selected,
+        blocks,
+    } = draft(
+        base,
+        destination,
+        capacity,
+        batch,
+        view,
+        wake,
+        preserve_base,
+    )?;
+    let items = batch.map_or(&[][..], |b| b.items.as_slice());
+    let bytes = selected.iter().map(|&i| items[i].uri.len()).sum();
+    let space = crate::media::visual::reserve_encoded(bytes)?;
+    let dropped = size.omitted_rounds - base.size.omitted_rounds;
+    let user = base.user?;
     let mut payload = base.payload.clone();
     let messages = payload["messages"].as_array_mut()?;
     for (after, block) in blocks.into_iter().rev() {
+        let block = block.into_iter().map(|part| match part {
+            Part::Label(label) => label,
+            Part::Original(i) => media_part(items[i].kind, &items[i].uri),
+        });
         if after == user {
             let content = &mut messages[user]["content"];
             if content.is_string() {
@@ -692,7 +805,7 @@ pub(super) fn fit(
             content.as_array_mut()?.extend(block);
         } else {
             let mut msg = json!({"role":"user"});
-            msg["content"] = Value::Array(block);
+            msg["content"] = Value::Array(block.collect());
             messages.insert(after + 1, msg);
         }
     }
@@ -703,5 +816,6 @@ pub(super) fn fit(
         payload,
         size,
         selected,
+        space,
     })
 }

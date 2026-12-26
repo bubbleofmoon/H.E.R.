@@ -684,6 +684,14 @@ async fn run_visual_wake(rig: &Rig) {
 // This fixture shares its listener with OneBot. Answer independent owner alerts
 // while recording precisely which media a Wake requests.
 async fn wake_model_request(rig: &Rig, files: &mut Vec<Value>) -> (tokio::net::TcpStream, Value) {
+    wake_model_with(rig, files, |_| visual_png()).await
+}
+
+async fn wake_model_with(
+    rig: &Rig,
+    files: &mut Vec<Value>,
+    source: impl Fn(&str) -> String,
+) -> (tokio::net::TcpStream, Value) {
     loop {
         let (mut socket, _) = rig.model.accept().await.unwrap();
         let request = read_body(&mut socket).await;
@@ -692,7 +700,7 @@ async fn wake_model_request(rig: &Rig, files: &mut Vec<Value>) -> (tokio::net::T
         }
         let data = if request["file"].is_string() {
             files.push(request["file"].clone());
-            json!({"base64":visual_png()})
+            json!({"base64":source(request["file"].as_str().unwrap())})
         } else {
             json!({"message_id":1})
         };
@@ -833,11 +841,64 @@ async fn visual_wake_allows_for_duplicate_sources_in_omission_labels() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn visual_read_keeps_group_ranking_and_follows_the_complete_tool_group() {
-    group_read(false).await;
-    group_read(true).await;
+    group_read(GroupRead::Arrive).await;
+    group_read(GroupRead::Correct).await;
 }
 
-async fn group_read(during_admission: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum GroupRead {
+    Arrive,
+    Correct,
+    Pressure,
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_displaces_an_earlier_original_but_rejects_its_wrapped_echo() {
+    group_read(GroupRead::Pressure).await;
+}
+
+fn large_screen(mut seed: u32) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+        ImageEncoder,
+    };
+    let mut pixels = vec![0u8; 1600 * 1400 * 3];
+    for bytes in pixels.chunks_exact_mut(4) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        bytes.copy_from_slice(&seed.to_le_bytes());
+    }
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
+        .write_image(&pixels, 1600, 1400, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let uri = format!("data:image/png;base64,{}", STANDARD.encode(png));
+    assert!((8 * 1024 * 1024..9 * 1024 * 1024).contains(&uri.len()));
+    uri
+}
+
+async fn group_read(case: GroupRead) {
+    let during_admission = case == GroupRead::Correct;
+    let pressure = case == GroupRead::Pressure;
+    // The remaining memory admits a wire copy, an original and one newer
+    // candidate. A completed model request must release its own wire space.
+    let _concurrent = pressure.then(|| crate::media::visual::fixture_load(226));
+    let old = pressure.then(|| large_screen(42));
+    let new = if pressure {
+        large_screen(41)
+    } else {
+        visual_png()
+    };
+    let original = |name: &str| {
+        if name == "first.png" {
+            old.clone().unwrap()
+        } else {
+            new.clone()
+        }
+    };
+
     use crate::media::visual::{wake, Intake};
     use crate::turn_engine::{TurnControl, TurnEngine, TurnPayload};
     let mut rig = rig("visual-read", json!({"model":"qwen4-max"}), None).await;
@@ -859,6 +920,7 @@ async fn group_read(during_admission: bool) {
     let ctx = &rig.context;
     let token = crate::social_state::ensure_or_rotate(ctx, key, false).unwrap();
     let store = crate::memory::open_store(ctx, &rig.cfg).unwrap();
+    let control = TurnControl::default_harness();
     for id in [41, 42] {
         store
             .correct_card_line(
@@ -869,18 +931,40 @@ async fn group_read(during_admission: bool) {
                 Some("owner:console"),
             )
             .unwrap();
-        let row =
+        let mut row =
             json!({"userId":id.to_string(),"sender":"Elm","text":"tea","time":id,"isSelf":false});
-        crate::social_state::record_reserved2_incoming(
-            ctx,
-            &rig.cfg,
-            key,
-            &format!("item-{id}"),
-            row,
-        )
-        .unwrap();
+        let receipt = format!("item-{id}");
+        let grant = if pressure && id == 42 {
+            let (admission, epoch) =
+                crate::social_state::capture_admission_with_epoch(ctx, key, true).unwrap();
+            let intake =
+                Intake::capture(ctx, &rig.cfg, key, receipt.clone(), &admission.mode, true);
+            let event = crate::Event {
+                admission_key: Some(receipt.clone()),
+                message: json!([{"type":"image","data":{"file":"first.png"}}]),
+                ..Default::default()
+            };
+            row["media"] = json!([{"kind":"image","file":"first.png"}]);
+            row["hasMedia"] = json!(true);
+            wake::Grant::bind(&intake, &event, key, &admission, epoch)
+        } else {
+            None
+        };
+        let seq = crate::social_state::record_reserved2_incoming(ctx, &rig.cfg, key, &receipt, row)
+            .unwrap();
+        if let Some(grant) = grant {
+            let mut inbox = wake::Inbox::default();
+            inbox.admit(
+                grant,
+                &ctx.read_social_state().unwrap()["conversations"][key],
+                &receipt,
+                seq,
+                id,
+                &token,
+            );
+            control.receive_wake_visuals(inbox);
+        }
     }
-    let control = TurnControl::default_harness();
     let engine = TurnEngine::new(ctx, &rig.cfg, true)
         .unwrap()
         .with_preview_wake_snapshot();
@@ -982,10 +1066,16 @@ async fn group_read(during_admission: bool) {
     let (finish, done) = tokio::sync::watch::channel(false);
     let peer = async {
         let mut files = vec![];
-        let (mut first, opening) = wake_model_request(&rig, &mut files).await;
+        let (mut first, opening) = wake_model_with(&rig, &mut files, original).await;
         let body = opening.to_string();
         assert!(body.find("orchard 42").unwrap() < body.find("orchard 41").unwrap());
-        assert!(!body.contains("image_url"));
+        if let Some(old) = &old {
+            assert!(body.contains(old));
+        } else {
+            assert!(!body.contains("image_url"));
+        }
+        drop(body);
+        drop(opening);
         if let Some(arrival) = arrival {
             arrival();
         }
@@ -1019,8 +1109,13 @@ async fn group_read(during_admission: bool) {
         first.write_all(response.as_bytes()).await.unwrap();
         let mut done = done;
         let request = tokio::select! {
-            (mut next,request)=wake_model_request(&rig,&mut files)=>{
-                next.write_all(text("[SILENT]").as_bytes()).await.unwrap();
+            (mut next,request)=wake_model_with(&rig,&mut files,original)=>{
+                let reply=if let Some(old)=&old {
+                    let block=&old.split_once(',').unwrap().1[128..192];
+                    assert!(!new.contains(block));
+                    text(&format!("{} \n{}", &block[..28], &block[28..]))
+                } else {text("[SILENT]")};
+                next.write_all(reply.as_bytes()).await.unwrap();
                 Some(request)
             }
             _=done.changed()=>None
@@ -1040,11 +1135,15 @@ async fn group_read(during_admission: bool) {
     .await
     .unwrap();
     server.join().unwrap().unwrap();
-    assert_eq!(
-        files,
-        ["view.png"],
-        "missing same-turn source after a complete unread response"
-    );
+    if pressure {
+        assert_eq!(files, ["first.png", "view.png"]);
+    } else {
+        assert_eq!(
+            files,
+            ["view.png"],
+            "missing same-turn source after a complete unread response"
+        );
+    }
     let (events, more) = store::inspect_events(
         ctx,
         out.turn_id.as_deref().unwrap(),
@@ -1065,7 +1164,21 @@ async fn group_read(during_admission: bool) {
         );
         return;
     }
-    assert!(out.is_completed(), "{out:?}");
+    if pressure {
+        assert!(
+            request.as_ref().unwrap().to_string().contains(&new),
+            "lost newer original under retention pressure"
+        );
+        assert!(
+            !out.is_completed(),
+            "echo of displaced original was accepted"
+        );
+        assert!(!json!(events)
+            .to_string()
+            .contains(&old.as_ref().unwrap().split_once(',').unwrap().1[128..156]));
+    } else {
+        assert!(out.is_completed(), "{out:?}");
+    }
     let request = request.unwrap();
     let start = events
         .iter()
@@ -1091,7 +1204,13 @@ async fn group_read(during_admission: bool) {
     assert_eq!(messages[read + 2]["role"], "user");
     let media = &messages[read + 2]["content"];
     assert_eq!(media[0]["text"], "[seq=3 图片2]");
-    assert_eq!(media[1]["image_url"]["url"], visual_png());
+    assert!(
+        media[1]["image_url"]["url"] == new,
+        "later fitting source must take precedence"
+    );
+    if let Some(old) = &old {
+        assert!(!body.contains(old));
+    }
     assert!(!body.contains("view.png"));
     assert!(!body.contains("seq=4 "));
     assert!(media[2]["text"]
