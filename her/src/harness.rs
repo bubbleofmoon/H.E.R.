@@ -3080,12 +3080,11 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     Ok(ctx.route.input_capacity(fresh, &live, max_tokens))
                 };
             let mut can_refit = true;
-            let mut visuals = self.delivery.visuals.as_deref().filter(|batch| {
-                limits.image_input && ctx.route_idx == 0
-                    && batch.permission.conversation == self.request.conversation
-                    && ctx.route.matches_visual(&batch.permission)
-                    && batch.current(self.context, self.deadline.into_std())
-            });
+            let readable = |view: &Value| {
+                Limits::from_config(view).image_input && (self.delivery.wake_rows.is_none()
+                    || crate::media::visual::wake::readable(view))
+            };
+            let mut visuals = self.delivery.visuals.as_deref();
             let mut offer_visuals = self.delivery.visuals.is_some() || self.delivery.withheld_visual;
             let (attempt, prefix, submitted_material, capture, visual_wire) = loop {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
@@ -3116,6 +3115,13 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(reason) = destination.check(fitted.size, capacity) {
                     return abort(Failure::Failed(reason));
                 }
+                visuals = visuals.filter(|batch| {
+                    let allowed = limits.image_input && ctx.route_idx == 0
+                        && batch.permission.conversation == self.request.conversation
+                        && ctx.route.matches_visual(&batch.permission)
+                        && readable(&cfg) && readable(&projection_view) && readable(&pending);
+                    batch.current(self.context, self.deadline.into_std(), allowed)
+                });
                 let wire = if offer_visuals {
                     visuals::fit(
                         &fitted, &destination, capacity, visuals, &projection_view,
@@ -3198,9 +3204,11 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     {
                         return Err(Failure::Failed("model view changed before submission".into()));
                     }
-                    let withdrawn = wire.is_some() && (destination.check(size, capacity).is_err()
-                        || (self.delivery.wake_rows.is_some() && !crate::media::visual::wake::readable(&fresh))
-                        || visuals.is_some_and(|batch| !batch.current(self.context, view_deadline)));
+                    // A text-only fit or capacity loss cannot hide a withdrawal.
+                    let revoked = visuals.is_some_and(|batch| {
+                        !batch.current(self.context, view_deadline, readable(&fresh))
+                    });
+                    let withdrawn = wire.is_some() && (revoked || destination.check(size, capacity).is_err());
                     Ok((projected, fresh, withdrawn))
                 });
 

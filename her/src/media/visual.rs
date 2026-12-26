@@ -360,15 +360,23 @@ impl Batch {
         self.items.clear();
     }
 
-    pub(crate) fn current(&self, context: &RuntimeContext, deadline: Instant) -> bool {
+    // A denial in any observed snapshot survives later tool steps. Retain
+    // submitted originals so responses still pass through the echo guard.
+    pub(crate) fn current(
+        &self,
+        context: &RuntimeContext,
+        deadline: Instant,
+        allowed: bool,
+    ) -> bool {
         if self.revoked.load(Ordering::Relaxed) {
             return false;
         }
-        let valid = permitted(
-            context,
-            &self.permission,
-            deadline.min(Instant::now() + POLICY_READ),
-        );
+        let valid = allowed
+            && permitted(
+                context,
+                &self.permission,
+                deadline.min(Instant::now() + POLICY_READ),
+            );
         if !valid {
             self.revoked.store(true, Ordering::Relaxed);
         }

@@ -107,7 +107,7 @@ fn omitted(batch: &Batch, selected: &[usize]) -> String {
         }
         first = index + 1;
     }
-    format!("（附件{}不可用或超出请求限制）", ranges.join("、"))
+    format!("（附件{}重复、不可用或超出请求限制）", ranges.join("、"))
 }
 
 pub(super) fn fit(
@@ -239,7 +239,7 @@ pub(super) fn fit(
                 .map(|(_, (seq, number))| format!("seq={seq} 附件{number}"))
                 .collect::<Vec<_>>();
             Some(label(&format!(
-                "（{}不可用或超出请求限制）",
+                "（{}重复、不可用或超出请求限制）",
                 missing.join("、")
             )))
         } else {

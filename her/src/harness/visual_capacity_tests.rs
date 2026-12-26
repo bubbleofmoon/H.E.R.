@@ -623,3 +623,210 @@ async fn visual_video_rechecks_cancellation_and_endpoint_before_length_retry() {
         assert!(!json!(events).to_string().contains(&uri[32..112]));
     }
 }
+
+async fn run_visual_wake(rig: &Rig) {
+    use crate::media::visual::{wake, Intake};
+    use crate::turn_engine::{TurnControl, TurnEngine, TurnPayload};
+    let key = "private:8808";
+    let ctx = &rig.context;
+    let mut cfg = rig.cfg.clone();
+    cfg["allow"] = json!({"private":[8808]});
+    ctx.write_atomic(
+        RuntimeArea::Config,
+        "config.json",
+        cfg.to_string().as_bytes(),
+    )
+    .unwrap();
+    ctx.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"mimic"}"#)
+        .unwrap();
+    let token = crate::social_state::ensure_or_rotate(ctx, key, false).unwrap();
+    let (admission, epoch) =
+        crate::social_state::capture_admission_with_epoch(ctx, key, true).unwrap();
+    let receipt = "screen";
+    let intake = Intake::capture(ctx, &cfg, key, receipt.into(), &admission.mode, true);
+    let event = crate::Event {
+        admission_key: Some(receipt.into()),
+        message: json!([{"type":"image","data":{"file":"screen.png"}}, {"type":"image","data":{"file":"screen.png"}}]),
+        ..Default::default()
+    };
+    let grant = wake::Grant::bind(&intake, &event, key, &admission, epoch).unwrap();
+    let row =
+        json!({"userId":"8808","sender":"Elm","text":"inspect screen","time":1,"isSelf":false});
+    let seq = crate::social_state::record_reserved2_incoming(ctx, &cfg, key, receipt, row).unwrap();
+    let state = ctx.read_social_state().unwrap();
+    let mut inbox = wake::Inbox::default();
+    inbox.admit(grant, &state["conversations"][key], receipt, seq, 1, &token);
+    let control = TurnControl::default_harness();
+    control.receive_wake_visuals(inbox);
+    let result = TurnEngine::new(ctx, &cfg, true)
+        .unwrap()
+        .with_preview_wake_snapshot()
+        .run(crate::turn_engine::TurnRequest {
+            key: key.into(),
+            reason: "private".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg,
+            control,
+            payload: TurnPayload::Reserved2 {
+                harness_prompt: "fixture".into(),
+                self_identity: None,
+                dispatch_token: Some(token),
+                dispatch_deadline: Some(crate::turn_ledger::now_ms() + 60_000),
+                dispatch_wake: None,
+                retries_remaining: Some(false),
+            },
+        })
+        .await;
+    assert!(result.is_completed(), "{result:?}");
+}
+
+// This fixture shares its listener with OneBot. Answer independent owner alerts
+// while recording precisely which media a Wake requests.
+async fn wake_model_request(rig: &Rig, files: &mut Vec<Value>) -> (tokio::net::TcpStream, Value) {
+    loop {
+        let (mut socket, _) = rig.model.accept().await.unwrap();
+        let request = read_body(&mut socket).await;
+        if request["model"].is_string() {
+            return (socket, request);
+        }
+        let data = if request["file"].is_string() {
+            files.push(request["file"].clone());
+            json!({"base64":visual_png()})
+        } else {
+            json!({"message_id":1})
+        };
+        let body = json!({"status":"ok","retcode":0,"data":data}).to_string();
+        let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_wake_withdrawal_survives_restored_configuration() {
+    use crate::upstream_capture::test_support::{arm, settled};
+    let mut revived = vec![];
+    for wake_only in [true, false] {
+        let rig = rig("wake-restore", json!({"model":"qwen4-max"}), None).await;
+        arm(&rig.context, "harness");
+        let peer = async {
+            let path = rig.root.join("config/config.json");
+            let mut files = Vec::new();
+            let (mut initial, first) = wake_model_request(&rig, &mut files).await;
+            let original = std::fs::read(&path).unwrap();
+            let mut denied: Value = serde_json::from_slice(&original).unwrap();
+            if wake_only {
+                denied["socialV2"]["context"]["inlineWakeMessages"] = json!(false);
+                let path = path.clone();
+                AFTER_ATTEMPT_RESERVED.set(Some(Box::new(move || {
+                    std::fs::write(path, denied.to_string()).unwrap()
+                })));
+            } else {
+                denied["harness"]["imageInput"] = json!(false);
+                std::fs::write(&path, denied.to_string()).unwrap();
+            }
+            let lookup = |id: &str| {
+                let args = json!({"key":"private:8808","token":"","query":"weather"});
+                let call = json!({"index":0,"id":id,"type":"function",
+                    "function":{"name":"memory_search","arguments":args.to_string()}});
+                sse(&[
+                    json!({"id":"test","object":CHUNK,"model":"fake","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[call]},"finish_reason":null}]}),
+                    stop("tool_calls"),
+                ])
+            };
+            initial
+                .write_all(lookup("lookup-1").as_bytes())
+                .await
+                .unwrap();
+            let (mut next, second) = wake_model_request(&rig, &mut files).await;
+            std::fs::write(&path, &original).unwrap();
+            next.write_all(lookup("lookup-2").as_bytes()).await.unwrap();
+            let (mut final_request, third) = wake_model_request(&rig, &mut files).await;
+            final_request
+                .write_all(text("[SILENT]").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(files, ["screen.png"]);
+            [first, second, third]
+        };
+        let (_, requests) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(run_visual_wake(&rig), peer)
+        })
+        .await
+        .unwrap();
+        let uri = visual_png();
+        assert!(requests[0].to_string().contains(&uri));
+        assert!(!requests[1].to_string().contains(&uri));
+        assert!(requests[2].to_string().contains("lookup-2"));
+        if requests[2].to_string().contains(&uri) {
+            revived.push(if wake_only {
+                "inlineWakeMessages"
+            } else {
+                "imageInput"
+            });
+        }
+        assert!(settled(&rig.context).is_none());
+    }
+    assert!(
+        revived.is_empty(),
+        "revived withdrawn visual grants: {revived:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_wake_sticky_backup_skips_media_acquisition() {
+    use crate::upstream_capture::test_support::{arm, settled};
+    let rig = rig(
+        "wake-sticky",
+        json!({"routes":[
+            {"id":"a","model":"qwen4-max"}, {"id":"b","model":"qwen3.8-flash"}
+        ]}),
+        None,
+    )
+    .await;
+    let first = serve(rig.model.clone(), vec![status(503, ""), text("degraded")]);
+    ended(&mut rig.admit("earlier")).await.unwrap();
+    assert_eq!(
+        models(&first.await.unwrap()),
+        ["qwen4-max", "qwen3.8-flash"]
+    );
+    arm(&rig.context, "harness");
+    let peer = async {
+        let mut files = Vec::new();
+        let (mut socket, request) = wake_model_request(&rig, &mut files).await;
+        socket.write_all(text("[SILENT]").as_bytes()).await.unwrap();
+        assert_eq!(request["model"], "qwen3.8-flash");
+        assert!(request.to_string().contains("inspect screen"));
+        assert!(!request.to_string().contains("image_url"));
+        files
+    };
+    let (_, files) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(run_visual_wake(&rig), peer)
+    })
+    .await
+    .unwrap();
+    assert!(files.is_empty(), "sticky backup fetched {files:?}");
+    assert!(settled(&rig.context).is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_wake_allows_for_duplicate_sources_in_omission_labels() {
+    let rig = rig("wake-duplicate", json!({"model":"qwen4-max"}), None).await;
+    let peer = async {
+        let mut files = Vec::new();
+        let (mut socket, request) = wake_model_request(&rig, &mut files).await;
+        socket.write_all(text("[SILENT]").as_bytes()).await.unwrap();
+        assert_eq!(files, ["screen.png"]);
+        request.to_string()
+    };
+    let (_, wake) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(run_visual_wake(&rig), peer)
+    })
+    .await
+    .unwrap();
+    assert!(wake.contains("seq=1 附件1") && wake.contains(&visual_png()));
+    assert!(
+        wake.contains("seq=1 附件1重复、不可用或超出请求限制"),
+        "omission reason excludes duplicates"
+    );
+}

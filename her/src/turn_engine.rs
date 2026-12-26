@@ -1659,11 +1659,17 @@ impl TurnEngine {
     }
 
     async fn prepare_wake_visuals(
-        &self, active: &ActiveTurn, route: &crate::harness::ModelRoute,
+        &self, active: &ActiveTurn, route: &mut crate::harness::ModelRoute,
         prompt: &str, delivery: &mut crate::harness::TurnDelivery,
     ) {
         let inbox = active.control.state.lock().unwrap_or_else(|p| p.into_inner()).wake_visuals.take();
         let Some(inbox) = inbox else { return };
+        // Only a primary attempt can consume this grant. Admission rechecks
+        // failover memory after preparation, including expiry or a chain edit.
+        crate::harness::routes::select_start(&self.context, route, &active.key, &active.turn_epoch);
+        if route.start != 0 {
+            return;
+        }
         let Some(budget) = active.reserved2_budget else { return };
         let engine = self.clone();
         let probe = active.probe();
@@ -2497,7 +2503,7 @@ impl TurnEngine {
             Ok(false) => {}
         }
 
-        let (route, harness, mut capacity_wait) = {
+        let (mut route, harness, mut capacity_wait) = {
             let context = self.context.clone();
             let config = cfg.clone();
             let conv_key = key.clone();
@@ -2773,7 +2779,7 @@ impl TurnEngine {
         if active.mode == Mode::Mimic && matches!(delivery.prompt,
             Some(crate::harness::PromptSource::Rendered { snapshot: true, .. }))
         {
-            self.prepare_wake_visuals(active, &route, &prompt, &mut delivery).await;
+            self.prepare_wake_visuals(active, &mut route, &prompt, &mut delivery).await;
         }
         let deadline = if let Some(budget) = active.reserved2_budget {
             match self
