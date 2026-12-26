@@ -115,6 +115,8 @@ gh release verify-asset v0.1.0 .\her.exe --repo bubbleofmoon/H.E.R.
 
 HER 直接把文件内容放入请求，不另行上传到对象存储。两款模型公布的 2 GB 是[模型支持的最高文件大小](https://help.aliyun.com/zh/model-studio/text-generation-model/)，直接发送还受[内联限制](https://help.aliyun.com/zh/model-studio/vision)和[整次请求大小](https://help.aliyun.com/zh/model-studio/regions)约束。业务空间专属地址的请求上限为 128 MiB，共享地址为 16 MiB。文字、工具和历史也会占用空间。
 
+文件扩展名只表示封装格式。MP4 和 MOV 支持常见的 H.264 与 H.265 视频轨。分片、加密、引用外部数据或无法核实时长的文件会省略。部分 HEIC 辅助图层和多页 TIFF 也无法直接发送。
+
 QQ 提供的原文件取不到、结构无法验证或超过限制时，模型可能只收到说明。空间不足时优先保留能放下的新附件，按消息顺序展示。某个附件失败不会阻止处理其余附件和文字。
 
 同一回合中，工具调用后的请求可能再次附带文件并产生费用。关闭开关不会收回已发出的请求，也不会改动主动读图工具的权限、本地语音转文字设置或以前保存的图片。改用其他模型、切换服务地址或重启后，不会把本轮自动附带的文件补发给新目标。
