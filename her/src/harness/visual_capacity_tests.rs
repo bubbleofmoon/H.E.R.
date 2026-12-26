@@ -980,7 +980,7 @@ fn large_screen(mut seed: u32) -> String {
         ImageEncoder,
     };
     let mut pixels = vec![0u8; 1600 * 1400 * 3];
-    for bytes in pixels.chunks_exact_mut(4) {
+    for bytes in pixels.as_chunks_mut::<4>().0 {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
