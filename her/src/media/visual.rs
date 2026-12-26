@@ -1,7 +1,7 @@
 //! A live visual permission is a single-use receipt. Only the restriction survives replay.
 use super::{video, Acquired, Budget, Limits};
 use crate::runtime::RuntimeContext;
-use crate::settings::{visual_input, VisualPermission, VisualPolicy};
+use crate::settings::{visual_input, visual_input_for, VisualPermission, VisualPolicy};
 use crate::social_state::ModeStamp;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -11,6 +11,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore, SemaphorePermit};
+
+pub(crate) mod wake;
 
 const MIB: usize = 1024 * 1024;
 pub(crate) const MAX_IMAGES: usize = 250;
@@ -80,19 +82,23 @@ impl Intake {
         key: &str,
         receipt: String,
         mode: &ModeStamp,
+        verified_sender: bool,
     ) -> Self {
-        match visual_input(context, key, Instant::now() + POLICY_READ) {
+        let mimic = mode.mode == crate::config::Mode::Mimic;
+        let allowed = if mimic {
+            crate::social_state::inbound_admitted(cfg, key)
+                && crate::config::social_v2_enabled(cfg)
+                && wake::readable(cfg)
+        } else {
+            crate::chat::allowed_in_mode(cfg, mode.mode, key)
+        };
+        match visual_input_for(context, key, Instant::now() + POLICY_READ, mimic) {
             Ok(VisualPolicy::Other) => Self::Other,
-            Ok(VisualPolicy::Enabled(permission))
-                if mode.mode != crate::config::Mode::Mimic
-                    && crate::chat::allowed_in_mode(cfg, mode.mode, key) =>
-            {
-                Self::Live {
-                    receipt,
-                    mode: mode.clone(),
-                    permission: permission.into(),
-                }
-            }
+            Ok(VisualPolicy::Enabled(permission)) if verified_sender && allowed => Self::Live {
+                receipt,
+                mode: mode.clone(),
+                permission: permission.into(),
+            },
             _ => Self::Restricted,
         }
     }
@@ -418,7 +424,7 @@ pub(crate) fn fixture_batch(
 }
 
 fn permitted(context: &RuntimeContext, bound: &VisualPermission, until: Instant) -> bool {
-    matches!(visual_input(context, &bound.conversation, until),
+    matches!(visual_input_for(context, &bound.conversation, until, bound.wake),
         Ok(VisualPolicy::Enabled(live)) if live.as_ref() == bound && Instant::now() < until)
 }
 

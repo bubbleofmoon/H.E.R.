@@ -665,6 +665,7 @@ pub(crate) enum VisualPolicy {
 pub(crate) struct VisualPermission {
     pub(crate) conversation: String,
     pub(crate) revision: i64,
+    pub(crate) wake: bool,
     pub(crate) id: String,
     pub(crate) model: String,
     pub(crate) endpoint: String,
@@ -729,6 +730,7 @@ fn visual_policy(
     VisualPolicy::Enabled(Box::new(VisualPermission {
         conversation: key.to_owned(),
         revision,
+        wake: false,
         id: primary.id.clone(),
         model: primary.model.clone(),
         endpoint: crate::runtime::model_openai_endpoint(base),
@@ -746,6 +748,12 @@ fn visual_policy(
 // access. A reset removes its row but retains its audit identity.
 pub(crate) fn visual_input(
     context: &RuntimeContext, key: &str, deadline: std::time::Instant,
+) -> Result<VisualPolicy, String> {
+    visual_input_for(context, key, deadline, false)
+}
+
+pub(crate) fn visual_input_for(
+    context: &RuntimeContext, key: &str, deadline: std::time::Instant, wake: bool,
 ) -> Result<VisualPolicy, String> {
     let context = context.without_read_retries();
     let raw = super::raw_config(&context)?;
@@ -772,14 +780,22 @@ pub(crate) fn visual_input(
                     OR key IN ('harness.firstRoute','harness.routes','harness.model','harness.apiBaseUrl',
                                'harness.apiKey','socialV2.media.maxBytes','socialV2.media.maxCount',
                                'socialV2.media.maxPixels','allow.private','allow.groups','deny.private',
-                               'deny.groups','ownerQQ','rollout.rustGroups')",
-                [key], |row| row.get(0),
+                               'deny.groups','ownerQQ','rollout.rustGroups')
+                    OR (?2 AND key='socialV2.tools.getUnread')",
+                rusqlite::params![key, wake], |row| row.get(0),
             ).map_err(InspectError::from_sqlite)?;
         }
         let enabled = scoped_switch_override(db, key, AUTOMATIC_VISUAL_INPUT.key)?.unwrap_or(true);
         let route = selected.unwrap_or_else(|| crate::settings::HARNESS_FIRST_ROUTE.read(&document));
         let service = super::resolve_model_endpoint_in_conn(db, Some(&raw), context.dependency_url("model"), disk.clone())?;
-        Ok(visual_policy(key, revision, &document, Some(&service), &route, enabled))
+        let mut policy = visual_policy(key, revision, &document, Some(&service), &route, enabled);
+        if let VisualPolicy::Enabled(permission) = &mut policy {
+            if wake && !crate::media::visual::wake::readable(&document) {
+                return Ok(VisualPolicy::Denied("disabled"));
+            }
+            permission.wake = wake;
+        }
+        Ok(policy)
     };
     super::read_store_now(&context, deadline, |conn| match conn {
         Some(conn) => super::read_snapshot_tx(conn, |tx| read(Some(tx))),

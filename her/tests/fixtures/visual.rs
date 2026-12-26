@@ -310,3 +310,336 @@ fn automatic_visual_input_does_not_spend_a_slot_on_an_impossible_source() {
         "fitting earlier clip omitted"
     );
 }
+
+#[test]
+fn automatic_visual_wake_attaches_originals_to_exact_live_unread_rows() {
+    let mut rig = Rig::new(
+        "wake-originals",
+        Seed {
+            mode: "mimic",
+            config: json!({"harness":{"model":"qwen4-max"},"socialV2":{
+                "proactive":{"enabled":false},
+                "wake":{"batchWindowMs":1200,"maxWakeConfigReminders":1}
+            }}),
+            ..Default::default()
+        },
+    );
+    let fake = install_t249_fake_curl(&rig.root);
+    let png = synthetic_still(image::ImageFormat::Png, 47);
+    let bytes = png.clone();
+    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
+        (action == "get_image" && body["file"] == "screen.png")
+            .then(|| json!({"status":"ok","retcode":0,"data":{"base64":bytes}}))
+    }));
+    start_t249_candidate(&mut rig, &fake);
+    let directed = || json!({"type":"at","data":{"qq":SELF_ID.to_string()}});
+    let first = group_event(
+        19533,
+        1001,
+        "tester",
+        "",
+        vec![
+            directed(),
+            text_seg("inspect screen"),
+            json!({"type":"image","data":{"file":"screen.png"}}),
+        ],
+    );
+    rig.push(first.clone());
+    rig.push(first);
+    let video = movie(3000);
+    let mut other = group_event(
+        19534,
+        1002,
+        "tester",
+        "",
+        vec![
+            directed(),
+            text_seg("inspect motion"),
+            clip(&rig, 1, &video),
+        ],
+    );
+    other.as_object_mut().unwrap().remove("message_id");
+    rig.push(other);
+    let prompt = rig.wait_prompts(1).remove(0);
+    assert!(
+        prompt.text.contains("inspect screen") && prompt.text.contains("inspect motion"),
+        "{}",
+        prompt.text
+    );
+    assert_eq!(
+        prompt.images.len(),
+        1,
+        "one original for the admitted image"
+    );
+    assert!(prompt.images[0] == format!("data:image/png;base64,{png}"));
+    let requests = lock(&rig.model.requests);
+    let wire = requests[0].to_string();
+    assert!(!wire.contains("screen.png") && !wire.contains("private-fixture"));
+    let parts = requests[0]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_array()
+        .unwrap();
+    assert!(parts[1]["text"].as_str().unwrap().contains("seq=1"));
+    assert_eq!(parts[2]["type"], "image_url");
+    assert!(parts[3]["text"].as_str().unwrap().contains("seq=2"));
+    assert!(
+        parts[4]["video_url"]["url"] == format!("data:video/mp4;base64,{}", STANDARD.encode(video))
+    );
+    assert_eq!(parts[4]["fps"], 2);
+    assert_eq!(rig.gateway_calls("get_image"), 1);
+}
+
+#[test]
+fn automatic_visual_wake_scopes_receipts_to_one_live_filtered_read() {
+    let mut rig = Rig::new(
+        "wake-filter",
+        Seed {
+            mode: "mimic",
+            config: json!({
+                "harness":{"model":"qwen3.8-flash"},
+                "socialV2":{
+                    "context":{"stripFromModelText":["maskme"],"wakeMessageLimit":10},
+                    "wake":{"maxWakeConfigReminders":1},
+                    "proactive":{"enabled":false}
+                }
+            }),
+            ..Default::default()
+        },
+    );
+    fs::write(
+        rig.root.join("data/social-v2.json"),
+        json!({"conversations":{(GROUP_KEY):{
+            "agentToken":"wake-fixture-token","bootstrapSent":true,"lastUnreadSeq":0,
+            "unread":[],"recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,
+                "confirmedAt":1,"triggers":{"atMention":true,"question":false,"probability":0.0}}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let photo = |id, text: &str| {
+        group_event(
+            id,
+            1001,
+            "tester",
+            "",
+            vec![
+                text_seg(text),
+                json!({"type":"image","data":{"file":format!("{id}.png")}}),
+            ],
+        )
+    };
+    let image = synthetic_still(image::ImageFormat::Png, 61);
+    let data = image.clone();
+    let blacklist = rig.root.join("config/model-text-blacklist.json");
+    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
+        if action != "get_image" {
+            return None;
+        }
+        match body["file"].as_str()? {
+            "19609.png" => {
+                // Change the final projection while this original is being prepared.
+                fs::write(&blacklist, r#"{"strip":["hidebeforefit"]}"#).unwrap();
+                Some(
+                    json!({"status":"ok","retcode":0,"data":{"base64":synthetic_still(image::ImageFormat::Png,62)}}),
+                )
+            }
+            "19606.png" => Some(json!({"status":"ok","retcode":0,"data":{"base64":data}})),
+            _ => None,
+        }
+    }));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_her-cli"));
+    hide_window(&mut cmd);
+    assert!(cmd
+        .args([
+            "upstream-capture",
+            "arm",
+            "--route",
+            "harness",
+            "--runtime-root"
+        ])
+        .arg(&rig.root)
+        .env_remove("HER_RUNTIME_ROOT")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    rig.start();
+    let change = |value: Option<bool>| {
+        let mut body =
+            json!({"conversation":GROUP_KEY,"setting":"conversation.automaticVisualInput"});
+        let action = if let Some(value) = value {
+            body["value"] = json!(value);
+            "set"
+        } else {
+            "reset"
+        };
+        let (status, result) = rig.console(
+            "POST",
+            &format!("/api/settings/conversation/{action}"),
+            Some(&body),
+        );
+        assert_eq!(status, 200, "{result}");
+    };
+    let seen = |count| assert!(wait_for(LONG, || hf129_decisions(&rig).len() >= count));
+    rig.push(photo(19601, "old policy"));
+    seen(1);
+    change(Some(false));
+    rig.push(photo(19602, "denied policy"));
+    seen(2);
+    change(None);
+    change(Some(true));
+    rig.push(photo(19611, "read policy changed"));
+    seen(3);
+    set_wake_fixture_setting(&rig, "socialV2.tools.getUnread", json!(false));
+    rig.push(photo(19612, "unread denied"));
+    seen(4);
+    set_wake_fixture_setting(&rig, "socialV2.tools.getUnread", json!(true));
+    {
+        // The same revision is valid again by dispatch, but the receipt was unreadable.
+        let settings = rusqlite::Connection::open(rig.root.join("data/settings.db")).unwrap();
+        let override_value = |value: &str| {
+            let sql = "UPDATE conversation_settings SET value=?1 WHERE key='conversation.automaticVisualInput'";
+            assert_eq!(settings.execute(sql, [value]).unwrap(), 1)
+        };
+        override_value("null");
+        rig.push(photo(19610, "unreadable setting"));
+        seen(5);
+        override_value("true");
+    }
+    rig.push(photo(19603, "maskme"));
+    rig.push(photo(19604, &"x".repeat(450)));
+    let mut forward = photo(19605, "forward");
+    forward["message"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"forward","data":{"id":"nested"}}));
+    rig.push(forward);
+    rig.push(photo(19606, "#TOOLERR# visible screen"));
+    rig.push(photo(19609, "hidebeforefit"));
+    seen(10);
+    assert!(rig.model.prompts().is_empty());
+    let mention = json!({"type":"at","data":{"qq":SELF_ID.to_string()}});
+    let mut clipped = photo(19607, "past the packet limit");
+    clipped["message"]
+        .as_array_mut()
+        .unwrap()
+        .push(mention.clone());
+    rig.push(clipped);
+    let prompt = rig.wait_prompts(1).remove(0);
+    assert!(prompt.text.contains("visible screen") && prompt.text.contains("old policy"));
+    assert!(!prompt.text.contains("maskme") && !prompt.text.contains("past the packet limit"));
+    assert_eq!(
+        prompt.images.len(),
+        1,
+        "the live non-triggering unread row survives"
+    );
+    assert!(prompt.images[0] == format!("data:image/png;base64,{image}"));
+    assert!(prompt.text.contains("seq=9") && !prompt.text.contains("不可用或超出请求限制"));
+    assert!(!prompt.text.contains("hidebeforefit") && !prompt.text.contains("seq=10"));
+    assert!(wait_for(LONG, || lock(&rig.model.requests).len() >= 2));
+    {
+        let requests = lock(&rig.model.requests);
+        let next = &requests[1];
+        assert_eq!(
+            next["messages"].as_array().unwrap().last().unwrap()["role"],
+            "tool"
+        );
+        assert!(next.to_string().contains(&image));
+    }
+    assert!(wait_for(LONG, || fs::read_to_string(
+        rig.root.join("candidate-out.log")
+    )
+    .unwrap_or_default()
+    .contains("turn ended")));
+    assert!(rig.root.join("data/upstream-capture/armed.json").exists());
+    assert!(!rig
+        .root
+        .join("data/upstream-capture/captured.json")
+        .exists());
+    let mut child = rig.candidate.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    {
+        let history = rusqlite::Connection::open_with_flags(
+            rig.root.join("data/conversations.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let events: String = history
+            .query_row("SELECT group_concat(payload) FROM events", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(
+            events.contains("visible screen")
+                && !events.contains(&image)
+                && !events.contains("[seq=9")
+        );
+        let inbound = rusqlite::Connection::open(rig.root.join("data/inbound.db")).unwrap();
+        let restricted: i64 = inbound
+            .query_row(
+                "SELECT count(*) FROM inbound_events WHERE suppress_legacy_media=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(restricted, 11);
+        assert_eq!(
+            inbound
+                .execute(
+                    "UPDATE inbound_events SET stage='received' WHERE event_key=?1",
+                    [format!("{GROUP_KEY}|message:19606")]
+                )
+                .unwrap(),
+            1
+        );
+    }
+    rig.start();
+    rig.push(group_event(
+        19608,
+        1001,
+        "tester",
+        "",
+        vec![mention, text_seg("later wake")],
+    ));
+    rig.wait_prompts(2);
+    assert!(!lock(&rig.model.requests)[2].to_string().contains(&image));
+    assert_eq!(
+        rig.gateway_calls("get_image"),
+        2,
+        "only the two rows eligible at acquisition may fetch"
+    );
+}
+
+#[test]
+fn automatic_visual_wake_requires_a_proven_non_self_sender() {
+    let mut rig = Rig::new(
+        "wake-sender",
+        Seed {
+            mode: "mimic",
+            config: json!({"harness":{"model":"qwen4-max"},"socialV2":{"proactive":{"enabled":false}}}),
+            ..Default::default()
+        },
+    );
+    rig.start();
+    let mut event = group_event(
+        19613,
+        1001,
+        "tester",
+        "",
+        vec![
+            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
+            text_seg("ambiguous sender"),
+            json!({"type":"image","data":{"file":"unverified.png"}}),
+        ],
+    );
+    // Mimic accepts sender_id as a fallback for the stored row. It must
+    // not authorize this message when that fallback identifies the bot.
+    event.as_object_mut().unwrap().remove("user_id");
+    event.as_object_mut().unwrap().remove("sender");
+    event["sender_id"] = json!(SELF_ID);
+    rig.push(event);
+    let prompt = rig.wait_prompts(1).remove(0);
+    assert!(prompt.text.contains("ambiguous sender"));
+    assert_eq!(rig.gateway_calls("get_image"), 0);
+    assert!(prompt.images.is_empty() && !prompt.text.contains("不可用或超出请求限制"));
+}

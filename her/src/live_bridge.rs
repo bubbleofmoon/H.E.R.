@@ -180,6 +180,17 @@ impl Event {
             .unwrap_or(received_ms)
     }
 
+    /// Mimic stores user_id with a sender_id fallback. Other aliases must
+    /// agree before a live message can authorize automatic file delivery.
+    fn verified_visual_sender(&self, self_id: i64) -> bool {
+        let Some(sender) = self.user_id.or(self.sender_id) else { return false };
+        self_id > 0
+            && sender != self_id
+            && self.self_id.is_none_or(|id| id == self_id)
+            && self.sender_id.is_none_or(|id| id == sender)
+            && self.sender.as_ref().and_then(|s| s.user_id).is_none_or(|id| id == sender)
+    }
+
     pub(crate) fn journal_key(&self, key: &str, raw: &str) -> String {
         self.admission_key.clone().unwrap_or_else(|| {
             inbound::event_key(key, &self.post_type, event_message_id(self).as_deref(), raw)
@@ -1623,6 +1634,7 @@ impl SimulationBridge {
         self_id: i64,
         self_nick: &str,
         self_cards: &HashMap<i64, String>,
+        visual: Option<crate::media::visual::wake::Grant>,
     ) -> Option<String> {
         if routed.mode != crate::config::Mode::Mimic {
             return None;
@@ -1630,7 +1642,7 @@ impl SimulationBridge {
         match self
             .hub
             .handle_with_config(
-                event_cfg, routed, ev, text, replayed, self_id, self_nick, self_cards,
+                event_cfg, routed, ev, text, replayed, self_id, self_nick, self_cards, visual,
             )
             .await
         {
@@ -2684,7 +2696,9 @@ pub(crate) async fn run(
                 if replayed {
                     crate::media::visual::Intake::replay(journal.suppress_legacy_media(receipt).await?)
                 } else if let (Ok(mode), Ok(cfg)) = (&selection, &read) {
-                    crate::media::visual::Intake::capture(runtime_context, cfg, &key, receipt, mode)
+                    crate::media::visual::Intake::capture(
+                        runtime_context, cfg, &key, receipt, mode, ev.verified_visual_sender(self_id),
+                    )
                 } else {
                     crate::media::visual::Intake::Restricted
                 }
@@ -2692,11 +2706,21 @@ pub(crate) async fn run(
                 crate::media::visual::Intake::Legacy
             };
             ev.suppress_legacy_media = visual.restricted();
+            let mut wake_visual = None;
             let mut admission_failed = false;
             if !replayed {
                 if let Some(key) = held_conversation(&ev) {
-                    match social_state::capture_admission(runtime_context, &key) {
-                        Ok(adm) => ev.admission = Some(adm),
+                    match social_state::capture_admission_with_epoch(
+                        runtime_context, &key, matches!(visual, crate::media::visual::Intake::Live { .. }),
+                    ) {
+                        Ok((adm, epoch)) => {
+                            if adm.mode.mode == crate::config::Mode::Mimic {
+                                wake_visual = crate::media::visual::wake::Grant::bind(
+                                    &visual, &ev, &key, &adm, epoch,
+                                );
+                            }
+                            ev.admission = Some(adm);
+                        }
                         Err(_) => {
                             admission_failed = true;
                             ev.suppress_legacy_media |= crate::media::visual::present(&ev.message);
@@ -3078,6 +3102,7 @@ pub(crate) async fn run(
                     self_id,
                     &self_nick,
                     &self_cards,
+                    wake_visual,
                 )
                 .await
             {

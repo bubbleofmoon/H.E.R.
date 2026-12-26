@@ -849,7 +849,7 @@ impl Route {
         Ok(())
     }
 
-    pub(super) fn matches_visual(&self, permission: &crate::settings::VisualPermission) -> bool {
+    pub(crate) fn matches_visual(&self, permission: &crate::settings::VisualPermission) -> bool {
         use sha2::{Digest, Sha256};
         self.spec.id == permission.id && self.spec.model == permission.model
             && self.spec.protocol == Protocol::ChatCompletions

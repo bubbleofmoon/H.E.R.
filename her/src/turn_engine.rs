@@ -204,6 +204,7 @@ struct ControlState {
     // cannot be reacquired when admission is retried.
     prepared: Option<Vec<Value>>,
     visuals: Option<Arc<crate::media::visual::Batch>>,
+    wake_visuals: Option<crate::media::visual::wake::Inbox>,
 }
 
 /// Single turn control and cancellation handle shared between a mode hub and `TurnEngine`.
@@ -252,6 +253,10 @@ impl TurnControl {
 
     pub(crate) fn with_visual(visual: crate::media::visual::Intake) -> Self {
         Self { visual: Arc::new(visual), ..Self::default_harness() }
+    }
+
+    pub(crate) fn receive_wake_visuals(&self, inbox: crate::media::visual::wake::Inbox) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).wake_visuals = Some(inbox);
     }
 
     fn save_prepared(&self, parts: Vec<Value>, visuals: Option<Arc<crate::media::visual::Batch>>) {
@@ -1653,36 +1658,90 @@ impl TurnEngine {
         }
     }
 
-    fn check_authority_probe(&self, probe: &TurnProbe) -> Result<Value, AuthorityCheckError> {
-        if probe.mode == Mode::Mimic {
-            let cfg = self
-                .context
-                .load_config()
-                .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
-            let doc = ConversationState::for_runtime(&self.context)
-                .read_document()
-                .map_err(|(_, e)| AuthorityCheckError::Unavailable(e))?;
-            let current_mode = crate::harness::Tools::current_mode(&self.context)
-                .map_err(AuthorityCheckError::Unavailable)?;
-            let conv_token = doc
-                .conversation(&probe.key)
-                .and_then(|c| c.token().map(str::to_string));
-            if current_mode != Mode::Mimic
-                || !crate::social_state::inbound_admitted(&cfg, &probe.key)
-                || !crate::config::social_v2_enabled(&cfg)
-                || doc.paused()
-                || conv_token.as_deref() != Some(probe.turn_token.as_str())
-            {
-                return Err(AuthorityCheckError::Revoked(
-                    "mode, permission or turn generation changed".into(),
-                ));
+    async fn prepare_wake_visuals(
+        &self, active: &ActiveTurn, route: &crate::harness::ModelRoute,
+        prompt: &str, delivery: &mut crate::harness::TurnDelivery,
+    ) {
+        let inbox = active.control.state.lock().unwrap_or_else(|p| p.into_inner()).wake_visuals.take();
+        let Some(inbox) = inbox else { return };
+        let Some(budget) = active.reserved2_budget else { return };
+        let engine = self.clone();
+        let probe = active.probe();
+        let prompt = route.redact(prompt);
+        let selection = tokio::task::spawn_blocking(move || {
+            let cfg = engine.context.load_config().ok()?;
+            let state = engine.check_mimic_authority(&probe, &cfg).ok()?;
+            let remaining = budget.deadline_for(&state["conversations"][&probe.key])
+                .saturating_sub(engine.now_ms()).saturating_sub(crate::console::TURN_CLOSE_MARGIN_MS);
+            if remaining <= 0 {
+                return None;
             }
-            return Ok(doc.into_value());
+            let end = std::time::Instant::now() + Duration::from_millis(remaining as u64);
+            inbox.select(&engine.context, &probe.key, &probe.turn_epoch, &prompt, &cfg, end)
+                .map(|selection| (selection, end))
+        }).await;
+        let (selection, end) = match selection {
+            Ok(Some(result)) => result,
+            Ok(None) => return,
+            Err(_) => {
+                crate::safe_eprintln!("[media] wake selection worker stopped");
+                return;
+            }
+        };
+        if !route.routes[0].matches_visual(&selection.permission) {
+            return;
         }
+        let engine = self.clone();
+        let probe = active.probe();
+        let check: ChatCheck = Arc::new(move || match engine.check_turn_cap_probe(&probe) {
+            Ok(false) => None,
+            _ => Some("wake authority or deadline changed".into()),
+        });
+        let batch = crate::media::visual::prepare(
+            self.context.clone(), &selection.cfg, selection.media, selection.permission,
+            end, active.control.subscribe_cancel(),
+            async { stale_during_preparation(Some(check)).await; },
+        ).await;
+        match batch {
+            Ok(batch) => {
+                delivery.visuals = Some(batch);
+                delivery.wake_rows = Some(selection.rows);
+                delivery.media_cancel = Some(active.control.cancel_tx.clone());
+            }
+            Err(_) => crate::safe_eprintln!("[media] wake preparation worker stopped"),
+        }
+    }
+
+    fn check_mimic_authority(&self, probe: &TurnProbe, cfg: &Value) -> Result<Value, AuthorityCheckError> {
+        let doc = ConversationState::for_runtime(&self.context)
+            .read_document()
+            .map_err(|(_, e)| AuthorityCheckError::Unavailable(e))?;
+        let current_mode = crate::harness::Tools::current_mode(&self.context)
+            .map_err(AuthorityCheckError::Unavailable)?;
+        let conv_token = doc
+            .conversation(&probe.key)
+            .and_then(|c| c.token().map(str::to_string));
+        if current_mode != Mode::Mimic
+            || !crate::social_state::inbound_admitted(cfg, &probe.key)
+            || !crate::config::social_v2_enabled(cfg)
+            || doc.paused()
+            || conv_token.as_deref() != Some(probe.turn_token.as_str())
+        {
+            return Err(AuthorityCheckError::Revoked(
+                "mode, permission or turn generation changed".into(),
+            ));
+        }
+        Ok(doc.into_value())
+    }
+
+    fn check_authority_probe(&self, probe: &TurnProbe) -> Result<Value, AuthorityCheckError> {
         let cfg = self
             .context
             .load_config()
             .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
+        if probe.mode == Mode::Mimic {
+            return self.check_mimic_authority(probe, &cfg);
+        }
         let mode = crate::social_state::mode_checked(&self.context)
             .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
         if mode != probe.mode {
@@ -2711,6 +2770,11 @@ impl TurnEngine {
             crate::activity::mask_session_tokens(text, &mask_tokens)
         });
 
+        if active.mode == Mode::Mimic && matches!(delivery.prompt,
+            Some(crate::harness::PromptSource::Rendered { snapshot: true, .. }))
+        {
+            self.prepare_wake_visuals(active, &route, &prompt, &mut delivery).await;
+        }
         let deadline = if let Some(budget) = active.reserved2_budget {
             match self
                 .check_turn_cap_blocking(active)

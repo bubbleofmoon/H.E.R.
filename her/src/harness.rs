@@ -399,6 +399,7 @@ impl RenderedProjection {
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
     pub visuals: Option<Arc<crate::media::visual::Batch>>,
+    pub wake_rows: Option<crate::media::visual::wake::Rows>,
     pub withheld_visual: bool,
     /// An attachment turn can stop during synchronous admission, before its task exists.
     pub media_cancel: Option<watch::Sender<bool>>,
@@ -3116,7 +3117,10 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     return abort(Failure::Failed(reason));
                 }
                 let wire = if offer_visuals {
-                    visuals::fit(&fitted, &destination, capacity, visuals, &projection_view)
+                    visuals::fit(
+                        &fitted, &destination, capacity, visuals, &projection_view,
+                        self.delivery.wake_rows.as_ref(), self.effective_full_prompt.is_some(),
+                    )
                 } else {
                     None
                 };
@@ -3195,6 +3199,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         return Err(Failure::Failed("model view changed before submission".into()));
                     }
                     let withdrawn = wire.is_some() && (destination.check(size, capacity).is_err()
+                        || (self.delivery.wake_rows.is_some() && !crate::media::visual::wake::readable(&fresh))
                         || visuals.is_some_and(|batch| !batch.current(self.context, view_deadline)));
                     Ok((projected, fresh, withdrawn))
                 });

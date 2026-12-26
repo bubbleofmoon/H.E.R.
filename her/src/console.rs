@@ -3341,7 +3341,7 @@ fn wait_usage(context: &RuntimeContext, key: &str, conv: &Conversation) -> Resul
     Ok((scope, used))
 }
 
-const TURN_CLOSE_MARGIN_MS: i64 = 20_000;
+pub(crate) const TURN_CLOSE_MARGIN_MS: i64 = 20_000;
 
 /// Captured simulation budget shared by observation waits and snapshot read grants.
 fn captured_turn_budget(context: &RuntimeContext, cfg: &Value, key: &str, epoch: &str, _conv: &Value, infer_legacy_wait: bool)

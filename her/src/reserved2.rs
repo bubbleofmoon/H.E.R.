@@ -381,6 +381,7 @@ pub struct Hub {
         Option<String>,
     )>,
     inbound_admissions: HashMap<String, (i64, social_state::Admission)>,
+    wake_visuals: HashMap<String, crate::media::visual::wake::Inbox>,
     slang: crate::slang_learn::SlangLearning,
     #[cfg(test)]
     slang_catch_up: Option<std::thread::JoinHandle<()>>,
@@ -466,6 +467,7 @@ impl Hub {
             stt_holds: HashMap::new(),
             stt_deferred: std::collections::VecDeque::new(),
             inbound_admissions: HashMap::new(),
+            wake_visuals: HashMap::new(),
             slang,
             #[cfg(test)]
             slang_catch_up,
@@ -565,6 +567,7 @@ impl Hub {
         self.stt_holds.clear();
         self.stt_deferred.clear();
         self.inbound_admissions.clear();
+        self.wake_visuals.clear();
         self.decision_pending.clear();
         self.decision_outcomes.clear();
         Ok(())
@@ -602,6 +605,7 @@ impl Hub {
         self.ready.retain(|(k, _)| k != key);
         self.suspended_claims.remove(key);
         self.awaiting.remove(key);
+        self.wake_visuals.remove(key);
         self.voice_stt.cancel_conversation(key);
         self.stt_holds.remove(key);
         self.stt_deferred.retain(|(item, ..)| item.key != key);
@@ -1232,7 +1236,7 @@ impl Hub {
     ) -> Result<(), String> {
         let routed = social_state::mode_stamp(&self.context)?;
         let cfg = self.context.load_config_in_mode(Some(routed.mode)).map_err(|e| e.to_string())?;
-        match self.handle_with_config(cfg, &routed, ev, raw, replayed, self_id, nick, cards).await? {
+        match self.handle_with_config(cfg, &routed, ev, raw, replayed, self_id, nick, cards, None).await? {
             Some(key) => Err(format!("pending history write: {key}")),
             None => Ok(()),
         }
@@ -1252,6 +1256,7 @@ impl Hub {
         self_id: i64,
         nick: &str,
         cards: &HashMap<i64, String>,
+        visual: Option<crate::media::visual::wake::Grant>,
     ) -> Result<Option<String>, String> {
         let adopted = self.adopt_mode(&cfg, crate::now_ms() as i64).await?;
         self.refresh_recovered(&cfg, crate::now_ms() as i64).await?;
@@ -1511,6 +1516,11 @@ impl Hub {
             self.invalidate_key(&key, now).await?;
         }
         self.tokens.insert(key.clone(), token.clone());
+        if let Some(grant) = visual.filter(|_| !replayed && !is_poke && !in_turn) {
+            self.wake_visuals.entry(key.clone()).or_default().admit(
+                grant, conv, &inbound_key, seq, now, &token,
+            );
+        }
         let inbound = InboundContext {
             key: key.clone(),
             seq,
@@ -3236,6 +3246,11 @@ impl Hub {
             let token = dispatch_token.clone();
             let wake_claim = json!({"wakeConfig":previous["wakeConfig"],"lastWakeReason":previous["lastWakeReason"]});
             let control = turn_engine::TurnControl::default_harness();
+            if reason != "wakeReminder" {
+                if let Some(inbox) = self.wake_visuals.remove(&key) {
+                    control.receive_wake_visuals(inbox);
+                }
+            }
             let control_shared = control.clone();
             let retries_remaining = self.failures.get(&key).copied().unwrap_or_default() < MAX_WAKE_RETRIES;
             let self_identity = (nick.to_string(), self_id.to_string());
@@ -4997,7 +5012,7 @@ mod tests {
             crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move |_| std::fs::write(&path, doc).unwrap()));
             });
-            let result = hub.handle_with_config(cfg, &routed, &ev, &raw, false, 9001, "bot", &HashMap::new()).await;
+            let result = hub.handle_with_config(cfg, &routed, &ev, &raw, false, 9001, "bot", &HashMap::new(), None).await;
             crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
             result.unwrap();
             let after = hub.state().unwrap();
@@ -8005,7 +8020,7 @@ mod tests {
                 "message_id":id,"message":[{"type":"text","data":{"text":"fixture wake"}}]});
             let raw = frame.to_string();
             let ev = serde_json::from_value(frame).unwrap();
-            hub.handle_with_config(cfg, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
+            hub.handle_with_config(cfg, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &raw, false, 9001, "bot", &HashMap::new(), None).await.unwrap();
             let event_key = inbound::event_key(key, "message", Some(&id.to_string()), &raw);
             assert_eq!(hub.journal.run(move |j| j.stage_of(&event_key)).await.unwrap(), None,
                 "refused ingress must never enter wake evaluation");
@@ -8089,7 +8104,7 @@ mod tests {
         );
         let second = frame(19202);
         let ev: crate::Event = serde_json::from_value(second.clone()).unwrap();
-        hub.handle_with_config(read, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &second.to_string(), false, 9001, "bot", &HashMap::new())
+        hub.handle_with_config(read, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &second.to_string(), false, 9001, "bot", &HashMap::new(), None)
             .await
             .expect("the caller's read decides the event");
         let event = inbound::event_key("group:420042", "message", Some("19202"), &second.to_string());
