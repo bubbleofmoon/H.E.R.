@@ -572,6 +572,8 @@ fn media_part(kind: Kind, uri: &str) -> Value {
     }
 }
 
+const OMITTED_REASON: &str = "重复、不可用或超出请求限制";
+
 // Numbering matches the original message even when a run of siblings is
 // unavailable. Range compression bounds the notice by retained item count.
 fn omitted(batch: &Batch, selected: &[usize]) -> String {
@@ -592,7 +594,7 @@ fn omitted(batch: &Batch, selected: &[usize]) -> String {
         }
         first = index + 1;
     }
-    format!("（附件{}重复、不可用或超出请求限制）", ranges.join("、"))
+    format!("（附件{}{OMITTED_REASON}）", ranges.join("、"))
 }
 
 fn draft(
@@ -753,10 +755,7 @@ fn draft(
         let detail = if missing.is_empty() {
             batch.map(|b| label(&omitted(b, &selected)))
         } else {
-            Some(label(&format!(
-                "（{}重复、不可用或超出请求限制）",
-                missing.join("、")
-            )))
+            Some(label(&format!("（{}{OMITTED_REASON}）", missing.join("、"))))
         };
         for candidate in detail
             .into_iter()

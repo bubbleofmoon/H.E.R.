@@ -832,7 +832,7 @@ async fn visual_wake_allows_for_duplicate_sources_in_omission_labels() {
     })
     .await
     .unwrap();
-    assert!(wake.contains("seq=1 附件1") && wake.contains(&visual_png()));
+    assert!(wake.contains("[seq=1 图片2]") && wake.contains(&visual_png()));
     assert!(
         wake.contains("seq=1 附件1重复、不可用或超出请求限制"),
         "omission reason excludes duplicates"
