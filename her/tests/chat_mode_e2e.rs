@@ -1090,6 +1090,9 @@ fn status_reports_the_stored_role_and_role_mode() {
 #[path = "fixtures/media.rs"]
 mod media_fixtures;
 
+#[path = "fixtures/visual_reads.rs"]
+mod visual_reads;
+
 #[cfg(feature = "parity-clock")]
 #[path = "fixtures/media_window.rs"]
 mod media_window;
@@ -1141,6 +1144,25 @@ fn synthetic_still(format: image::ImageFormat, width: u32) -> String {
 #[cfg(feature = "parity-clock")]
 #[path = "fixtures/visual.rs"]
 mod video_fixtures;
+
+fn arm_visual_capture(rig: &Rig) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_her-cli"));
+    hide_window(&mut cmd);
+    assert!(cmd
+        .args([
+            "upstream-capture",
+            "arm",
+            "--route",
+            "harness",
+            "--runtime-root"
+        ])
+        .arg(&rig.root)
+        .env_remove("HER_RUNTIME_ROOT")
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
 
 #[test]
 fn automatic_visual_input_sends_only_original_stills_and_never_replays_them() {

@@ -1,7 +1,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-fn clip(rig: &Rig, id: usize, bytes: &[u8]) -> Value {
+pub(super) fn clip(rig: &Rig, id: usize, bytes: &[u8]) -> Value {
     fs::write(rig.root.join(format!("fake-bin/clip-{id}")), bytes).unwrap();
     json!({"type":"video","data":{
         "url":format!("https://fixture.invalid/clip-{id}?key=private-fixture"),
@@ -446,22 +446,7 @@ fn automatic_visual_wake_scopes_receipts_to_one_live_filtered_read() {
             _ => None,
         }
     }));
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_her-cli"));
-    hide_window(&mut cmd);
-    assert!(cmd
-        .args([
-            "upstream-capture",
-            "arm",
-            "--route",
-            "harness",
-            "--runtime-root"
-        ])
-        .arg(&rig.root)
-        .env_remove("HER_RUNTIME_ROOT")
-        .output()
-        .unwrap()
-        .status
-        .success());
+    arm_visual_capture(&rig);
     rig.start();
     let change = |value: Option<bool>| {
         let mut body =
