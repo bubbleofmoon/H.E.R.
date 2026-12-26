@@ -138,18 +138,50 @@ impl Receipt {
     }
 }
 
+#[derive(Default)]
+struct Deliveries {
+    opening: Inbox,
+    arrivals: Inbox,
+}
+
 /// Leaf lock, taken after the social gate for fresh arrivals. Never take
 /// ControlState or any other lock, perform I/O or await while holding this.
 #[derive(Default, Clone)]
-pub(crate) struct Channel(Arc<Mutex<Inbox>>);
+pub(crate) struct Channel(Arc<Mutex<Deliveries>>);
+
+pub(crate) struct Admission {
+    pub channel: Channel,
+    pub permission: Arc<VisualPermission>,
+    pub access: Access,
+}
 
 impl Channel {
+    pub(crate) fn bind(
+        &self,
+        context: &crate::runtime::RuntimeContext,
+        key: &str,
+        route: &crate::harness::ModelRoute,
+    ) -> Option<Admission> {
+        if !route.routes[0].spec.visual_model() {
+            return None;
+        }
+        let end = std::time::Instant::now() + super::POLICY_READ;
+        let (super::VisualPolicy::Enabled(permission), access) =
+            super::visual_input_for(context, key, end, true).ok()?
+        else {
+            return None;
+        };
+        (route.routes[0].matches_visual(&permission) && std::time::Instant::now() < end).then(
+            || Admission {
+                channel: self.clone(),
+                permission: permission.into(),
+                access,
+            },
+        )
+    }
+
     pub(crate) fn receive(&self, inbox: Inbox) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .0
-            .extend(inbox.0);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).opening = inbox;
     }
 
     pub(crate) fn publish(&self, grant: Grant, row: &Value, generation: &str) {
@@ -166,15 +198,20 @@ impl Channel {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .arrivals
             .insert(grant, row, seq);
     }
 
-    pub(crate) fn drain(&self) -> Inbox {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    pub(crate) fn opening(&self) -> Inbox {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()).opening)
     }
 
     pub(crate) fn take(&self, seq: i64) -> Option<Receipt> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).take(seq)
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .arrivals
+            .take(seq)
     }
 }
 

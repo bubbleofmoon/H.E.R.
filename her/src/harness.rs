@@ -399,7 +399,7 @@ impl RenderedProjection {
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
     pub visuals: Option<Arc<crate::media::visual::Batch>>,
-    pub wake_visuals: Option<crate::media::visual::wake::Channel>,
+    pub wake_visuals: Option<crate::media::visual::wake::Admission>,
     pub withheld_visual: bool,
     /// An attachment turn can stop during synchronous admission, before its task exists.
     pub media_cancel: Option<watch::Sender<bool>>,
@@ -2184,7 +2184,7 @@ async fn tool_loop(
     // Pure reads can reuse a provider ID on a new attempt. Submitted effects
     // keep their identity for the turn, including across route changes.
     let mut effects = std::collections::HashSet::new();
-    let mut wake = visuals::Wake::bind(context, request, delivery, deadline.into_std());
+    let mut wake = visuals::Wake::bind(request, delivery);
     loop {
         let outcome = {
             let mut turn_step = TurnStep {
@@ -2360,8 +2360,11 @@ async fn tool_loop(
             }
             let uncertain_search = outcome["_meta"]["herSearch"]["status"] == "unknown";
             let uncertain_delivery = outcome["_meta"]["herDelivery"] == "unknown";
+            let sources = if call.fn_name == "qq_wait_for_messages" {
+                visuals::take_wait_sources(&mut outcome)
+            } else { None };
             if let Some(wake) = wake.as_mut() {
-                wake.result(request, &call, &outcome);
+                wake.result(request, &call, &outcome, sources);
             }
             redact(&mut outcome, &request.route.credentials);
             let message = tool_message(&call, &outcome);

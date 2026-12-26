@@ -2444,7 +2444,8 @@ impl TurnEngine {
             Ok(false) => {}
         }
 
-        let (route, harness, mut capacity_wait) = {
+        let (route, harness, mut capacity_wait, wake_visuals) = {
+            let visuals = (active.mode == Mode::Mimic).then(|| active.control.wake_visuals.clone());
             let context = self.context.clone();
             let config = cfg.clone();
             let conv_key = key.clone();
@@ -2452,8 +2453,9 @@ impl TurnEngine {
             match tokio::task::spawn_blocking(move || {
                 let waited = queued.elapsed();
                 let route = ModelRoute::for_conversation(&context, &config, &conv_key)?;
+                let bound = visuals.and_then(|channel| channel.bind(&context, &conv_key, &route));
                 let harness = Harness::open(&context)?;
-                Ok::<_, String>((route, harness, waited))
+                Ok::<_, String>((route, harness, waited, bound))
             })
             .await
             {
@@ -2496,8 +2498,7 @@ impl TurnEngine {
             withheld_visual: active.chat_deadline.is_some() && active.media_parts.is_empty(),
             visuals: active.control.state.lock().unwrap_or_else(|p| p.into_inner()).visuals.take(),
             media_cancel: active.chat_deadline.map(|_| active.control.cancel_tx.clone()),
-            wake_visuals: (active.mode == Mode::Mimic && route.routes[0].spec.visual_model())
-                .then(|| active.control.wake_visuals.clone()),
+            wake_visuals,
             recorder: Some(recorder.clone()),
             inbound_learning_revision: active.admission.as_ref().and_then(|a| a.learning_revision),
             reserved2_budget: active.reserved2_budget,

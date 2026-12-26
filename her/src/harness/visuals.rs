@@ -56,21 +56,36 @@ fn packet(outcome: &Value) -> Option<Value> {
     (packet["ok"] == true).then_some(packet)
 }
 
-fn read(packet: &Value, name: &str, guard: &wake::Guard) -> Option<(&'static str, u16)> {
+/// Strip the console's private reply-wait provenance even when media is
+/// disabled. It must never reach a canonical tool fact, history or capture.
+pub(super) fn take_wait_sources(outcome: &mut Value) -> Option<Vec<bool>> {
+    let text = outcome.pointer_mut("/content/0/text")?;
+    let mut body: Value = serde_json::from_str(text.as_str()?).ok()?;
+    let sources = body.as_object_mut()?.remove("_herWaitSources")?;
+    *text = Value::String(body.to_string());
+    serde_json::from_value(sources).ok()
+}
+
+fn read(packet: &Value, name: &str, unread: Option<bool>) -> Option<u16> {
     match name {
-        "qq_get_unread_messages" => Some(("messages", UNREAD)),
+        "qq_get_unread_messages" => Some(UNREAD),
         "qq_wait_for_messages" => match packet["purpose"].as_str()? {
-            "messages" if packet["arrived"] == true => Some(("newMessages", WAIT | RECENT)),
-            "reply" => Some((
-                "newMessages",
-                WAIT | if guard.allows(UNREAD) { UNREAD } else { RECENT },
-            )),
+            "messages" if packet["arrived"] == true => Some(WAIT | RECENT),
+            "reply" => Some(WAIT | if unread? { UNREAD } else { RECENT }),
             _ => None,
         },
         _ if packet["held"] == true && packet["reviseRequired"] == true => {
-            Some(("newMessages", UNREAD | wake::sender(name)?))
+            Some(UNREAD | wake::sender(name)?)
         }
         _ => None,
+    }
+}
+
+fn field(name: &str) -> &'static str {
+    if name == "qq_get_unread_messages" {
+        "messages"
+    } else {
+        "newMessages"
     }
 }
 
@@ -82,35 +97,21 @@ struct Slot {
 }
 
 impl Wake {
-    pub(super) fn bind(
-        context: &RuntimeContext,
-        request: &TurnRequest,
-        delivery: &TurnDelivery,
-        deadline: Instant,
-    ) -> Option<Self> {
-        let inbox = delivery.wake_visuals.clone()?;
+    pub(super) fn bind(request: &TurnRequest, delivery: &TurnDelivery) -> Option<Self> {
+        let grant = delivery.wake_visuals.as_ref()?;
         if request.route.start != 0 || delivery.reserved2_budget.is_none() {
             return None;
         }
-        let (crate::settings::VisualPolicy::Enabled(permission), access) =
-            crate::settings::visual_input_for(
-                context,
-                &request.conversation,
-                deadline.min(Instant::now() + Duration::from_millis(100)),
-                true,
-            )
-            .ok()?
-        else {
-            return None;
-        };
-        if !request.route.routes[0].matches_visual(&permission) {
-            return None;
-        }
-        let guard = Arc::new(wake::Guard::new(access));
+        let guard = Arc::new(wake::Guard::new(grant.access));
+        let opening = matches!(
+            delivery.prompt,
+            Some(super::PromptSource::Rendered { snapshot: true, .. })
+        )
+        .then(|| grant.channel.opening());
         Some(Self {
-            opening: Some(inbox.drain()),
-            inbox,
-            batch: Batch::new(permission.into(), Some(guard.clone())),
+            opening,
+            inbox: grant.channel.clone(),
+            batch: Batch::new(grant.permission.clone(), Some(guard.clone())),
             guard,
             ordinal: 0,
             pending: Vec::new(),
@@ -155,7 +156,13 @@ impl Wake {
 
     /// Called on a handler result before credential stripping. Preparation can
     /// only run after the entire group has settled and survived final rendering.
-    pub(super) fn result(&mut self, request: &TurnRequest, call: &ToolCall, outcome: &Value) {
+    pub(super) fn result(
+        &mut self,
+        request: &TurnRequest,
+        call: &ToolCall,
+        outcome: &Value,
+        sources: Option<Vec<bool>>,
+    ) {
         self.ordinal += 1;
         if !matches!(
             call.fn_name.as_str(),
@@ -170,18 +177,28 @@ impl Wake {
         if packet["key"] != request.conversation {
             return;
         }
-        let Some((field, required)) = read(&packet, &call.fn_name, &self.guard) else {
+        let Some(messages) = packet[field(&call.fn_name)].as_array() else {
             return;
         };
-        let Some(messages) = packet[field].as_array() else {
+        if sources
+            .as_ref()
+            .is_some_and(|origins| origins.len() != messages.len())
+        {
             return;
-        };
+        }
         let call = Arc::new(Call {
             ordinal: self.ordinal,
             id: call.call_id.clone(),
             name: call.fn_name.clone(),
         });
-        for shown in messages {
+        for (index, shown) in messages.iter().enumerate() {
+            let Some(required) = read(
+                &packet,
+                &call.name,
+                sources.as_ref().map(|origins| origins[index]),
+            ) else {
+                continue;
+            };
             let Some(seq) = shown["seq"].as_i64() else {
                 continue;
             };
@@ -242,7 +259,7 @@ impl Wake {
                 let Some(seq) = shown["seq"].as_i64() else {
                     continue;
                 };
-                if let Some(receipt) = inbox.take(seq) {
+                if let Some(receipt) = inbox.take(seq).or_else(|| self.inbox.take(seq)) {
                     self.offer(receipt, shown, INLINE | UNREAD, None, request);
                 }
             }
@@ -375,12 +392,7 @@ impl View {
         if id != &call.id || name != &call.name {
             return None;
         }
-        let key = if name == "qq_get_unread_messages" {
-            "messages"
-        } else {
-            "newMessages"
-        };
-        let messages = packet[key].as_array()?;
+        let messages = packet[field(name)].as_array()?;
         let mut exact = messages.iter().filter(|m| m["seq"] == row.seq);
         (exact.next() == Some(&row.shown) && exact.next().is_none()).then_some(*after)
     }
