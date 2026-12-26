@@ -20,7 +20,7 @@ pub(crate) use conversation::{
     canonical_conversation, conversation_admitted, conversation_value, conversation_value_checked,
     conversation_value_checked_now, conversation_view, edit_conversation, learning_allowed, learning_allowed_now, temporary, learning_scope_within, CONVERSATION_ERROR,
 };
-pub(crate) use conversation::LearningScope;
+pub(crate) use conversation::{LearningScope, visual_input, visual_input_for, VisualPolicy, VisualPermission, VisualRead};
 
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
@@ -29,6 +29,7 @@ use super::{
 };
 use super::registry::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
 use crate::guarded_fs::file_link_count;
+use crate::media::visual::wake::tool_index;
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -199,6 +200,15 @@ std::thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+fn check_overlay_hook(conn: &Connection) -> Result<(), InspectError> {
+    OVERLAY_SNAPSHOT_SQL_HOOK
+        .with(|slot| slot.borrow_mut().as_mut().map(|hook| hook(conn)))
+        .transpose()
+        .map_err(InspectError::from_sqlite)?;
+    Ok(())
+}
+
 /// Deadline-bounded variant of [`overlay_checked`] that bounds retries, busy waits, and SQLite
 /// statement execution inside a single Wake deadline.
 pub(crate) fn overlay_checked_within(
@@ -283,13 +293,7 @@ fn overlay_checked_inner(
                         .map_err(InspectError::Fatal)?;
                     check_read_deadline(hard_deadline)?;
                     #[cfg(test)]
-                    {
-                        let hook_res = OVERLAY_SNAPSHOT_SQL_HOOK
-                            .with(|slot| slot.borrow_mut().as_mut().map(|hook| hook(tx)));
-                        if let Some(Err(err)) = hook_res {
-                            return Err(InspectError::from_sqlite(err));
-                        }
-                    }
+                    check_overlay_hook(tx)?;
                     check_read_deadline(hard_deadline)?;
                     let hashes = if retained.is_empty() {
                         Vec::new()
@@ -1088,9 +1092,18 @@ pub(crate) fn read_store<T>(
 fn read_store_now<T>(
     context: &RuntimeContext,
     deadline: std::time::Instant,
+    read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    read_store_timed(context, deadline, false, read)
+}
+
+fn read_store_timed<T>(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+    retry: bool,
     mut read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
 ) -> Result<T, String> {
-    read_store_bounded(context, deadline, Some(deadline), false, |conn| {
+    read_store_bounded(context, deadline, Some(deadline), retry, |conn| {
         let value = match conn {
             Some(conn) => her_memory::run_sql_within(conn, deadline, || read(Some(conn)))
                 .map_err(|message| InspectError::Fatal(message.to_string()))?,
@@ -1158,6 +1171,20 @@ pub(super) fn read_stored_values_checked_within(
     conn: &Connection,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<(&'static Setting, Value)>, InspectError> {
+    read_overlay(conn, deadline, false)
+}
+
+// Legacy reads can enable malformed switches, drop a route limit or clamp
+// a media cap. Neither migration nor the visual snapshot may do that.
+fn requires_visual_validation(key: &str) -> bool {
+    key == super::HARNESS_CONTEXT_TOKENS.key || key.starts_with("socialV2.media.") || tool_index(key).is_some()
+}
+
+fn read_overlay(
+    conn: &Connection,
+    deadline: Option<std::time::Instant>,
+    strict_visual: bool,
+) -> Result<Vec<(&'static Setting, Value)>, InspectError> {
     check_read_deadline(deadline)?;
     let mut statement = conn
         .prepare("SELECT key, value FROM settings")
@@ -1173,7 +1200,13 @@ pub(super) fn read_stored_values_checked_within(
         let Some(setting) = find(&key).filter(|setting| !setting.secret) else { continue };
         match serde_json::from_str::<Value>(&text).ok().and_then(|value| setting.storable(&value)) {
             Some(value) => values.push((setting, value)),
-            None if setting.confirmed() => return Err(InspectError::Fatal(STORAGE_ERROR.to_owned())),
+            // Null is invalid for these kinds. Carry it only in the visual
+            // snapshot so the affected read or primary can decline the grant.
+            None if strict_visual && requires_visual_validation(setting.key) => values.push((setting, Value::Null)),
+            None if setting.confirmed() || (strict_visual && matches!(
+                setting.key,
+                "harness.model" | "harness.routes" | "harness.firstRoute" | "harness.apiBaseUrl"
+            )) => return Err(InspectError::Fatal(STORAGE_ERROR.to_owned())),
             None if setting.kind.text_default().is_some() => {
                 report_refused_text(setting.key);
                 if let Some(value) = last_good_within(conn, setting, |_| true, deadline)? {
@@ -2628,8 +2661,8 @@ fn seed(
             || (setting.key.starts_with("allow.") && found.as_array().is_some_and(|items| {
                 !items.is_empty() && setting.read(document).as_array().is_some_and(Vec::is_empty)
             }));
-        let candidate = if own_write_only && setting.key != OWNER.key
-            && (!setting.access() || strict_list)
+        let candidate = if requires_visual_validation(setting.key)
+            || (own_write_only && setting.key != OWNER.key && (!setting.access() || strict_list))
         {
             // The legacy runtime compares IDs as strings. A lossy conversion such as
             // ["07001"] to [] would enable allowAllWhenEmpty.

@@ -1090,6 +1090,12 @@ fn status_reports_the_stored_role_and_role_mode() {
 #[path = "fixtures/media.rs"]
 mod media_fixtures;
 
+#[path = "fixtures/motion.rs"]
+mod motion;
+
+#[path = "fixtures/visual_reads.rs"]
+mod visual_reads;
+
 #[cfg(feature = "parity-clock")]
 #[path = "fixtures/media_window.rs"]
 mod media_window;
@@ -1116,6 +1122,475 @@ fn review_chat_market_sticker_reaches_model_as_images() {
         prompts[0]
     );
     rig.wait_texts(GROUP_KEY, 2);
+}
+
+fn synthetic_still(format: image::ImageFormat, width: u32) -> String {
+    use base64::Engine;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    if format == image::ImageFormat::Bmp {
+        let size = 54 + (3 * width).div_ceil(4) * 4 * 32;
+        let mut raw = vec![0; size as usize];
+        raw[..2].copy_from_slice(b"BM");
+        for (offset, n) in [(2, size), (10, 54), (14, 40), (18, width), (22, 32)] {
+            raw[offset..offset + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        raw[26] = 1;
+        raw[28] = 24;
+        return base64::engine::general_purpose::STANDARD.encode(raw);
+    }
+    image::DynamicImage::new_rgb8(width, 32)
+        .write_to(&mut bytes, format)
+        .unwrap();
+    base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+}
+
+#[cfg(feature = "parity-clock")]
+#[path = "fixtures/visual.rs"]
+mod video_fixtures;
+
+fn arm_visual_capture(rig: &Rig) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_her-cli"));
+    hide_window(&mut cmd);
+    assert!(cmd
+        .args([
+            "upstream-capture",
+            "arm",
+            "--route",
+            "harness",
+            "--runtime-root"
+        ])
+        .arg(&rig.root)
+        .env_remove("HER_RUNTIME_ROOT")
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn automatic_visual_input_sends_only_original_stills_and_never_replays_them() {
+    let bmp = synthetic_still(image::ImageFormat::Bmp, 48);
+    let png = synthetic_still(image::ImageFormat::Png, 47);
+    for (mode, model, key) in [
+        ("chat", "qwen3.8-flash", GROUP_KEY),
+        ("closed-agent", "qwen4-max", OWNER_KEY),
+    ] {
+        let mut rig = Rig::new(
+            model,
+            Seed {
+                mode,
+                config: json!({"harness":{"model":model}}),
+                ..Default::default()
+            },
+        );
+        let (first, second) = (bmp.clone(), png.clone());
+        lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
+            if action != "get_image" {
+                return None;
+            }
+            let data = match body["file"].as_str()? {
+                "first.jpg" => &first,
+                "second.jpg" => &second,
+                "damaged.jpg" => "YnJva2Vu",
+                _ => return None,
+            };
+            Some(json!({"status":"ok","retcode":0,"data":{"base64":data}}))
+        }));
+        rig.start();
+        let event = |id, segments| {
+            if key == GROUP_KEY {
+                group_event(id, 1001, "tester", "", segments)
+            } else {
+                private_event(id, OWNER, "owner", segments)
+            }
+        };
+        let message = event(
+            19191,
+            vec![
+                text_seg("Inspect the originals"),
+                json!({"type":"image","data":{"file":"first.jpg"}}),
+                json!({"type":"image","data":{"file":"ticket19.gif"}}),
+                json!({"type":"image","data":{"file":"damaged.jpg"}}),
+                json!({"type":"mface","data":{"file":"second.jpg"}}),
+            ],
+        );
+        rig.push(message.clone());
+        let first = rig.wait_prompts(1).remove(0);
+        assert_eq!(
+            first.images.len(),
+            2,
+            "{model} sent unsupported or sampled frames"
+        );
+        assert!(first.images[0] == format!("data:image/bmp;base64,{bmp}"));
+        assert!(first.images[1] == format!("data:image/png;base64,{png}"));
+        assert!(first.text.contains("Inspect the originals") && first.text.contains("不可用"));
+        assert_eq!(lock(&rig.model.requests)[0]["model"], model);
+        assert!(lock(&rig.model.requests)[0]
+            .get("reasoning_effort")
+            .is_none());
+        let wire = lock(&rig.model.requests)[0].to_string();
+        assert!(!wire.contains("first.jpg") && !wire.contains("second.jpg"));
+        rig.wait_texts(key, 1);
+        rig.push(message);
+        rig.push(event(19192, vec![text_seg("follow-up")]));
+        let next = rig.wait_prompts(2);
+        assert!(next[1].text.contains("follow-up"));
+        let wire = lock(&rig.model.requests)[1].to_string();
+        assert!(!wire.contains(&bmp) && !wire.contains(&png));
+        assert_eq!(rig.gateway_calls("get_image"), 4);
+    }
+}
+
+#[test]
+fn automatic_visual_input_treats_plain_qq_faces_as_text() {
+    let mut rig = Rig::new(
+        "visual-smiley",
+        Seed {
+            config: json!({"harness":{"model":"qwen4-max"}}),
+            ..Default::default()
+        },
+    );
+    rig.start();
+    for (i, id) in [19203, 19204].into_iter().enumerate() {
+        if i == 1 {
+            let (status, response) = rig.console(
+                "POST",
+                "/api/settings/conversation/set",
+                Some(&json!({
+                    "conversation":GROUP_KEY,"setting":"conversation.automaticVisualInput","value":false
+                })),
+            );
+            assert_eq!(status, 200, "{response}");
+        }
+        rig.push(group_event(
+            id,
+            1001,
+            "tester",
+            "",
+            vec![
+                text_seg("a plain smiley"),
+                json!({"type":"face","data":{"id":"14"}}),
+            ],
+        ));
+        let prompt = rig.wait_prompts(i + 1).pop().unwrap();
+        assert!(prompt.text.contains("a plain smiley"));
+        assert!(prompt.images.is_empty());
+        assert!(!prompt.text.contains("部分图片或视频不可用"));
+    }
+    assert_eq!(rig.gateway_calls("fetch_face_entity"), 0);
+}
+
+#[test]
+fn automatic_visual_input_refuses_gateway_thumbnails_even_with_inline_bytes() {
+    let mut rig = Rig::new(
+        "visual-thumbnail",
+        Seed {
+            config: json!({"harness":{"model":"qwen3.8-flash"}}),
+            ..Default::default()
+        },
+    );
+    let original = synthetic_still(image::ImageFormat::Png, 128);
+    let expected = format!("data:image/png;base64,{original}");
+    let thumbnail = synthetic_still(image::ImageFormat::Png, 64);
+    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
+        if action != "get_image" {
+            return None;
+        }
+        let (spec, bytes) = match body["file"].as_str()? {
+            "original.png" => (0, &original),
+            "smaller.png" => (720, &thumbnail),
+            _ => return None,
+        };
+        let url = format!("https://multimedia.nt.qq.com.cn/download?spec={spec}");
+        Some(json!({"status":"ok","data":{"base64":bytes,"url":url}}))
+    }));
+    rig.start();
+    rig.push(group_event(
+        19205,
+        1001,
+        "tester",
+        "",
+        vec![
+            text_seg("inspect full size"),
+            json!({"type":"image","data":{"file":"original.png"}}),
+            json!({"type":"image","data":{"file":"smaller.png"}}),
+        ],
+    ));
+    let prompt = rig.wait_prompts(1).remove(0);
+    assert_eq!(
+        prompt.images.len(),
+        1,
+        "gateway thumbnail reached the model"
+    );
+    assert_eq!(prompt.images[0], expected);
+    assert!(prompt.text.contains("inspect full size") && prompt.text.contains("不可用"));
+}
+
+#[test]
+fn automatic_visual_input_applies_explicit_limits_across_the_batch() {
+    for (label, caps, expected) in [
+        ("bytes", json!({"maxBytes":262_144}), vec![1900]),
+        ("count", json!({"maxCount":2}), vec![1900, 64]),
+        (
+            "pixels",
+            json!({"maxPixels":1_000_000}),
+            vec![1700, 1800, 1900, 64],
+        ),
+    ] {
+        let mut rig = Rig::new(
+            label,
+            Seed {
+                config: json!({
+                    "harness":{"model":"qwen4-max"},
+                    "socialV2":{"media":caps}
+                }),
+                ..Default::default()
+            },
+        );
+        lock(&rig.gateway).intercept = Some(Arc::new(|action, body| {
+            if action != "get_image" {
+                return None;
+            }
+            let width = body["file"].as_str()?.parse::<u32>().ok()?;
+            let data = synthetic_still(image::ImageFormat::Bmp, width);
+            Some(json!({"status":"ok","retcode":0,"data":{"base64":data}}))
+        }));
+        rig.start();
+        let mut parts = vec![text_seg("compare attachments")];
+        for width in [1700, 1800, 1900] {
+            parts.push(json!({"type":"image","data":{"file":width.to_string()}}));
+        }
+        parts.push(json!({"type":"image","data":{"file":"64","size":"999999"}}));
+        rig.push(group_event(19193, 1001, "tester", "", parts));
+        let prompt = rig.wait_prompts(1).remove(0);
+        let count = expected.len();
+        assert_eq!(prompt.images.len(), count, "{label} limit");
+        for (actual, width) in prompt.images.iter().zip(expected) {
+            let expected = synthetic_still(image::ImageFormat::Bmp, width);
+            assert!(actual == &format!("data:image/bmp;base64,{expected}"));
+        }
+    }
+}
+
+#[test]
+fn automatic_visual_input_cannot_be_reopened_after_revocation_and_replay() {
+    let mut rig = Rig::new(
+        "visual-revocation",
+        Seed {
+            config: json!({
+                "harness":{"routes":[{"id":"target","model":"qwen4-max"},{"id":"other","model":"other"}]}
+            }),
+            ..Default::default()
+        },
+    );
+    rig.start();
+    rig.push(group_event(
+        19194,
+        1001,
+        "tester",
+        "",
+        vec![text_seg("#SLOW#")],
+    ));
+    rig.wait_prompts(1);
+    let photo = group_event(
+        19195,
+        1001,
+        "tester",
+        "",
+        vec![
+            text_seg("waiting photo"),
+            json!({"type":"image","data":{"file":"ticket19.gif"}}),
+        ],
+    );
+    rig.push(photo.clone());
+    rig.push(group_event(19196, 1001, "tester", "", vec![]));
+    let db = rusqlite::Connection::open(rig.root.join("data/inbound.db")).unwrap();
+    let event = format!("{GROUP_KEY}|message:19195");
+    let stage = |id: i64| {
+        db.query_row(
+            "SELECT stage FROM inbound_events WHERE event_key=?1",
+            [format!("{GROUP_KEY}|message:{id}")],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    assert!(wait_for(LONG, || stage(19196).is_ok_and(|s| s == "handled")));
+    assert_eq!(stage(19195).unwrap(), "received");
+    let set = |action: &str, setting: &str, value: Option<Value>| {
+        let mut body = json!({"conversation":GROUP_KEY,"setting":setting});
+        if let Some(value) = value {
+            body["value"] = value;
+        }
+        let (status, response) = rig.console(
+            "POST",
+            &format!("/api/settings/conversation/{action}"),
+            Some(&body),
+        );
+        assert_eq!(status, 200, "{response}");
+    };
+    set(
+        "set",
+        "conversation.automaticVisualInput",
+        Some(json!(false)),
+    );
+    set("reset", "conversation.automaticVisualInput", None);
+    rig.model.release_slow.store(true, Ordering::SeqCst);
+    let next = rig.wait_prompts(2);
+    assert!(next[1].text.contains("waiting photo") && next[1].images.is_empty());
+    assert_eq!(rig.gateway_calls("get_image"), 0);
+    assert!(wait_for(LONG, || stage(19195).is_ok_and(|s| s == "handled")));
+    set("set", "conversation.route", Some(json!("other")));
+    rig.push(photo);
+    let mut child = rig.candidate.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE inbound_events SET stage='received' WHERE event_key=?1",
+            [event]
+        )
+        .unwrap(),
+        1
+    );
+    rig.start();
+    let replay = rig.wait_prompts(3);
+    assert!(replay[2].text.contains("waiting photo") && replay[2].images.is_empty());
+    assert_eq!(rig.gateway_calls("get_image"), 0);
+}
+
+#[test]
+fn automatic_visual_input_withdrawal_preserves_text_during_a_blocked_download() {
+    let mut rig = Rig::new(
+        "visual-withdrawal",
+        Seed {
+            config: json!({"harness":{"model":"qwen4-max"}}),
+            ..Default::default()
+        },
+    );
+    lock(&rig.gateway).hold_images = true;
+    rig.start();
+    let message = |id| {
+        group_event(
+            id,
+            1001,
+            "tester",
+            "",
+            vec![
+                text_seg("Question with a picture"),
+                json!({"type":"image","data":{"file":"ticket24-hold.gif"}}),
+            ],
+        )
+    };
+    rig.push(message(19198));
+    assert!(wait_for(LONG, || rig.gateway_calls("get_image") == 1));
+    let (status, response) = rig.console(
+        "POST",
+        "/api/settings/conversation/set",
+        Some(&json!({
+            "conversation":GROUP_KEY,"setting":"conversation.automaticVisualInput","value":false
+        })),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert!(
+        wait_for(Duration::from_secs(5), || !rig.model.prompts().is_empty()),
+        "withdrawal waited for the acquisition deadline"
+    );
+    lock(&rig.gateway).hold_images = false;
+    rig.push(message(19199));
+    for prompt in rig.wait_prompts(2) {
+        assert!(prompt.images.is_empty());
+        assert!(prompt.text.contains("Question with a picture") && prompt.text.contains("不可用"));
+    }
+    assert_eq!(rig.gateway_calls("get_image"), 1);
+}
+
+#[test]
+fn automatic_visual_input_cannot_inherit_legacy_work_after_an_inflight_switch() {
+    let mut rig = Rig::new(
+        "visual-legacy",
+        Seed {
+            config: json!({"harness":{"routes":[
+                {"id":"other","model":"another-model"},
+                {"id":"target","model":"qwen3.8-flash"}
+            ]}}),
+            ..Default::default()
+        },
+    );
+    lock(&rig.gateway).hold_images = true;
+    rig.start();
+    rig.push(group_event(
+        19201,
+        1001,
+        "tester",
+        "",
+        vec![
+            text_seg("legacy message"),
+            json!({"type":"image","data":{"file":"ticket24-hold.gif"}}),
+        ],
+    ));
+    assert!(wait_for(LONG, || rig.gateway_calls("get_image") == 1));
+    let (status, response) = rig.console(
+        "POST",
+        "/api/settings/conversation/set",
+        Some(&json!({
+            "conversation":GROUP_KEY,"setting":"conversation.route","value":"target"
+        })),
+    );
+    assert_eq!(status, 200, "{response}");
+    lock(&rig.gateway).hold_images = false;
+    let first = rig.wait_prompts(1).remove(0);
+    assert_eq!(lock(&rig.model.requests)[0]["model"], "qwen3.8-flash");
+    assert!(
+        first.images.is_empty(),
+        "a switched target received a normalized legacy image"
+    );
+}
+
+#[test]
+fn automatic_visual_input_checks_declared_file_bytes_on_an_idless_message() {
+    let mut rig = Rig::new(
+        "visual-size",
+        Seed {
+            config: json!({"harness":{"model":"qwen3.8-flash"}}),
+            ..Default::default()
+        },
+    );
+    let data = synthetic_still(image::ImageFormat::Bmp, 64);
+    let expected = format!("data:image/bmp;base64,{data}");
+    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
+        if action != "get_image" {
+            return None;
+        }
+        let bytes = if body["file"] == "gateway.bmp" {
+            6197
+        } else {
+            6198
+        };
+        Some(json!({"status":"ok","retcode":0,"data":{"base64":data,"file_size":bytes}}))
+    }));
+    rig.start();
+    let mut message = group_event(
+        19202,
+        1001,
+        "tester",
+        "",
+        vec![
+            text_seg("check original lengths"),
+            json!({"type":"image","data":{"file":"correct.bmp","file_size":"6198","size":"42"}}),
+            json!({"type":"image","data":{"file":"mismatch.bmp","file_size":"6199"}}),
+            json!({"type":"image","data":{"file":"gateway.bmp"}}),
+            json!({"type":"video","data":{"file":"motion.mp4"}}),
+        ],
+    );
+    message.as_object_mut().unwrap().remove("message_id");
+    rig.push(message);
+    let first = rig.wait_prompts(1).remove(0);
+    assert_eq!(
+        first.images.len(),
+        1,
+        "a mismatched byte count granted an original"
+    );
+    assert_eq!(first.images[0], expected);
+    assert!(first.text.contains("不可用"));
 }
 
 #[test]
@@ -3142,7 +3617,7 @@ fn install_t249_fake_curl(root: &Path) -> PathBuf {
     fs::create_dir_all(&bin_dir).unwrap();
     fs::write(root.join("voice-fixture.silk"), t249_silk_bytes(20)).unwrap();
     let script = format!(
-        "#!/bin/sh\ncat >/dev/null\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\ncat \"{}\"\n",
+        "#!/bin/sh\nid=$(sed -n 's|.*fixture.invalid/clip-\\([0-9]*\\)?.*|\\1|p')\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\nif [ -n \"$id\" ]; then file=\"$(dirname \"$0\")/clip-$id\"; echo read >> \"$file.read\"; cat \"$file\"; else cat \"{}\"; fi\n",
         root.join("voice-fixture.silk").display()
     );
     let exe = bin_dir.join("curl");
@@ -3164,9 +3639,11 @@ fn install_t249_fake_curl(root: &Path) -> PathBuf {
         format!(
             r#"using System; using System.IO;
 class Curl {{ static int Main(string[] args) {{
-  Console.In.ReadToEnd();
+  var clip = System.Text.RegularExpressions.Regex.Match(Console.In.ReadToEnd(), @"fixture\.invalid/(clip-[0-9]+)\?");
   byte[] head = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n\r\n");
-  byte[] body = File.ReadAllBytes("{escaped_silk}");
+  string path = clip.Success ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, clip.Groups[1].Value) : "{escaped_silk}";
+  if (clip.Success) File.AppendAllText(path + ".read", "read\n");
+  byte[] body = File.ReadAllBytes(path);
   using (var stdout = Console.OpenStandardOutput()) {{
     stdout.Write(head, 0, head.Length);
     stdout.Write(body, 0, body.Length);

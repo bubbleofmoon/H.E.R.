@@ -656,9 +656,11 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         if (choice === '') {
           await resetConversationSetting(conversationKey, key, baseline.revision);
         } else {
-          const value = key === 'conversation.temporary' ? choice === 'true' : choice;
+          const value = key === routePolicyKey || key === 'conversation.search' ? choice : choice === 'true';
           await setConversationSetting(conversationKey, key, value, baseline.revision);
         }
+        // Reset can restore the same unset revision that a prior conflict rejected.
+        delete rejectedPolicies.current[key];
         writtenPolicies[key] = draft;
         wroteAny = true;
       } catch (err) {
@@ -1224,7 +1226,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   if (!saved) return;
                   const next = { ...policyDrafts };
                   if (!busy && value === saved.stored) delete next[key];
-                  else next[key] = { choice: value, baseline: saved };
+                  else next[key] = { choice: value, baseline: policyDrafts[key]?.baseline ?? saved };
                   setPolicyDrafts(next);
                 }}
               />

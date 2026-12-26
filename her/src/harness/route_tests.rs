@@ -2273,3 +2273,6 @@ async fn stream_non_sse_200_json_errors_classify_quota_and_refusal_and_fail_over
     );
     rig_refusal.no_more_requests().await;
 }
+
+include!("visual_echo_tests.rs");
+include!("visual_capacity_tests.rs");

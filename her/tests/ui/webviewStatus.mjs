@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -5,7 +6,7 @@ import { createConnection } from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { CONSOLE_TOKEN } from './fixture.mjs';
+import { CONSOLE_TOKEN, GROUP_KEY, GROUP2_KEY } from './fixture.mjs';
 
 const exec = promisify(execFile);
 
@@ -75,6 +76,12 @@ function makeControl(port, token, child) {
           return false;
         }
         throw error;
+      }
+    },
+    async pressNavigationKey(key) {
+      const windowsVirtualKeyCode = { Tab: 9, End: 35, Home: 36 }[key];
+      for (const type of ['rawKeyDown', 'keyUp']) {
+        await cdp('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode });
       }
     },
     async pressEnter() {
@@ -367,4 +374,101 @@ export async function verifySharedStatusWebView(control, origin) {
     })()`).catch(() => {});
     await control.cdp('Page.removeScriptToEvaluateOnNewDocument', { identifier: installed.identifier }).catch(() => {});
   }
+}
+
+export async function verifyVisualInputWebView(control, { api, origin }) {
+  const setting = 'conversation.automaticVisualInput';
+  const read = async stored => {
+    const view = await api('/api/settings/conversations');
+    assert.equal(view.storeError ?? null, null);
+    const check = (conversation, expected) => {
+      const row = view.conversations.find(item => item.conversation === conversation);
+      assert.equal(row?.admitted, true, conversation);
+      assert.deepEqual(row.settings[setting], { stored: expected, storedNone: false, value: expected ?? true });
+      const revision = view.editRevisions[conversation][setting];
+      assert.match(revision, /.+/);
+      return revision;
+    };
+    return { revision: check(GROUP_KEY, stored), other: check(GROUP2_KEY, null) };
+  };
+
+  await control.evaluate("location.assign('/conversations')");
+  await waitFor(() => control.duringNavigation(`
+    location.origin === ${JSON.stringify(origin)} && location.pathname === '/conversations'
+      && Boolean(document.querySelector('table tbody tr[tabindex]'))
+  `), 'the conversation list');
+  // Observe the real requests without replacing any responses.
+  await control.evaluate(`(() => {
+    const originalFetch = window.fetch.bind(window);
+    window.visualWrites = [];
+    window.fetch = (input, init) => {
+      const path = new URL(input instanceof Request ? input.url : input, location.href).pathname;
+      if (init?.method === 'POST' && path.startsWith('/api/settings/conversation/')) {
+        window.visualWrites.push({ path, body: JSON.parse(init.body) });
+      }
+      return originalFetch(input, init);
+    };
+  })()`);
+
+  const inspect = expression => control.evaluate(`(() => {
+    const drawer = document.querySelector('aside[aria-label="右侧详情检视抽屉"]');
+    const find = (selector, text) => [...drawer.querySelectorAll(selector)].find(el => el.innerText.trim() === text);
+    const visual = drawer && find('label', '自动附带图片和视频')?.control;
+    const hint = visual && document.getElementById(visual.getAttribute('aria-describedby'));
+    return (${expression});
+  })()`);
+  const focus = (expression, label) => waitFor(() => inspect(`(() => {
+    const target = ${expression};
+    if (!target || target.disabled) return false;
+    target.focus();
+    return document.activeElement === target;
+  })()`), label);
+  const saved = stored => waitFor(() => inspect(`
+    visual && !visual.disabled && visual.value === ${JSON.stringify(String(stored ?? ''))}
+      && !drawer.innerText.includes('有未保存的更改')
+      && hint?.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+      && hint.innerText.includes('${stored === null ? '已保存为开启（默认）' : '已保存为关闭（本会话指定）'}')
+      && hint.innerText
+  `), `saved visual input (${stored ?? 'default'})`);
+  const open = async stored => {
+    await focus(`[...document.querySelectorAll('table tbody tr')].find(row =>
+      row.innerText.includes(${JSON.stringify(GROUP_KEY)}))`, 'fixture conversation');
+    await control.pressEnter();
+    await focus(`drawer && find('[role="tab"]', '单会话设置')`, 'conversation settings tab');
+    await control.pressEnter();
+    const hint = await saved(stored);
+    assert.match(hint, /完整原文件.*原声.*位置.*元数据.*模型只理解画面/);
+    if (stored === null) assert.match(hint, /首选路由不支持/);
+  };
+  const writes = [];
+  const save = async (before, stored) => {
+    const reset = stored === null;
+    await focus("find('label', '单会话临时模式')?.control", 'temporary mode before automatic visual input');
+    await control.pressNavigationKey('Tab');
+    assert(await inspect('document.activeElement === visual'), 'Tab reaches automatic visual input');
+    await control.pressNavigationKey(reset ? 'Home' : 'End');
+    assert.equal(await inspect('visual.value'), String(stored ?? ''));
+    await focus("find('footer button', '保存')", 'enabled save button');
+    await control.pressEnter();
+    await saved(stored);
+    writes.push({
+      path: `/api/settings/conversation/${reset ? 'reset' : 'set'}`,
+      body: { conversation: GROUP_KEY, setting, expectedRevision: before.revision, ...(reset ? {} : { value: stored }) },
+    });
+    assert.deepEqual(await control.evaluate('window.visualWrites'), writes);
+    const after = await read(stored);
+    assert.notEqual(after.revision, before.revision);
+    assert.equal(after.other, before.other, 'second conversation revision unchanged');
+    return after;
+  };
+
+  const initial = await read(null);
+  await open(null);
+  const off = await save(initial, false);
+  await focus(`drawer.querySelector('[aria-label="关闭抽屉"]')`, 'close drawer');
+  await control.pressEnter();
+  await waitFor(() => inspect('!drawer'), 'drawer closed');
+  await open(false);
+  assert.deepEqual(await read(false), off);
+  await save(off, null);
 }

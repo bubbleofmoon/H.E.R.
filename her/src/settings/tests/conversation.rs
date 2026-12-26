@@ -33,6 +33,73 @@ fn conversation_entry(context: &RuntimeContext, conversation: &str) -> Option<Va
 }
 
 #[test]
+fn automatic_visual_input_defaults_on_and_tracks_live_permissions() {
+    let (root, context) = settings_fixture("automatic visual input");
+    std::fs::write(root.0.join("config/harness-api-key"), "local-fixture-credential").unwrap();
+    let key = "conversation.automaticVisualInput";
+    let status = "automaticVisualInputStatus";
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({"routes":[
+            {"id":"flash","model":"qwen3.8-flash"},
+            {"id":"max","model":"qwen4-max"},
+            {"id":"other","model":"qwen4-max-preview"},
+            {"id":"responses","model":"qwen4-max","protocol":"responses"}
+        ]});
+    });
+    let row = |ctx| conversation_entry(ctx, OWNER_CHAT).unwrap();
+    assert_eq!(row(&context)["settings"][key]["value"], true);
+    assert_eq!(row(&context)[status], "enabled");
+    let rev = || conversations_view(&context)["editRevisions"][OWNER_CHAT][key].clone();
+    let before = rev();
+    let change = |action: &str, revision: Value| {
+        let mut body = json!({"conversation": OWNER_CHAT, "setting":key, "expectedRevision":revision});
+        if action == "set" {
+            body["value"] = json!(false);
+        }
+        post(&context, &format!("/api/settings/conversation/{action}"), body)
+    };
+    assert_eq!(change("set", before.clone()).0, 200);
+    assert_eq!(change("reset", before).0, 409);
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    assert_eq!(row(&reopened)["settings"][key]["stored"], false);
+    assert_eq!(row(&reopened)[status], "disabled");
+    admit_groups(&root, json!([7001]));
+    assert_eq!(conversation_entry(&context, KEPT_GROUP).unwrap()[status], "enabled");
+    assert_eq!(change("reset", rev()).0, 200);
+    assert_eq!(row(&context)["settings"][key], json!({"stored":null,"storedNone":false,"value":true}));
+    for (route, expected) in [("other","ineligibleRoute"), ("responses","ineligibleRoute"), ("max","enabled")] {
+        assert_eq!(set_route(&context, OWNER_CHAT, json!(route)).0, 200);
+        assert_eq!(row(&context)[status], expected);
+    }
+    write_config(&root, |cfg| cfg["harness"]["imageInput"] = json!(false));
+    assert_eq!(row(&context)[status], "globalDisabled");
+    let db = rusqlite::Connection::open(settings_db(&root)).unwrap();
+    db.execute("UPDATE conversation_settings SET value='42' WHERE key=?1", [ROUTE]).unwrap();
+    assert_eq!(row(&context)[status], "unavailable");
+}
+
+#[test]
+fn automatic_visual_input_excludes_subscription_hosts() {
+    let (root, _) = settings_fixture("visual subscription hosts");
+    std::fs::write(root.0.join("config/harness-api-key"), "local-fixture-credential").unwrap();
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"qwen4-max"}));
+    for (host, expected) in [
+        ("dashscope.aliyuncs.com", "enabled"),
+        ("token-plan.cn-beijing.maas.aliyuncs.com", "ineligibleRoute"),
+        ("tokenplan.example.test", "ineligibleRoute"),
+        ("coding-intl.dashscope.aliyuncs.com", "ineligibleRoute"),
+        ("llm-fixture.cn-beijing.maas.aliyuncs.com", "enabled"),
+    ] {
+        // The file credential is bound to the default endpoint.
+        let deps = json!({"model":format!("https://{host}/v1"),"onebot":"http://127.0.0.1:49103"});
+        std::fs::write(root.0.join("dependencies.json"), deps.to_string()).unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let row = conversation_entry(&context, OWNER_CHAT).unwrap();
+        assert_eq!(row["automaticVisualInputStatus"], expected, "{host}");
+    }
+}
+
+#[test]
 fn conversation_revision_two_editors_have_one_winner_and_one_audit() {
     let (root, context) = settings_fixture("two scoped editors");
     let setting = "conversation.voiceTts";
@@ -704,7 +771,7 @@ fn conversation_settings_registry_agrees_with_the_engine_reader() {
         assert!(crate::settings::find(setting.key).is_none(), "{} is not a global setting", setting.key);
         assert_eq!(crate::settings::find_conversation(setting.key).map(|found| found.key), Some(setting.key));
         assert!(
-            setting.key == "conversation.forwardLongReplies"
+            matches!(setting.key, "conversation.forwardLongReplies" | "conversation.automaticVisualInput")
                 || globals.iter().any(|global| global.key == setting.global.key),
             "{}: its global setting is registered",
             setting.key
@@ -747,6 +814,11 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
                 "key": "conversation.search", "scope": "conversation", "group": "model and cost", "label": "Search permission",
                 "hint": crate::settings::CONVERSATION_SEARCH.hint, "applies": "live",
                 "kind": {"type":"choice", "options":["route","managed","off"]}, "default":"route", "global":"webSearch.mode",
+            },
+            {
+                "key": "conversation.automaticVisualInput", "scope":"conversation", "group":"model and cost",
+                "label":"Automatic visual input", "hint":crate::settings::AUTOMATIC_VISUAL_INPUT.hint,
+                "applies":"live", "kind":{"type":"switch"}, "default":true, "global":"conversation.automaticVisualInput",
             },
             {
                 "key": crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.key,
@@ -792,7 +864,8 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
     );
     assert_eq!(
         body["conversations"],
-        json!([{"conversation": OWNER_CHAT, "admitted": true, "settings": {
+        json!([{"conversation": OWNER_CHAT, "admitted": true, "automaticVisualInputStatus":"unavailable", "settings": {
+            "conversation.automaticVisualInput": {"stored": null, "storedNone": false, "value": true},
             ROUTE: {"stored": null, "storedNone": false, "value": null},
             "conversation.search": {"stored": null, "storedNone": false, "value": "route"},
             "conversation.voiceTranscription": {"stored": null, "storedNone": false, "value": false},
@@ -1442,4 +1515,323 @@ fn temporary_scope_is_independent_of_recall_and_exposes_a_revocation_revision() 
     let (temporary, restored) = crate::settings::temporary(&context, &cfg, OWNER_CHAT).unwrap();
     assert!(!temporary && restored > revoked);
     assert_eq!(crate::settings::LEARNING_MODE.read(&cfg), "scheduled");
+}
+
+#[test]
+fn automatic_visual_input_requires_a_known_policy_even_when_the_file_has_a_working_primary() {
+    let (root, context) = settings_fixture("visual invalid policy");
+    std::fs::write(root.0.join("config/harness-api-key"), "local-fixture-credential").unwrap();
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({"routes":[{"id":"a","model":"qwen3.8-flash"}]});
+    });
+    let status = || conversation_entry(&context, OWNER_CHAT).unwrap()["automaticVisualInputStatus"].clone();
+    assert_eq!(status(),"enabled");
+    assert_eq!(post(&context,"/api/settings/set",json!({"setting":"harness.firstRoute","value":"a"})).0,200);
+    let db = rusqlite::Connection::open(settings_db(&root)).unwrap();
+    db.execute("UPDATE settings SET value='false' WHERE key='harness.firstRoute'", []).unwrap();
+    assert_eq!(status(),"unavailable");
+    db.execute("UPDATE settings SET value='null' WHERE key='harness.firstRoute'", []).unwrap();
+    assert_eq!(status(),"enabled");
+    let setting = "conversation.automaticVisualInput";
+    assert_eq!(post(&context,"/api/settings/conversation/set",json!({"setting":setting,"value":true,"conversation":OWNER_CHAT})).0,200);
+    db.execute("UPDATE conversation_settings SET value='null' WHERE key=?1",[setting]).unwrap();
+    assert_eq!(status(),"unavailable");
+}
+
+fn visual_fixture() -> (FixtureRoot, RuntimeContext) {
+    let (root, context) = settings_fixture("visual permissions");
+    std::fs::write(root.0.join("config/harness-api-key"), "local-fixture-credential").unwrap();
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({"routes":[{"id":"a","model":"qwen3.8-flash"}]});
+    });
+    (root, context)
+}
+
+fn visual_access(context: &RuntimeContext) -> crate::media::visual::wake::Access {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let (policy, access) = crate::settings::visual_input_for(context, OWNER_CHAT, end, true, crate::settings::VisualRead::Preflight).unwrap();
+    assert!(matches!(policy, crate::settings::VisualPolicy::Enabled(_)));
+    access
+}
+
+fn visual_policy(context: &RuntimeContext) -> crate::settings::VisualPolicy {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    crate::settings::visual_input(context, OWNER_CHAT, end).unwrap()
+}
+
+fn visual_unavailable(context: &RuntimeContext) -> bool {
+    let row = conversation_entry(context, OWNER_CHAT).unwrap();
+    row["automaticVisualInputStatus"] == "unavailable"
+        && matches!(visual_policy(context), crate::settings::VisualPolicy::Denied("unavailable"))
+}
+
+#[test]
+fn automatic_visual_input_requires_readable_explicit_caps_before_and_after_seeding() {
+    use crate::settings::VisualPolicy::{Enabled, Other};
+    let (root, context) = visual_fixture();
+    let Enabled(uncapped) = visual_policy(&context) else { panic!("absent limits") };
+    assert_eq!((uncapped.bytes, uncapped.count, uncapped.pixels), (None, 314, 64_000_000));
+    let mut granted = Vec::new();
+    for (name, min, max) in [("maxBytes", 262_144, 20_971_520), ("maxCount", 1, 8), ("maxPixels", 1_000_000, 64_000_000)] {
+        for bad in [Value::Null, json!("2"), json!(false), json!(0), json!(-1), json!(min - 1), json!(max + 1)] {
+            write_config(&root, |cfg| cfg["socialV2"] = json!({"media":{(name):bad}}));
+            if !visual_unavailable(&context) {
+                granted.push(format!("{name}={bad}"));
+            }
+        }
+    }
+    let invalid = json!({"maxBytes":1,"maxCount":9,"maxPixels":3});
+    write_config(&root, |cfg| cfg["socialV2"]["media"] = invalid.clone());
+    context.migrate_settings_from_config_json().unwrap();
+    if !visual_unavailable(&context) || stored_config(&root)["socialV2"]["media"] != invalid {
+        granted.push("migration".into());
+    }
+    let set = |key, value| { crate::settings::apply(&context, key, &value, "owner", "console").unwrap(); };
+    set("socialV2.media.maxCount", json!(2));
+    if !visual_unavailable(&context) {
+        granted.push("partial repair".into());
+    }
+    set("socialV2.media.maxBytes", json!(262_144));
+    set("socialV2.media.maxPixels", json!(1_000_000));
+    let Enabled(capped) = visual_policy(&context) else { panic!("valid overrides") };
+    assert_eq!((capped.bytes, capped.count, capped.pixels), (Some(262_144), 2, 1_000_000));
+    for bad in [Value::Null, json!(false), json!({"media":null}), json!({"media":[]})] {
+        write_config(&root, |cfg| cfg["socialV2"] = bad.clone());
+        if !visual_unavailable(&context) {
+            granted.push(format!("parent {bad}"));
+        }
+    }
+    write_config(&root, |cfg| cfg["socialV2"] = json!({}));
+    let db = StoreProbe::at(&root.0);
+    for (key, valid) in [
+        ("socialV2.media.maxBytes", 262_144), ("socialV2.media.maxCount", 2), ("socialV2.media.maxPixels", 1_000_000)
+    ] {
+        db.set_value(key, "null");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        assert!(!matches!(crate::settings::visual_input(&context, OWNER_CHAT, end), Ok(Enabled(_))));
+        db.set_value(key, &valid.to_string());
+    }
+    set("harness.routes", json!([{"id":"a","model":"other"}]));
+    write_config(&root, |cfg| cfg["socialV2"] = json!({"media":null}));
+    assert!(matches!(visual_policy(&context), Other));
+    assert!(granted.is_empty(), "invalid visual caps accepted: {granted:?}");
+}
+
+#[test]
+fn automatic_visual_input_requires_an_explicit_endpoint_to_take_effect() {
+    use crate::settings::VisualPolicy::{Enabled, Other};
+    let (root, context) = visual_fixture();
+    let key = "harness.apiBaseUrl";
+    let baseline = json!(context.dependency_url("model").unwrap());
+    let file = |value| write_config(&root, |cfg| cfg["harness"]["apiBaseUrl"] = value);
+    for valid in [Value::Null, baseline.clone()] {
+        file(valid);
+        assert!(matches!(visual_policy(&context), Enabled(_)));
+    }
+    let mut granted = Vec::new();
+    for (name, bad) in [
+        ("empty", json!("")), ("type", json!(false)),
+        ("suppressed", json!("https://example.test/local-fixture-credential")),
+        ("unbound", json!("https://example.test/other")), ("url", json!("bad")),
+    ] {
+        file(bad);
+        if !visual_unavailable(&context) {
+            granted.push(name);
+        }
+    }
+    context.migrate_settings_from_config_json().unwrap();
+    if !visual_unavailable(&context) {
+        granted.push("migration");
+    }
+    crate::settings::apply(&context, key, &baseline, "owner", "console").unwrap();
+    assert!(matches!(visual_policy(&context), Enabled(_)), "valid managed override");
+    crate::settings::reset(&context, key, "owner").unwrap();
+    file(json!(false));
+    assert!(matches!(visual_policy(&context), Enabled(_)), "committed reset overrides file");
+    write_config(&root, |cfg| cfg["harness"] = Value::Null);
+    if !visual_unavailable(&context) {
+        granted.push("null parent with stored routes");
+    }
+    write_config(&root, |cfg| { cfg.as_object_mut().unwrap().remove("harness"); });
+    assert!(matches!(visual_policy(&context), Enabled(_)), "missing parent with stored routes");
+    crate::settings::apply(&context, "harness.routes", &json!([{"id":"a","model":"other"}]), "owner", "console").unwrap();
+    assert!(matches!(visual_policy(&context), Other));
+    assert!(granted.is_empty(), "invalid visual destination accepted: {granted:?}");
+}
+
+#[test]
+fn automatic_visual_input_retires_grants_after_a_context_window_is_restored() {
+    let (_root, context) = visual_fixture();
+    let set = |n| {
+        crate::settings::apply(&context, "harness.contextTokens", &json!({"a":n}), "owner", "console").unwrap();
+    };
+    let grant = || {
+        let crate::settings::VisualPolicy::Enabled(permission) = visual_policy(&context) else { panic!("grant") };
+        permission
+    };
+    set(32_000);
+    let before = grant();
+    assert!(before == grant(), "a read alone must keep the grant");
+    set(16_000);
+    assert!(grant().input_capacity < before.input_capacity);
+    set(32_000);
+    let restored = grant();
+    assert_eq!(restored.input_capacity, before.input_capacity);
+    assert!(before != restored, "restoring a window cannot revive the previous grant");
+}
+
+#[test]
+fn automatic_visual_input_retries_transient_contention_only_before_dispatch() {
+    use crate::media::visual::{Batch, Intake};
+    use crate::settings::{OVERLAY_SNAPSHOT_SQL_HOOK, VisualPolicy, VisualRead};
+    use rusqlite::ffi::{SQLITE_BUSY_RECOVERY, SQLITE_CORRUPT};
+    use std::time::{Duration, Instant};
+
+    let (_root, context) = visual_fixture();
+    context.migrate_settings_from_config_json().unwrap();
+    let cfg = context.load_config().unwrap();
+    let end = || Instant::now() + Duration::from_secs(1);
+    let VisualPolicy::Enabled(permission) = crate::settings::visual_input(&context, OWNER_CHAT, end()).unwrap()
+    else { panic!("expected visual route") };
+    let batch = Batch::new(permission.into(), None);
+    let probe = |code, read: &dyn Fn() -> bool| {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = calls.clone();
+        OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |tx| {
+                let busy: i64 = tx.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+                assert_eq!(busy, 0);
+                count.set(count.get() + 1);
+                if count.get() <= 2 {
+                    return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
+                }
+                Ok(())
+            }));
+        });
+        let allowed = read();
+        OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
+        (allowed, calls.get())
+    };
+    let capture = || matches!(Intake::capture(
+        &context, &cfg, OWNER_CHAT, "receipt".into(), &crate::social_state::ModeStamp::default(), true,
+    ), Intake::Live { .. });
+    assert_eq!(probe(SQLITE_CORRUPT, &capture), (false, 1));
+    assert_eq!(probe(SQLITE_BUSY_RECOVERY, &capture), (true, 3), "receipt lost to transient readers");
+    let preflight = || batch.current(&context, end(), true, VisualRead::Preflight);
+    assert_eq!(probe(SQLITE_BUSY_RECOVERY, &preflight), (true, 3));
+    let dispatch = || batch.current(&context, end(), true, VisualRead::Immediate);
+    assert_eq!(probe(SQLITE_BUSY_RECOVERY, &dispatch), (false, 2));
+    assert!(!preflight(), "dispatch refusal must remain sticky");
+}
+
+#[test]
+fn automatic_visual_input_distinguishes_missing_wake_switches_from_malformed_ones() {
+    use crate::media::visual::wake::{Guard, INLINE, RECENT, UNREAD};
+    let (root, context) = visual_fixture();
+    let guard = Guard::new(visual_access(&context));
+    assert!(guard.allows(INLINE | UNREAD | RECENT));
+    for (social, expected) in [
+        (json!({"tools":{"getUnread":"false"}}), INLINE | RECENT),
+        (json!({"tools":{"getRecent":null}}), INLINE | UNREAD),
+        (json!({"tools":[]}), INLINE),
+        (json!({"context":{"inlineWakeMessages":1}}), UNREAD | RECENT),
+        (json!({"context":null}), UNREAD | RECENT),
+        (json!({"tools":{},"context":{}}), INLINE | UNREAD | RECENT),
+    ] {
+        write_config(&root, |cfg| cfg["socialV2"] = social.clone());
+        let access = visual_access(&context);
+        assert_eq!(Guard::new(access).mask() & (INLINE | UNREAD | RECENT), expected, "{social}");
+        guard.observe(access);
+    }
+    assert!(!guard.allows(UNREAD), "repair cannot renew a withdrawn read in this Wake");
+    write_config(&root, |cfg| cfg["socialV2"] = json!(false));
+    assert!(visual_unavailable(&context), "an unreadable socialV2 parent denies the whole grant");
+}
+
+#[test]
+fn automatic_visual_input_never_inherits_corrupt_wake_permissions_through_the_store() {
+    use crate::media::visual::wake::{sender, Guard, RECENT, UNREAD, WAIT};
+    let (root, context) = visual_fixture();
+    write_config(&root, |cfg| {
+        cfg["socialV2"] = json!({"tools":{"getUnread":null,"getImages":true}});
+    });
+    context.migrate_settings_from_config_json().unwrap();
+    let mut granted = Vec::new();
+    let allows_unread = || Guard::new(visual_access(&context)).allows(UNREAD);
+    if allows_unread() {
+        granted.push("migration");
+    }
+    assert!(crate::settings::tool_enabled(&context.load_config().unwrap(), "getUnread"));
+    write_config(&root, |cfg| cfg["socialV2"] = json!({"tools":null}));
+    if allows_unread() {
+        granted.push("null tools with stored sibling");
+    }
+    write_config(&root, |cfg| cfg["socialV2"] = json!({}));
+    let db = StoreProbe::at(&root.0);
+    let initial = Guard::new(visual_access(&context)).mask();
+    for (name, bit, invalid) in [
+        ("getUnread", UNREAD, "null"),
+        ("getRecent", RECENT, "42"),
+        ("waitMessages", WAIT, "invalid"),
+        ("sendMessage", sender("qq_send_message").unwrap(), "[]"),
+        ("sendBurst", sender("qq_send_burst").unwrap(), "null"),
+        ("sendGroup", sender("qq_send_group_message").unwrap(), "42"),
+        ("sendPrivate", sender("qq_send_private_message").unwrap(), "{}"),
+        ("reply", sender("qq_reply").unwrap(), "0"),
+    ] {
+        let key = format!("socialV2.tools.{name}");
+        crate::settings::apply(&context, &key, &json!(true), "owner", "console").unwrap();
+        let guard = Guard::new(visual_access(&context));
+        assert_eq!(guard.mask(), initial);
+        db.set_value(&key, invalid);
+        guard.observe(visual_access(&context));
+        db.set_value(&key, "true");
+        let repaired = visual_access(&context);
+        guard.observe(repaired);
+        assert_eq!(Guard::new(repaired).mask(), initial);
+        if guard.allows(bit) {
+            granted.push(name);
+        }
+        assert!(guard.allows(initial & !bit), "unrelated permissions changed for {name}");
+    }
+    assert!(granted.is_empty(), "corrupt settings granted visual reads: {granted:?}");
+}
+
+#[test]
+fn automatic_visual_input_requires_a_readable_primary_context_window() {
+    use crate::media::visual::Intake;
+    let (root, context) = visual_fixture();
+    let capture = || Intake::capture(
+        &context, &context.load_config().unwrap(), OWNER_CHAT, "receipt".into(),
+        &crate::social_state::ModeStamp::default(), true,
+    );
+    let status = || conversation_entry(&context, OWNER_CHAT).unwrap()["automaticVisualInputStatus"].clone();
+    let mut granted = Vec::new();
+    let mut check = |case| {
+        if !matches!(capture(), Intake::Restricted) || status() != "unavailable" {
+            granted.push(case);
+        }
+    };
+    for tokens in [json!({}), json!({"other":999}), json!({"a":32_000,"other":null})] {
+        write_config(&root, |cfg| cfg["harness"]["contextTokens"] = tokens);
+        assert!(matches!(capture(), Intake::Live { .. }));
+    }
+    for tokens in [Value::Null, json!([]), json!({"a":"32000"}), json!({"a":999})] {
+        write_config(&root, |cfg| cfg["harness"]["contextTokens"] = tokens);
+        check("file");
+    }
+    context.migrate_settings_from_config_json().unwrap();
+    check("migration");
+    let key = "harness.contextTokens";
+    crate::settings::apply(&context, key, &json!({"a":32_000}), "owner", "console").unwrap();
+    let Intake::Live { permission, .. } = capture() else { panic!("valid override") };
+    assert!(permission.input_capacity <= 32_000);
+    let db = StoreProbe::at(&root.0);
+    for bad in ["null", "invalid", r#"{"a":999}"#] {
+        db.set_value(key, bad);
+        check("store");
+    }
+    crate::settings::apply(&context, "harness.routes", &json!([{"id":"a","model":"other"}]), "owner", "console").unwrap();
+    assert!(matches!(capture(), Intake::Other), "unrelated model keeps its legacy path");
+    assert!(granted.is_empty(), "invalid visual window accepted: {granted:?}");
 }

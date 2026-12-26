@@ -36,7 +36,7 @@ export async function withWebView(cli, fixture, run) {
     '*S-1-5-18:(F)', '*S-1-5-32-544:(F)'], { env, windowsHide: true, timeout: 10_000 });
   const profile = path.join(root, 'data', 'desktop-webview2');
   const desktop = path.join(path.dirname(cli), 'her.exe');
-  const child = spawn(desktop, ['app', '--runtime-root', root], {
+  const child = spawn(desktop, ['app', '--runtime-root', root, '--hidden'], {
     cwd: root, windowsHide: true, stdio: 'ignore',
     env: {
       ...env, WEBVIEW2_USER_DATA_FOLDER: profile,

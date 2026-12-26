@@ -8,11 +8,11 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::guarded_fetch::{
-    BudgetMode, CurlTransfer, FetchOptions, FetchPolicy, SystemDnsResolver, fetch_bytes_with,
+    BodyAccept, BudgetMode, CurlTransfer, FetchOptions, FetchPolicy, SystemDnsResolver, fetch_bytes_with,
     parse_http_url_parts,
 };
 #[cfg(test)]
-use crate::guarded_fetch::{BodyAccept, resolve_public_addresses};
+use crate::guarded_fetch::resolve_public_addresses;
 
 pub struct Fetched {
     pub bytes: Vec<u8>,
@@ -84,6 +84,31 @@ pub(crate) fn fetch_image_until(
     deadline: Option<std::time::Instant>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Fetched, String> {
+    fetch_media_checked(raw_url, max_bytes, deadline, cancelled, (crate::media_normalize::looks_like_image, "远端响应并非合法图档"))
+}
+
+pub(crate) fn fetch_original_until(
+    raw_url: &str,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Fetched, String> {
+    fetch_media_checked(raw_url, max_bytes, deadline, cancelled, (|bytes| {
+        crate::media_normalize::looks_like_image(bytes)
+            || bytes.starts_with(b"BM")
+            || bytes.starts_with(b"II*\0")
+            || bytes.starts_with(b"MM\0*")
+            || bytes.get(4..8) == Some(b"ftyp")
+    }, "远端响应并非合法图档"))
+}
+
+pub(crate) fn fetch_media_checked(
+    raw_url: &str,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+    cancelled: &dyn Fn() -> bool,
+    accept: BodyAccept,
+) -> Result<Fetched, String> {
     let attempt_cap = Some(Duration::from_secs(8));
     let budget = match deadline {
         Some(deadline) => BudgetMode::Deadline { deadline, attempt_cap },
@@ -96,8 +121,8 @@ pub(crate) fn fetch_image_until(
         max_bytes,
         5,
         budget,
-        crate::media_normalize::looks_like_image,
-        "远端响应并非合法图档（仅接受 PNG、JPEG、GIF 或 WebP）",
+        accept.0,
+        accept.1,
         #[cfg(test)]
         false,
     );

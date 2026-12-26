@@ -298,7 +298,24 @@ pub(crate) const CONVERSATION_ROUTE: ConversationSetting = ConversationSetting {
 };
 
 /// The conversation scope's settings of this group, in the order the per-conversation page lists them.
-pub(super) const CONVERSATION: &[ConversationSetting] = &[CONVERSATION_ROUTE, CONVERSATION_SEARCH];
+pub(super) const CONVERSATION: &[ConversationSetting] = &[CONVERSATION_ROUTE, CONVERSATION_SEARCH, AUTOMATIC_VISUAL_INPUT];
+
+pub(crate) const AUTOMATIC_VISUAL_INPUT: ConversationSetting = ConversationSetting {
+    key: "conversation.automaticVisualInput",
+    global: &Setting {
+        key: "conversation.automaticVisualInput",
+        pointer: "/conversation/automaticVisualInput",
+        kind: &Switch::new(true),
+        applies: "live",
+        group: "model and cost",
+        label: "Automatic visual input",
+        hint: "Include eligible originals with the current message.",
+        chat: false,
+        secret: false,
+    },
+    label: "Automatic visual input",
+    hint: "Include eligible originals with the current message. Complete files may contain sound, location and other metadata.",
+};
 
 pub(crate) const CONVERSATION_SEARCH: ConversationSetting = ConversationSetting {
     key: "conversation.search",

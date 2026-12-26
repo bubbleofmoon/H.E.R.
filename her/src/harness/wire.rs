@@ -13,6 +13,17 @@ pub(super) fn tool_free_request(system: String, input: String) -> ChatRequest {
     ChatRequest::new(messages).with_tools(Vec::<genai::chat::Tool>::new())
 }
 
+/// The pinned adapters normally infer an effort from a model-name suffix before
+/// merging our final body. Both OpenAI adapters omit Budget values, which lets
+/// wire::payload own explicit efforts without inventing one for the Max model.
+pub(super) fn options(payload: Value) -> genai::chat::ChatOptions {
+    let mut options = genai::chat::ChatOptions::default();
+    if payload["model"] == "qwen4-max" {
+        options = options.with_reasoning_effort(ReasoningEffort::Budget(0));
+    }
+    options.with_extra_body(payload)
+}
+
 pub(super) fn payload(
     route: &RouteSpec,
     request: &ChatRequest,
@@ -23,6 +34,8 @@ pub(super) fn payload(
     let (_, name) = model.namespace_and_name();
     let (effort, name) = match route.effort.as_deref() {
         Some(keyword) => (ReasoningEffort::from_keyword(keyword), name),
+        // Here the suffix is part of the provider model identifier.
+        None if name == "qwen4-max" => (None, name),
         None => ReasoningEffort::from_model_name(name),
     };
     let mut body = json!({"model": name, "stream": streaming});

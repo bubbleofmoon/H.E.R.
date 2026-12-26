@@ -36,6 +36,19 @@ pub(crate) struct Size {
     pub omitted_rounds: usize,
 }
 
+/// Count exactly the JSON string contents excluded from the text estimate.
+/// Ordinary inline data is already safe JSON. No second URI copy is needed.
+pub(super) fn url_counts(value: &Value) -> Option<(usize, usize, usize)> {
+    let url = value.as_str()?;
+    if url.bytes().all(|b| matches!(b, 0x20..=0x7f) && !matches!(b, b'\\' | b'"')) {
+        return Some((url.len(), url.len(), 0));
+    }
+    let quoted = value.to_string();
+    let ascii = quoted.bytes().filter(u8::is_ascii).count() - 2;
+    let other = quoted.chars().filter(|c| !c.is_ascii()).count();
+    Some((url.len(), ascii, other))
+}
+
 /// Measure the entire compact JSON, including escaped strings, schemas and the
 /// request envelope. Image data is transported as base64 but consumes image
 /// tokens. Apply a single 5% margin for tokenizer and framing variance.
@@ -53,12 +66,11 @@ pub(super) fn measure(payload: &Value) -> Size {
                 if part["type"] != image_type {
                     continue;
                 }
-                if let Some(url) = part.pointer(url_path).filter(|url| url.is_string()) {
+                if let Some((_, a, n)) = part.pointer(url_path).and_then(url_counts) {
                     images += IMAGE_TOKENS;
                     // Subtract the serialized string contents, retaining its JSON quotes.
-                    let quoted = url.to_string();
-                    ascii -= quoted.bytes().filter(u8::is_ascii).count() as u64 - 2;
-                    other -= quoted.chars().filter(|c| !c.is_ascii()).count() as u64;
+                    ascii -= a as u64;
+                    other -= n as u64;
                 }
             }
         }
@@ -75,7 +87,7 @@ pub(super) fn length_rejected() -> String {
     crate::model_failure::Failure::new("input-length", "CONTEXT_LENGTH_EXCEEDED").summary()
 }
 
-pub(super) fn input_capacity(window: u64, route: &RouteSpec, output: u32) -> u64 {
+pub(crate) fn input_capacity(window: u64, route: &RouteSpec, output: u32) -> u64 {
     match route.max_input_tokens {
         Some(input) => input.min(window),
         None => window.saturating_sub(u64::from(output)),
@@ -85,6 +97,8 @@ pub(super) fn input_capacity(window: u64, route: &RouteSpec, output: u32) -> u64
 /// A fitted request keeps its original visible facts for refusal attribution.
 pub(super) struct Request {
     pub kept: Vec<ChatMessage>,
+    pub user: Option<usize>,
+    pub wire_rounds: Vec<Range<usize>>,
     /// The finalized text at the owned current-user position. Image adaptation
     /// preserves this text but can insert other user messages later in the request.
     pub current_user_text: Option<String>,
@@ -151,11 +165,14 @@ impl Destination<'_> {
         let probe = |delivered: &[ChatMessage], drop: usize| {
             let end = if drop == 0 { start } else { rounds[drop - 1].end - offset };
             let messages = delivered[..start].iter().chain(&delivered[end..]).cloned().collect();
-            let chat = ChatRequest::new(model_messages(messages, self.limits.image_input)).with_tools(self.tools.to_vec());
+            let mut positions = Vec::new();
+            let chat = ChatRequest::new(super::indexed_model_messages(
+                messages, self.limits.image_input, |index| positions.push(index),
+            )).with_tools(self.tools.to_vec());
             let payload = wire::payload(self.route, &chat, self.output, true)?;
             let mut size = measure(&payload);
             size.omitted_rounds = drop;
-            Ok::<_, String>((end, chat, payload, size))
+            Ok::<_, String>((end, chat, payload, size, positions))
         };
         let fits = |size: Size| size.input <= self.capacity && self.rejected.is_none_or(|previous| {
             size.input < previous.input && size.bytes < previous.bytes
@@ -186,9 +203,16 @@ impl Destination<'_> {
                 }
             }
         }
-        let (end, chat, payload, size) = candidate;
+        let (end, chat, payload, size, positions) = candidate;
         kept.drain(start..end);
+        let user = current.checked_sub(end - start).and_then(|i| positions.get(i).copied());
+        let wire_rounds = rounds[size.omitted_rounds..].iter().filter_map(|round| {
+            let removed = offset + end - start;
+            Some(*positions.get(round.start - removed)?..*positions.get(round.end - removed)?)
+        }).collect();
         Ok(Request {
+            user,
+            wire_rounds,
             kept,
             current_user_text,
             chat,

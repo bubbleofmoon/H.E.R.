@@ -3114,6 +3114,16 @@ pub(super) fn handle_wait_post(
         "readThroughSeq": read_through,
         "unreadCount": unread_total,
     });
+    // A reply wait merges unread first, then recent. Only the Harness
+    // needs that provenance, and only for rows in this committed response.
+    if is_agent && reply_wait && headers.get("x-her-wait-sources").is_some_and(|v| v == "1") {
+        let unread: std::collections::HashSet<i64> = entry_conv.unread().iter()
+            .filter_map(|m| m.raw_i64_seq()).collect();
+        let allow_unread = tool_enabled(cfg, "getUnread");
+        out["_herWaitSources"] = Value::Array(new_messages.iter().map(|m| {
+            json!(allow_unread && m["seq"].as_i64().is_some_and(|seq| unread.contains(&seq)))
+        }).collect());
+    }
     if !reply_wait {
         out["preSleepWaitMs"] = json!(pre_sleep_ms);
         out["preSleepWaitRemainingMs"] = json!(pre_sleep_remaining_ms);
@@ -3341,7 +3351,7 @@ fn wait_usage(context: &RuntimeContext, key: &str, conv: &Conversation) -> Resul
     Ok((scope, used))
 }
 
-const TURN_CLOSE_MARGIN_MS: i64 = 20_000;
+pub(crate) const TURN_CLOSE_MARGIN_MS: i64 = 20_000;
 
 /// Captured simulation budget shared by observation waits and snapshot read grants.
 fn captured_turn_budget(context: &RuntimeContext, cfg: &Value, key: &str, epoch: &str, _conv: &Value, infer_legacy_wait: bool)

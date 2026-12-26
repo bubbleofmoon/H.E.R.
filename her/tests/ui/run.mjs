@@ -8,7 +8,7 @@ import { runFaultSuite, verifySharedStatus } from './faults.mjs';
 import { attachIssueWatchers as attachSharedIssueWatchers } from './issueWatchers.mjs';
 import { verifyPalette } from './palette.mjs';
 import { verifyBehaviorLinks, verifyRetainedList } from './inspection.mjs';
-import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
+import { CONSOLE_TOKEN, GROUP_KEY, withFixture } from './fixture.mjs';
 import { writeReport } from './report.mjs';
 import { allowHttpErrors, allowNetworkAborts, openPage, pages, unavailablePages, walks } from './walk.mjs';
 import { verifySchedule } from './schedule.mjs';
@@ -39,11 +39,7 @@ if (isWebViewStatus) {
 let AxeBuilder;
 let chromium;
 let withWebView;
-let withWebViewStatus;
-let verifySharedStatusWebView;
-if (isWebViewStatus) {
-  ({ withWebView: withWebViewStatus, verifySharedStatusWebView } = await import('./webviewStatus.mjs'));
-} else {
+if (!isWebViewStatus) {
   ([{ default: AxeBuilder }, { chromium }, { withWebView }] = await Promise.all([
     import('@axe-core/playwright'),
     import('playwright'),
@@ -231,7 +227,7 @@ async function prepareRoute(page, { route, theme, spec, origin, token, expectedH
     });
   }
   if (openDrawer) {
-    const row = page.locator('table tbody tr').first();
+    const row = page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first();
     await row.waitFor({ state: 'visible', timeout: 8000 });
     await row.click();
     await page.getByRole('complementary', { name: '右侧详情检视抽屉' }).waitFor({ state: 'visible', timeout: 8000 });
@@ -272,14 +268,20 @@ async function captureRoute(page, { browser, size, route, theme, spec, origin, t
   }
 }
 
-async function auditRouteA11y(page, { size, route, theme, spec, origin, expectedHeading, openDrawer = false, skipLoad = false }) {
-  const targetRoute = openDrawer ? `${route}#drawer` : route;
+async function auditRouteA11y(page, { size, route, theme, spec, origin, expectedHeading, openDrawer = false, skipLoad = false, settingsTab = false }) {
+  const targetRoute = settingsTab ? `${route}#drawer-settings` : openDrawer ? `${route}#drawer` : route;
   const watcher = attachIssueWatchers(page);
   const beforeCount = report.a11y.scans.length;
   try {
     const hasDarkStyles = await prepareRoute(page, { route, theme, spec, origin, expectedHeading, openDrawer, skipLoad });
     if (theme === 'dark') {
       assert(hasDarkStyles, `chromium ${size} ${targetRoute} (dark): computed background did not switch to dark canvas`);
+    }
+    if (settingsTab) {
+      const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
+      await drawer.getByRole('tab', { name: '单会话设置' }).press('Enter');
+      await drawer.getByRole('combobox', { name: '自动附带图片和视频', disabled: false }).scrollIntoViewIfNeeded();
+      await drawer.getByText(/完整原文件.*原声.*位置.*元数据/).waitFor({ state: 'visible' });
     }
     await assertNoOverflow(page, `chromium ${size} ${targetRoute} (${theme})`);
     await runAxeScan(page, { route: targetRoute, theme, size });
@@ -442,6 +444,9 @@ async function runChromiumViewport(browser, { viewport, theme, includeCaptures }
               size, route: '/conversations', theme: 'light',
               spec, origin: canonical, expectedHeading: spec.heading, openDrawer: true, skipLoad: true,
             });
+            await auditRouteA11y(page, {
+              size, route: spec.route, theme: 'light', skipLoad: true, settingsTab: true,
+            });
           }
         }
       }, { theme: 'light', storageState: authState });
@@ -457,6 +462,9 @@ async function runChromiumViewport(browser, { viewport, theme, includeCaptures }
             await captureRoute(page, {
               browser: 'chromium', size: darkSize, route: spec.route, theme: 'dark',
               origin: canonical, expectedHeading: spec.heading, openDrawer: true, scanA11y: true,
+            });
+            await auditRouteA11y(page, {
+              size: darkSize, route: spec.route, theme: 'dark', skipLoad: true, settingsTab: true,
             });
           } else if (SPOT_DARK_ROUTES.includes(spec.route)) {
             await captureRoute(page, {
@@ -536,27 +544,32 @@ async function runWebViewSchedule(page, fixture, token) {
 
 if (isWebViewStatus) {
   const browser = 'WebView2';
-  const faultId = 'shared-status-webview';
-  const faultLabel = 'Initial loading, unavailable, stale and recovered status via WebView2 keyboard refresh and response ordering';
-  try {
-    await withFixture(HER_TEST_CLI, async fixture => {
-      await withWebViewStatus(HER_TEST_CLI, fixture, async (control, _session, version) => {
-        report.browsers[browser] = version;
-        await verifySharedStatusWebView(control, fixture.origin);
-        report.faults.push({
-          id: faultId,
-          label: faultLabel,
-          status: 'pass',
+  const { withWebView: withWebViewStatus, verifySharedStatusWebView, verifyVisualInputWebView } =
+    await import('./webviewStatus.mjs');
+  const proofs = [
+    {
+      id: 'shared-status-webview',
+      label: 'Initial loading, unavailable, stale and recovered status via WebView2 keyboard refresh and response ordering',
+      verify: (control, fixture) => verifySharedStatusWebView(control, fixture.origin),
+    },
+    {
+      id: 'visual-input-webview',
+      label: 'Automatic visual input warning, keyboard opt-out, reopen and reset with scoped edit revisions',
+      verify: verifyVisualInputWebView,
+    },
+  ];
+  for (const { id, label, verify } of proofs) {
+    try {
+      await withFixture(HER_TEST_CLI, async fixture => {
+        await withWebViewStatus(HER_TEST_CLI, fixture, async (control, _session, version) => {
+          report.browsers[browser] = version;
+          await verify(control, fixture);
         });
       });
-    });
-  } catch (error) {
-    report.faults.push({
-      id: faultId,
-      label: faultLabel,
-      status: 'fail',
-      detail: fixtureMessage(error),
-    });
+      report.faults.push({ id, label, status: 'pass' });
+    } catch (error) {
+      report.faults.push({ id, label, status: 'fail', detail: fixtureMessage(error) });
+    }
   }
 } else if (useWebView) {
   const browser = 'WebView2';
@@ -621,6 +634,9 @@ if (isWebViewStatus) {
           report.faults.push({ id: 'shared-status-webview', label: 'Keyboard refresh, stale state and response order', status: 'pass' });
           await verifyBehaviorLinks(page, () => openPage(page, fixture.origin, '/behavior', pages.behavior, session));
           report.faults.push({ id: 'behavior-links-webview', label: 'Behavior keyboard navigation and draft retention', status: 'pass' });
+          await openPage(page, fixture.origin, '/conversations', pages.conversations, session);
+          await walks.conversations['automatic-visual-input']({ page });
+          report.faults.push({ id: 'visual-input-webview', label: 'Keyboard opt-out, reopen and reset automatic visual input', status: 'pass' });
           await openPage(page, fixture.origin, '/conversations', pages.conversations, session);
           await verifyRetainedList(page, fixture, () => openPage(page, fixture.origin, '/audit', pages.audit, session));
           report.faults.push({ id: 'retained-list-webview', label: 'Read retained turns with keyboard and restore the drawer draft', status: 'pass' });

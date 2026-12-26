@@ -19,6 +19,8 @@ use super::{
     CONFIG_ERROR, NOT_UNDOABLE_ERROR, OLD_VALUE_REFUSED_ERROR, SEED_ACTOR, STORAGE_ERROR,
 };
 use crate::runtime::RuntimeContext;
+use crate::settings::{AUTOMATIC_VISUAL_INPUT, CONVERSATION_ROUTE};
+use crate::harness::routes;
 use crate::settings::{conversation_registry, find_conversation, ConversationSetting, OWNER};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -65,6 +67,10 @@ pub(crate) fn conversation_admitted(cfg: &Value, conversation: &str) -> bool {
 /// setting does not keep (`Setting::storable` of its global setting: a valid value, or none where the default is none,
 /// which a reset stores) is skipped.
 pub(super) fn read_values_checked(conn: &Connection) -> Result<Vec<Stored>, InspectError> {
+    read_scoped_rows(conn, &mut std::collections::HashSet::new())
+}
+
+fn read_scoped_rows(conn: &Connection, invalid: &mut std::collections::HashSet<String>) -> Result<Vec<Stored>, InspectError> {
     if schema_version_checked(conn)? < 2 {
         return Ok(Vec::new());
     }
@@ -85,6 +91,9 @@ pub(super) fn read_values_checked(conn: &Connection) -> Result<Vec<Stored>, Insp
             continue;
         }
         let Some(value) = serde_json::from_str::<Value>(&text).ok().and_then(|value| setting.global.storable(&value)) else {
+            if key == AUTOMATIC_VISUAL_INPUT.key || key == CONVERSATION_ROUTE.key {
+                invalid.insert(conversation);
+            }
             continue;
         };
         values.push(Stored { setting, conversation, value, text, revision });
@@ -618,7 +627,9 @@ pub(super) fn build_view(
                     .map(|stored| stored.value.clone());
                 let stored_none = stored.as_ref().is_some_and(Value::is_null);
                 let value = stored.clone().unwrap_or_else(|| {
-                    if setting.key == crate::settings::CONVERSATION_FORWARD_LONG_REPLIES.key {
+                    if setting.key == AUTOMATIC_VISUAL_INPUT.key {
+                        setting.global.default_value()
+                    } else if setting.key == crate::settings::CONVERSATION_FORWARD_LONG_REPLIES.key {
                         json!("inherit")
                     } else {
                         setting.global.read(document)
@@ -629,7 +640,11 @@ pub(super) fn build_view(
                     json!({"stored": stored, "storedNone": stored_none, "value": value}),
                 );
             }
-            json!({"conversation": conversation, "admitted": admitted.contains(conversation), "settings": entries})
+            let mut row = json!({"conversation": conversation, "admitted": admitted.contains(conversation), "settings": entries});
+            if row["admitted"] == true {
+                row["automaticVisualInputStatus"] = json!("unavailable");
+            }
+            row
         })
         .collect();
     let mut reply = json!({"ok": true, "settings": settings, "conversations": rows});
@@ -639,19 +654,228 @@ pub(super) fn build_view(
     reply
 }
 
+pub(crate) enum VisualPolicy {
+    Other,
+    Denied(&'static str),
+    Enabled(Box<VisualPermission>),
+}
+
+// Ephemeral only. Never derive Debug or serialize this binding.
+#[derive(PartialEq, Eq)]
+pub(crate) struct VisualPermission {
+    pub(crate) conversation: String,
+    pub(crate) revision: i64,
+    pub(crate) id: String,
+    pub(crate) model: String,
+    pub(crate) endpoint: String,
+    pub(crate) credential: [u8; 32],
+    pub(crate) bytes: Option<usize>,
+    pub(crate) pixels: u64,
+    pub(crate) input_capacity: u64,
+    pub(crate) count: usize,
+}
+
+impl VisualPolicy {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Other => "ineligibleRoute",
+            Self::Denied(reason) => reason,
+            Self::Enabled(_) => "enabled",
+        }
+    }
+}
+
+fn visual_policy(
+    key: &str,
+    revision: i64,
+    raw: &Value,
+    document: &Value,
+    endpoint: Option<&super::ModelEndpointSnapshot>,
+    route: &Value,
+    enabled: bool,
+) -> VisualPolicy {
+    use crate::settings::{HARNESS_API_BASE_URL, MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS};
+    use sha2::{Digest, Sha256};
+    use VisualPolicy::{Denied, Other};
+    let first = &crate::settings::HARNESS_FIRST_ROUTE;
+    if first.found_in(document).is_some_and(|value| first.storable(value).is_none()) {
+        return Denied("unavailable");
+    }
+    let Ok(chain) = routes::chain(document) else { return Denied("unavailable") };
+    let primary = &routes::conversation_order(&chain, route.as_str())[0];
+    if !primary.visual_model() {
+        return Other;
+    }
+    if primary.protocol != routes::Protocol::ChatCompletions {
+        return Denied("ineligibleRoute");
+    }
+    match document.pointer("/harness/imageInput") {
+        Some(Value::Bool(false)) => return Denied("globalDisabled"),
+        Some(Value::Bool(true)) | None => (),
+        Some(_) => return Denied("unavailable"),
+    }
+    if !enabled {
+        return Denied("disabled");
+    }
+    let Some(service) = endpoint.filter(|e| !e.stored_url_suppressed) else { return Denied("unavailable") };
+    let Some(base) = service.effective_endpoint.as_deref() else { return Denied("unavailable") };
+    // The resolver validates and screens explicit URLs. Only absence or a
+    // reset may use the dependency endpoint for automatic visual input.
+    if service.effective_source == Some(super::ModelEndpointSource::Dependencies)
+        && HARNESS_API_BASE_URL.found_in(document).is_some_and(|v| !v.is_null())
+    {
+        return Denied("unavailable");
+    }
+    let Ok(url) = url::Url::parse(base) else { return Denied("unavailable") };
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    if host.split('.').any(|label| label.starts_with("coding") || label.starts_with("token-plan") || label.starts_with("tokenplan")) {
+        return Denied("ineligibleRoute");
+    }
+    let Some(credential) = service.harness_api_key() else { return Denied("unavailable") };
+    // The text budget drops invalid entries. Only a genuinely unlisted
+    // primary may inherit the default window for automatic visual input.
+    let window = crate::harness::budget::window(document, &primary.id);
+    if crate::settings::HARNESS_CONTEXT_TOKENS.found_in(document).is_some_and(|limits| {
+        !limits.is_object() || limits.get(&primary.id).is_some_and(|n| n.as_u64() != Some(window))
+    }) {
+        return Denied("unavailable");
+    }
+    // A stored sibling can replace a null parent. Check the file's structure
+    // before trusting the effective settings, which may have valid overrides.
+    if ["/harness", "/socialV2", "/socialV2/media"].iter().any(|p| raw.pointer(p).is_some_and(|v| !v.is_object()))
+        || [MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS].iter().any(|setting| {
+            setting.found_in(document).is_some_and(|v| setting.storable(v).is_none())
+        })
+    {
+        return Denied("unavailable");
+    }
+    let explicit = |setting: &crate::settings::Setting| setting.found_in(document)
+        .map(|_| setting.integer(document) as usize);
+    VisualPolicy::Enabled(Box::new(VisualPermission {
+        conversation: key.to_owned(),
+        revision,
+        id: primary.id.clone(),
+        model: primary.model.clone(),
+        endpoint: crate::runtime::model_openai_endpoint(base),
+        credential: Sha256::digest(credential.as_bytes()).into(),
+        bytes: explicit(&MEDIA_BYTES),
+        pixels: MEDIA_PIXELS.integer(document) as u64,
+        input_capacity: crate::harness::budget::input_capacity(window, primary, primary.max_output_tokens),
+        count: explicit(&MEDIA_COUNT).unwrap_or(crate::media::visual::MAX_IMAGES + crate::media::visual::MAX_VIDEOS),
+    }))
+}
+
+// A missing override inherits. An unreadable override or a stale store cannot grant
+// access. A reset removes its row but retains its audit identity.
+pub(crate) fn visual_input(
+    context: &RuntimeContext, key: &str, deadline: std::time::Instant,
+) -> Result<VisualPolicy, String> {
+    visual_input_for(context, key, deadline, false, VisualRead::Immediate).map(|(policy, _)| policy)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VisualRead {
+    Preflight,
+    Immediate,
+}
+
+pub(crate) fn visual_input_for(
+    context: &RuntimeContext, key: &str, deadline: std::time::Instant, wake: bool, phase: VisualRead,
+) -> Result<(VisualPolicy, crate::media::visual::wake::Access), String> {
+    let context = context.without_read_retries();
+    let raw = super::raw_config(&context)?;
+    let disk = super::read_harness_key_within(&context, Some(deadline))?;
+    let read = |db: Option<&Connection>| {
+        super::migration::require_live_store(&context, &raw, db).map_err(InspectError::Fatal)?;
+        let mut document = raw.clone();
+        let mut revision = 0;
+        let mut access = crate::media::visual::wake::Access::default();
+        let mut selected = None;
+        if let Some(tx) = db {
+            #[cfg(test)]
+            super::check_overlay_hook(tx)?;
+            let stored = super::read_overlay(tx, Some(deadline), true)?;
+            super::overlay_policy_checked(&mut document, &stored).map_err(InspectError::Fatal)?;
+            if schema_version_checked(tx)? >= 2 {
+                selected = stored_row_sqlite(tx, key, CONVERSATION_ROUTE.key)
+                    .map_err(InspectError::from_sqlite)?
+                    .map(|(text, _)| serde_json::from_str(&text).ok()
+                        .and_then(|v| CONVERSATION_ROUTE.global.storable(&v))
+                        .ok_or_else(|| InspectError::Fatal(STORAGE_ERROR.into())))
+                    .transpose()?;
+            }
+            revision = tx.query_row(
+                "SELECT coalesce(max(id),0) FROM settings_audit
+                 WHERE (scope=?1 AND key IN ('conversation.automaticVisualInput','conversation.route'))
+                    OR key IN ('harness.firstRoute','harness.routes','harness.model','harness.apiBaseUrl',
+                               'harness.apiKey','harness.contextTokens','socialV2.media.maxBytes','socialV2.media.maxCount',
+                               'socialV2.media.maxPixels','allow.private','allow.groups','deny.private',
+                               'deny.groups','ownerQQ','rollout.rustGroups')",
+                [key], |row| row.get(0),
+            ).map_err(InspectError::from_sqlite)?;
+            if wake {
+                access = crate::media::visual::wake::Access::from_config(&raw, &document);
+                let mut query = tx.prepare(
+                    "SELECT key,max(id) FROM settings_audit WHERE key GLOB 'socialV2.tools.*' GROUP BY key"
+                ).map_err(InspectError::from_sqlite)?;
+                let mut rows = query.query([]).map_err(InspectError::from_sqlite)?;
+                while let Some(row) = rows.next().map_err(InspectError::from_sqlite)? {
+                    let key = row.get::<_, String>(0).map_err(InspectError::from_sqlite)?;
+                    access.set_revision(&key, row.get(1).map_err(InspectError::from_sqlite)?);
+                }
+            }
+        } else if wake {
+            access = crate::media::visual::wake::Access::from_config(&raw, &document);
+        }
+        let enabled = scoped_switch_override(db, key, AUTOMATIC_VISUAL_INPUT.key)?.unwrap_or(true);
+        let route = selected.unwrap_or_else(|| crate::settings::HARNESS_FIRST_ROUTE.read(&document));
+        let service = super::resolve_model_endpoint_in_conn(db, Some(&raw), context.dependency_url("model"), disk.clone())?;
+        Ok((visual_policy(key, revision, &raw, &document, Some(&service), &route, enabled), access))
+    };
+    super::read_store_timed(&context, deadline, matches!(phase, VisualRead::Preflight), |conn| match conn {
+        Some(conn) => super::read_snapshot_tx(conn, |tx| read(Some(tx))),
+        None => read(None),
+    })
+}
+
 pub(crate) fn conversation_view(context: &RuntimeContext, admitted: &[String]) -> Result<Value, (u16, String)> {
-    let document = context.load_config_document().map_err(|_| (503, CONFIG_ERROR.to_string()))?;
+    let raw = super::raw_config(context).map_err(|_| (503, CONFIG_ERROR.to_string()))?;
+    let disk_key = super::harness_credential(context);
+    let read = |conn: Option<&Connection>| {
+        super::migration::require_live_store(context, &raw, conn).map_err(InspectError::Fatal)?;
+        let mut invalid = std::collections::HashSet::new();
+        let mut document = raw.clone();
+        let (values, edits) = match conn {
+            None => (Vec::new(), super::edit_revision::Snapshot::default()),
+            Some(tx) => {
+                super::overlay_policy_checked(&mut document, &super::read_overlay(tx, None, true)?)
+                    .map_err(InspectError::Fatal)?;
+                (read_scoped_rows(tx, &mut invalid)?, super::edit_revision::conversations(tx)?)
+            }
+        };
+        let endpoint = super::resolve_model_endpoint_in_conn(
+            conn, Some(&raw), context.dependency_url("model"), disk_key.clone(),
+        ).ok();
+        Ok((document, values, edits, invalid, endpoint))
+    };
     let result = read_store(context, |conn| match conn {
-        None => Ok((Vec::new(), super::edit_revision::Snapshot::default())),
-        Some(conn) => super::read_snapshot_tx(conn, |tx| {
-            Ok((read_values_checked(tx)?, super::edit_revision::conversations(tx)?))
-        }),
+        None => read(None),
+        Some(conn) => super::read_snapshot_tx(conn, |tx| read(Some(tx))),
     });
-    let (values, edits) = match result {
+    let (document, values, edits, invalid, endpoint) = match result {
         Ok(snapshot) => snapshot,
-        Err(error) => return Ok(build_view(&document, &[], admitted, Some(error))),
+        Err(error) => return Ok(build_view(&raw, &[], admitted, Some(error))),
     };
     let mut view = build_view(&document, &values, admitted, None);
+    for row in view["conversations"].as_array_mut().into_iter().flatten() {
+        if row["admitted"] == true && row["conversation"].as_str().is_some_and(|key| !invalid.contains(key)) {
+            row["automaticVisualInputStatus"] = json!(visual_policy(
+                row["conversation"].as_str().unwrap_or_default(), 0,
+                &raw, &document, endpoint.as_ref(), &row["settings"][CONVERSATION_ROUTE.key]["value"],
+                row["settings"][AUTOMATIC_VISUAL_INPUT.key]["value"] == true,
+            ).status());
+        }
+    }
     let mut revisions = Map::new();
     for conversation in admitted.iter().filter(|key| is_canonical(key)) {
         let mut keys = Map::new();

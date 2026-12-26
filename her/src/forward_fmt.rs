@@ -263,7 +263,7 @@ fn node_content(node: &Value) -> Vec<Value> {
     Vec::new()
 }
 
-fn segment_media(seg: &Value) -> Option<Value> {
+pub(crate) fn segment_media(seg: &Value) -> Option<Value> {
     let kind = seg.get("type").and_then(|t| t.as_str())?;
     let d = seg.get("data").cloned().unwrap_or_else(|| json!({}));
     let s = |k: &str| -> String {

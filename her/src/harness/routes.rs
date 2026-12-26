@@ -10,7 +10,7 @@ use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::RuntimeContext;
 use genai::{
     adapter::AdapterKind,
-    chat::{ChatOptions, ChatRequest, StopReason, Usage},
+    chat::{ChatRequest, StopReason, Usage},
     resolver::{AuthData, Endpoint},
     Client, ModelIden, ModelSpec, ServiceTarget,
 };
@@ -84,6 +84,10 @@ pub(crate) struct RouteSpec {
 }
 
 impl RouteSpec {
+    pub(crate) fn visual_model(&self) -> bool {
+        matches!(self.model.as_str(), "qwen3.8-flash" | "qwen4-max")
+    }
+
     /// The one route of a chain without `harness.routes`: its id is its model id, so tables keyed by the model id
     /// before routes existed (`harness/rotation.rs`) keep naming it.
     pub(crate) fn implicit(model: String) -> Self {
@@ -843,6 +847,15 @@ impl Route {
             return Err("harness model endpoint or credential changed before submission".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn matches_visual(&self, permission: &crate::settings::VisualPermission) -> bool {
+        use sha2::{Digest, Sha256};
+        self.spec.id == permission.id && self.spec.model == permission.model
+            && self.spec.protocol == Protocol::ChatCompletions
+            && self.target.endpoint.base_url() == permission.endpoint
+            && matches!(&self.target.auth, AuthData::Key(key)
+                if <[u8; 32]>::from(Sha256::digest(key.as_bytes())) == permission.credential)
     }
 
     /// Identify the delivered prefix using local, credential-keyed marks.
@@ -1641,7 +1654,7 @@ impl RouteStep for OneShotStep {
             if tokio::time::Instant::now() >= deadline {
                 return abort("timeout".into());
             }
-            let options = ChatOptions::default().with_extra_body(payload).with_capture_raw_body(true);
+            let options = super::wire::options(payload).with_capture_raw_body(true);
             ctx.submit(id, prefix);
             if let Some(meter) = ctx.extraction {
                 meter.mark_sent();

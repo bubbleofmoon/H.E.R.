@@ -75,7 +75,7 @@ pub(crate) use memory::{material_item_limit,
     MATERIAL_ITEMS,
 };
 pub(crate) use model::{
-    CONVERSATION_ROUTE, CONVERSATION_SEARCH, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
+    AUTOMATIC_VISUAL_INPUT, CONVERSATION_ROUTE, CONVERSATION_SEARCH, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
     HARNESS_CONTEXT_TOKENS, HARNESS_DECISION_ROUTE, HARNESS_DECISION_TIMEOUT_MS,
     HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE,
     PREPARATION_ENABLED, PREPARATION_EXCLUSIVE, PREPARATION_DAILY_TOKEN_CAP,
@@ -111,7 +111,7 @@ pub(super) fn live_batch() -> impl Iterator<Item = &'static Setting> {
 }
 
 /// Every setting kept per conversation, in the order the per-conversation page lists them. Each falls back to its
-/// global setting (`ConversationSetting::global`), which is in `registry()`.
+/// global setting or its conversation-only default (`ConversationSetting::global`).
 pub(crate) fn conversation_registry() -> impl Iterator<Item = &'static ConversationSetting> {
     model::CONVERSATION
         .iter()

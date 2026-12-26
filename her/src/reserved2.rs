@@ -381,6 +381,7 @@ pub struct Hub {
         Option<String>,
     )>,
     inbound_admissions: HashMap<String, (i64, social_state::Admission)>,
+    wake_visuals: HashMap<String, crate::media::visual::wake::Inbox>,
     slang: crate::slang_learn::SlangLearning,
     #[cfg(test)]
     slang_catch_up: Option<std::thread::JoinHandle<()>>,
@@ -466,6 +467,7 @@ impl Hub {
             stt_holds: HashMap::new(),
             stt_deferred: std::collections::VecDeque::new(),
             inbound_admissions: HashMap::new(),
+            wake_visuals: HashMap::new(),
             slang,
             #[cfg(test)]
             slang_catch_up,
@@ -565,6 +567,7 @@ impl Hub {
         self.stt_holds.clear();
         self.stt_deferred.clear();
         self.inbound_admissions.clear();
+        self.wake_visuals.clear();
         self.decision_pending.clear();
         self.decision_outcomes.clear();
         Ok(())
@@ -602,6 +605,7 @@ impl Hub {
         self.ready.retain(|(k, _)| k != key);
         self.suspended_claims.remove(key);
         self.awaiting.remove(key);
+        self.wake_visuals.remove(key);
         self.voice_stt.cancel_conversation(key);
         self.stt_holds.remove(key);
         self.stt_deferred.retain(|(item, ..)| item.key != key);
@@ -1232,7 +1236,7 @@ impl Hub {
     ) -> Result<(), String> {
         let routed = social_state::mode_stamp(&self.context)?;
         let cfg = self.context.load_config_in_mode(Some(routed.mode)).map_err(|e| e.to_string())?;
-        match self.handle_with_config(cfg, &routed, ev, raw, replayed, self_id, nick, cards).await? {
+        match self.handle_with_config(cfg, &routed, ev, raw, replayed, self_id, nick, cards, None).await? {
             Some(key) => Err(format!("pending history write: {key}")),
             None => Ok(()),
         }
@@ -1252,6 +1256,7 @@ impl Hub {
         self_id: i64,
         nick: &str,
         cards: &HashMap<i64, String>,
+        visual: Option<crate::media::visual::wake::Grant>,
     ) -> Result<Option<String>, String> {
         let adopted = self.adopt_mode(&cfg, crate::now_ms() as i64).await?;
         self.refresh_recovered(&cfg, crate::now_ms() as i64).await?;
@@ -1278,12 +1283,13 @@ impl Hub {
         if !replayed
             && self
                 .journal
-                .record_received_with_admission(
+                .record_with_media_policy(
                     inbound_key.clone(),
                     key.clone(),
                     raw.to_string(),
                     now,
                     ev.admission.clone(),
+                    ev.suppress_legacy_media,
                 )
                 .await?
                 == inbound::Receipt::Duplicate
@@ -1451,6 +1457,12 @@ impl Hub {
         if let Some(ref record) = immediate_record {
             message["voiceTranscript"] = crate::voice_stt::transcript_record_to_json(record);
         }
+        let mut visual = visual.filter(|_| !replayed && !is_poke && !self.recovered.contains_key(&key));
+        // Read ControlState before taking the social gate. Check liveness at
+        // publication since the task can finish while the row is being written.
+        let live = self.active.get(&key)
+            .filter(|turn| visual.is_some() && turn.mode_stamp.as_ref() == Some(routed))
+            .map(|turn| (turn, social_state::generation(&turn.admitted_token())));
         let seq = match social_state::record_mimic_incoming_admitted(
             &self.context,
             &cfg,
@@ -1460,6 +1472,15 @@ impl Hub {
             &inbound_key,
             message,
             Some((&text, ev.at_ms(now))),
+            |row, generation| {
+                let Some((turn, admitted)) = live else { return };
+                if admitted != generation || turn.task.is_finished() {
+                    return;
+                }
+                if let Some(grant) = visual.take() {
+                    turn.control.wake_visuals.publish(grant, row, generation);
+                }
+            },
         ) {
             Ok(Some(seq)) => seq,
             Ok(None) => {
@@ -1510,6 +1531,13 @@ impl Hub {
             self.invalidate_key(&key, now).await?;
         }
         self.tokens.insert(key.clone(), token.clone());
+        // Scheduling can still own a finished or revoked turn until tick reaps it.
+        // Only the next opening can use an unread receipt left over here.
+        if let Some(grant) = visual {
+            self.wake_visuals.entry(key.clone()).or_default().admit(
+                grant, conv, &inbound_key, seq, now, &token,
+            );
+        }
         let inbound = InboundContext {
             key: key.clone(),
             seq,
@@ -3235,6 +3263,11 @@ impl Hub {
             let token = dispatch_token.clone();
             let wake_claim = json!({"wakeConfig":previous["wakeConfig"],"lastWakeReason":previous["lastWakeReason"]});
             let control = turn_engine::TurnControl::default_harness();
+            if reason != "wakeReminder" {
+                if let Some(inbox) = self.wake_visuals.remove(&key) {
+                    control.receive_wake_visuals(inbox);
+                }
+            }
             let control_shared = control.clone();
             let retries_remaining = self.failures.get(&key).copied().unwrap_or_default() < MAX_WAKE_RETRIES;
             let self_identity = (nick.to_string(), self_id.to_string());
@@ -4996,7 +5029,7 @@ mod tests {
             crate::runtime::MODE_READ_TEST_HOOK.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move |_| std::fs::write(&path, doc).unwrap()));
             });
-            let result = hub.handle_with_config(cfg, &routed, &ev, &raw, false, 9001, "bot", &HashMap::new()).await;
+            let result = hub.handle_with_config(cfg, &routed, &ev, &raw, false, 9001, "bot", &HashMap::new(), None).await;
             crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
             result.unwrap();
             let after = hub.state().unwrap();
@@ -5035,6 +5068,7 @@ mod tests {
             "incoming",
             json!({}),
             None,
+            |_, _| {},
         );
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
         assert_eq!(stored.unwrap(), Some(1));
@@ -5084,7 +5118,7 @@ mod tests {
         let before = hub.state().unwrap();
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"mimic","revision":"after"}"#).unwrap();
         let stored = social_state::record_mimic_incoming_admitted(
-            &hub.context, &cfg, stamp, Some(&admission), key, "incoming", json!({}), None,
+            &hub.context, &cfg, stamp, Some(&admission), key, "incoming", json!({}), None, |_, _| {},
         ).unwrap();
         assert!(stored.is_none());
         assert_eq!(hub.state().unwrap(), before);
@@ -7120,6 +7154,82 @@ mod tests {
         }
     }
 
+    async fn assert_visual_handover(hub: &mut Hub, key: &str) {
+        use crate::media::visual::{wake::Grant, Intake};
+        let mut cfg = hub.context.load_config().unwrap();
+        cfg["harness"]["model"] = json!("qwen4-max");
+        hub.context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
+        hub.context.write_atomic(RuntimeArea::Config, "harness-api-key", b"synthetic-visual-key").unwrap();
+        let frame = json!({"post_type":"message","message_type":"group","group_id":420042,
+            "user_id":1001,"message_id":7,"message":[{"type":"image","data":{"file":"screen.png"}}]});
+        let raw = frame.to_string();
+        let mut event: crate::Event = serde_json::from_value(frame).unwrap();
+        let receipt = event.journal_key(key, &raw);
+        event.admission_key = Some(receipt.clone());
+        let (admission, epoch) = social_state::capture_admission_with_epoch(&hub.context, key, true).unwrap();
+        let routed = admission.mode.clone();
+        let intake = Intake::capture(&hub.context, &cfg, key, receipt, &routed, true);
+        let grant = Grant::bind(&intake, &event, key, &admission, epoch).unwrap();
+        event.admission = Some(admission);
+        event.suppress_legacy_media = true;
+        let pending = hub.handle_with_config(
+            cfg, &routed, &event, &raw, false, 9001, "bot", &HashMap::new(), Some(grant),
+        ).await.unwrap();
+        assert!(pending.is_none());
+        let state = hub.state().unwrap();
+        let row = state["conversations"][key]["unread"].as_array().unwrap().last().unwrap();
+        assert_eq!(row["messageId"], "7");
+        let seq = row["seq"].as_i64().unwrap();
+        let opening = hub.wake_visuals.get_mut(key).and_then(|inbox| inbox.take(seq));
+        assert!(opening.is_some(), "new unread picture lost before the next Wake");
+        assert!(hub.active[key].control.wake_visuals.take(seq).is_none());
+    }
+
+    async fn visual_handover_hub(
+        key: &str,
+        task: tokio::task::JoinHandle<turn_engine::TurnOutcome>,
+    ) -> (CleanupRoot, Hub) {
+        let (root, mut hub) = queued_hub("visual-handover").await;
+        hub.ready.clear();
+        hub.active.insert(key.into(), Active {
+            task,
+            inbound: vec![], reason: "atMention".into(), previous: hub.state().unwrap()["conversations"][key].clone(),
+            at: crate::now_ms() as i64, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(),
+            control: turn_engine::TurnControl::default_harness(),
+        });
+        (CleanupRoot(root), hub)
+    }
+
+    #[tokio::test]
+    async fn visual_arrival_after_task_finish_before_tick_belongs_to_next_wake() {
+        let key = "group:420042";
+        let task = tokio::spawn(async { turn_engine::TurnOutcome::test_ok(0) });
+        let (_cleanup, mut hub) = visual_handover_hub(key, task).await;
+        while !hub.active[key].task.is_finished() { tokio::task::yield_now().await; }
+        assert!(hub.observe_turn_epoch(key).unwrap().1);
+        assert_visual_handover(&mut hub, key).await;
+    }
+
+    #[tokio::test]
+    async fn visual_arrival_after_rotation_belongs_to_next_wake() {
+        let key = "group:420042";
+        for owned in [true, false] {
+            let (_cleanup, mut hub) = visual_handover_hub(key, tokio::spawn(std::future::pending())).await;
+            let active = &hub.active[key];
+            if owned {
+                active.control.revoke_epoch(&hub.context, key, &active.token).unwrap().unwrap();
+            } else {
+                social_state::ensure_or_rotate(&hub.context, key, true).unwrap();
+            }
+            assert!(!active.task.is_finished());
+            assert_eq!(hub.observe_turn_epoch(key).unwrap().1, owned);
+            assert_visual_handover(&mut hub, key).await;
+            let task = hub.active.remove(key).unwrap().task;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+    }
+
     /// Review 5: a turn that completes after its cap but before a tick pumped the cap is not
     /// cancelled on the way out; turn end drops the stale control event.
     #[tokio::test]
@@ -8004,7 +8114,7 @@ mod tests {
                 "message_id":id,"message":[{"type":"text","data":{"text":"fixture wake"}}]});
             let raw = frame.to_string();
             let ev = serde_json::from_value(frame).unwrap();
-            hub.handle_with_config(cfg, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
+            hub.handle_with_config(cfg, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &raw, false, 9001, "bot", &HashMap::new(), None).await.unwrap();
             let event_key = inbound::event_key(key, "message", Some(&id.to_string()), &raw);
             assert_eq!(hub.journal.run(move |j| j.stage_of(&event_key)).await.unwrap(), None,
                 "refused ingress must never enter wake evaluation");
@@ -8088,7 +8198,7 @@ mod tests {
         );
         let second = frame(19202);
         let ev: crate::Event = serde_json::from_value(second.clone()).unwrap();
-        hub.handle_with_config(read, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &second.to_string(), false, 9001, "bot", &HashMap::new())
+        hub.handle_with_config(read, &social_state::mode_stamp(&hub.context).unwrap(), &ev, &second.to_string(), false, 9001, "bot", &HashMap::new(), None)
             .await
             .expect("the caller's read decides the event");
         let event = inbound::event_key("group:420042", "message", Some("19202"), &second.to_string());

@@ -1,15 +1,16 @@
 import { useId } from 'react';
-import type { ConversationSettingsListResponse, ModelRoutesResponse } from '../api/run';
+import type { AutomaticVisualInputStatus, ConversationSettingsListResponse, ModelRoutesResponse } from '../api/run';
 import { useConsole } from '../stores/consoleStore';
 import { searchPermissions } from '../utils/searchPermissions';
 import { Select } from './Primitives';
 
-const fieldKeys = ['conversation.search', 'conversation.temporary'] as const;
+const visualKey = 'conversation.automaticVisualInput';
+const fieldKeys = ['conversation.search', 'conversation.temporary', visualKey] as const;
 export const routePolicyKey = 'conversation.route';
 export const policyKeys = [routePolicyKey, ...fieldKeys] as const;
 type FieldKey = typeof fieldKeys[number];
 type PolicyKey = typeof policyKeys[number];
-type PolicyValue = { stored: string; storedNone: boolean; value: string; revision?: string };
+type PolicyValue = { stored: string; storedNone: boolean; value: string; revision?: string; visualStatus?: string };
 export type PolicyDrafts = Partial<Record<PolicyKey, { choice: string; baseline: PolicyValue }>>;
 export type PolicyValues = Partial<Record<PolicyKey, PolicyValue>>;
 
@@ -27,6 +28,11 @@ const fields: Record<FieldKey, { label: string; options: Record<string, string>;
     label: '单会话检索限制',
     options: { route: '跟随路由', managed: '最多 Managed', off: 'Off（关闭检索）' },
     hint: 'Native 由服务商决定查询内容，Managed 由 HER 逐条校验。全局设置、路由、任务和授权都可能进一步限制检索。',
+  },
+  [visualKey]: {
+    label: '自动附带图片和视频',
+    options: { true: '开启', false: '关闭' },
+    hint: '普通聊天和管理员代理可自动附带当前消息的原图和视频。拟人模式可附带本次唤醒实际展示的未读消息附件，以及本轮首次读到的新消息附件。图片工具权限和语音转文字设置独立生效。',
   },
   'conversation.temporary': {
     label: '单会话临时模式',
@@ -61,11 +67,22 @@ export function readPolicyValues(
       : typeof value !== 'boolean')) continue;
     const revision = view.editRevisions?.[conversation]?.[key];
     if (revision !== undefined && (typeof revision !== 'string' || !revision)) continue;
-    const current = { stored: String(stored ?? ''), storedNone, value: String(value ?? ''), revision };
+    const current: PolicyValue = { stored: String(stored ?? ''), storedNone, value: String(value ?? ''), revision };
+    if (key === visualKey) {
+      current.visualStatus = visualStatus(row.automaticVisualInputStatus, value);
+      if (!revision || !current.visualStatus || (stored === null && value !== true)) continue;
+    }
     const stale = rejected[key];
     if (!stale || !matchesPolicy(current, stale)) values[key] = current;
   }
   return values;
+}
+
+function visualStatus(status: AutomaticVisualInputStatus | undefined, value: unknown) {
+  if (status === 'enabled' && value === true) return '当前生效，首选路由支持。';
+  if (status === 'disabled' && value === false) return '本会话已关闭。';
+  if (status === 'globalDisabled') return '未生效，全局设置已禁止图片输入。';
+  if (status === 'ineligibleRoute') return '未生效，首选路由不支持。';
 }
 
 export function ConversationPolicyFields({ current, drafts, firstRoute, onChange }: {
@@ -89,8 +106,19 @@ export function ConversationPolicyFields({ current, drafts, firstRoute, onChange
     const { label, options, hint } = fields[key];
     const saved = current[key];
     const selected = drafts[key]?.choice ?? saved?.stored;
-    const source = saved?.stored === '' ? '继承全局' : '本会话指定';
-    const currentLabel = saved && options[saved.value];
+    let description = '当前值暂不可用。';
+    if (saved) {
+      const currentLabel = options[saved.value];
+      const source = saved.stored ? '本会话指定' : key === visualKey ? '默认' : '继承全局';
+      if (key === 'conversation.search') {
+        description = `当前限制：${currentLabel}（${source}）。首选路由互动检索上限：${preview?.interactive ?? '不可用'}。${preview?.warning ?? ''}`;
+        if (nextPreview) description += `草稿上限：${nextPreview.interactive}。${nextPreview.warning}`;
+      } else if (key === visualKey) {
+        description = `已保存为${currentLabel}（${source}）。${saved.visualStatus}`;
+      } else {
+        description = `当前${currentLabel}（${source}）。`;
+      }
+    }
     return (
       <div className="space-y-1" key={key}>
         <label htmlFor={inputId} className="block font-medium text-fg">{label}</label>
@@ -102,15 +130,16 @@ export function ConversationPolicyFields({ current, drafts, firstRoute, onChange
           onChange={(e) => onChange(key, e.target.value)}
         >
           {!saved && <option value="unavailable">暂不可用</option>}
-          <option value="">继承全局设置</option>
+          <option value="">{key === visualKey ? '使用默认值（开启）' : '继承全局设置'}</option>
           {Object.entries(options).map(([value, text]) => <option key={value} value={value}>{text}</option>)}
         </Select>
         <p id={inputId + '-hint'} className="text-micro text-fg-muted">
-          {saved ? key === 'conversation.search'
-            ? `当前限制：${currentLabel}（${source}）。首选路由互动检索上限：${preview?.interactive ?? '不可用'}。${preview?.warning ?? ''}${nextPreview ? `草稿上限：${nextPreview.interactive}。${nextPreview.warning}` : ''}`
-            : `当前${currentLabel}（${source}）。`
-            : '当前值暂不可用。'}
-          {hint}
+          {description}{hint}
+          {key === visualKey && (
+            <strong className="block text-compact text-warn-fg">
+              HER 自动附带时会把完整原文件发给模型服务商。文件可能包含视频原声，也可能带有拍摄位置等元数据。模型只理解画面。
+            </strong>
+          )}
         </p>
       </div>
     );

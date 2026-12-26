@@ -225,8 +225,10 @@ const spendSummaryRow = page => page.getByRole('table')
 
 const conversationSettingsPath = '/api/settings/conversations';
 const conversationRoute = { key: 'conversation.route', label: '单会话模型路由', usesRevision: true };
+const visualInput = { key: 'conversation.automaticVisualInput', label: '自动附带图片和视频', usesRevision: true };
 const conversationOverrides = [
   [conversationRoute, 'second'],
+  [visualInput, false],
   [{ key: 'conversation.search', label: '单会话检索限制', usesRevision: true }, 'off'],
   [{ key: 'conversation.temporary', label: '单会话临时模式', usesRevision: true }, true],
   [{ key: 'conversation.voiceTranscription', label: '单会话语音转文字' }, true],
@@ -269,7 +271,14 @@ async function writeConversationOverride(page, { key, label, usesRevision }, val
   const revision = before.revisions[key];
   assert(typeof revision === 'string' && revision, `Missing checked edit revision for ${key}`);
   assert.equal(await select.inputValue(), String(before.settings[key].stored ?? ''), key);
-  await select.selectOption({ value: choice });
+  if (key === visualInput.key) {
+    await drawer.getByLabel('单会话临时模式').press('Tab');
+    assert(await select.evaluate(el => el === document.activeElement), 'Tab reaches automatic visual input');
+    await page.keyboard.press(reset ? 'Home' : 'End');
+    assert.equal(await select.inputValue(), choice);
+  } else {
+    await select.selectOption({ value: choice });
+  }
   await usable(drawer.getByText('有未保存的更改', { exact: true }));
 
   const save = drawer.getByRole('button', { name: '保存', exact: true });
@@ -321,6 +330,9 @@ async function writeConversationOverride(page, { key, label, usesRevision }, val
     await usable(drawer.getByText(source));
   } else if (key === 'conversation.search') {
     await usable(drawer.getByText(reset ? /当前限制：.*（继承全局）/ : /当前限制：.*（本会话指定）/));
+  } else if (key === visualInput.key) {
+    assert.equal(after.settings[key].value, reset);
+    await usable(drawer.getByText(reset ? /已保存为开启（默认）/ : /已保存为关闭（本会话指定）/));
   } else if (key === 'conversation.temporary') {
     await usable(drawer.getByText(reset ? /当前(?:开启|关闭)（继承全局）/ : /当前开启（本会话指定）/));
   }
@@ -388,6 +400,7 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await switchTab(drawer, '单会话设置');
       await waitForConversationSettings(drawer);
+      await usable(drawer.getByText(/已保存为开启（默认）/));
       const removed = await clickConfirm(page, drawer.getByRole('button', { name: '移出会话' }),
         'POST', '/api/conversations/scope', 200, /^确认移出$/);
       assert.equal(removed.conversation, extraKey);
@@ -457,6 +470,17 @@ export const walks = {
       await drawer.getByLabel(conversationRoute.label).locator('option[value="second"]')
         .waitFor({ state: 'attached', timeout: 8000 });
       await usable(drawer.getByText(/当前生效来源：全局/));
+    },
+    'automatic-visual-input': async ({ page }) => {
+      const view = await openConversationSettings(page, convRow(page));
+      const drawer = inspectorDrawer(page);
+      assert.equal(view.settings[visualInput.key].value, true);
+      await usable(drawer.getByText(/已保存为开启（默认）.*首选路由不支持/));
+      await usable(drawer.getByText(/完整原文件.*原声.*位置.*元数据.*模型只理解画面/));
+      await writeConversationOverride(page, visualInput, false, view);
+      const reopened = await openConversationSettings(page, convRow(page));
+      assert.equal(reopened.settings[visualInput.key].stored, false);
+      await writeConversationOverride(page, visualInput, null, reopened);
     },
     'settings-set': async ({ page }) => {
       let view = await openConversationSettings(page, convRow(page));
@@ -1495,9 +1519,11 @@ export const walks = {
       await page.locator('#setup-console-token').fill(state.token);
       await page.locator('#setup-password').fill(initialPhrase);
       await page.locator('#setup-password-confirm').fill(initialPhrase);
-      // Both reads can outlive the first render and race the following logout.
+      // The overview and shell can render before these authenticated reads
+      // settle. Observe their successful responses before the next walk logs out.
       await Promise.all([
         observe(page, 'GET', '/api/tokens/series', async () => {}),
+        observe(page, 'GET', '/api/socialV2/states', async () => {}),
         observe(page, 'GET', '/api/qq/login', async () => {}),
         click(page, page.getByRole('button', { name: '完成设置并进入控制台' }), 'POST', '/api/auth/first-run'),
       ]);

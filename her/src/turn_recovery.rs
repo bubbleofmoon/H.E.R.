@@ -280,7 +280,7 @@ pub async fn owner_command(
     let event = ev.journal_key(&key, raw);
     if !replayed
         && journal
-            .record_received(event.clone(), key, raw.to_string(), now())
+            .record_with_media_policy(event.clone(), key, raw.to_string(), now(), ev.admission.clone(), ev.suppress_legacy_media)
             .await?
             == crate::inbound::Receipt::Duplicate
     {

@@ -75,6 +75,8 @@ pub(crate) struct Event {
     pub(crate) admission_key: Option<String>,
     #[serde(skip)]
     pub(crate) admission: Option<social_state::Admission>,
+    #[serde(skip)]
+    pub(crate) suppress_legacy_media: bool,
     #[serde(default)]
     pub(crate) time: Option<Value>,
     #[serde(default)]
@@ -176,6 +178,17 @@ impl Event {
             .filter(|seconds| *seconds > 0)
             .and_then(|seconds| seconds.checked_mul(1000))
             .unwrap_or(received_ms)
+    }
+
+    /// Mimic stores user_id with a sender_id fallback. Other aliases must
+    /// agree before a live message can authorize automatic file delivery.
+    fn verified_visual_sender(&self, self_id: i64) -> bool {
+        let Some(sender) = self.user_id.or(self.sender_id) else { return false };
+        self_id > 0
+            && sender != self_id
+            && self.self_id.is_none_or(|id| id == self_id)
+            && self.sender_id.is_none_or(|id| id == sender)
+            && self.sender.as_ref().and_then(|s| s.user_id).is_none_or(|id| id == sender)
     }
 
     pub(crate) fn journal_key(&self, key: &str, raw: &str) -> String {
@@ -1621,6 +1634,7 @@ impl SimulationBridge {
         self_id: i64,
         self_nick: &str,
         self_cards: &HashMap<i64, String>,
+        visual: Option<crate::media::visual::wake::Grant>,
     ) -> Option<String> {
         if routed.mode != crate::config::Mode::Mimic {
             return None;
@@ -1628,7 +1642,7 @@ impl SimulationBridge {
         match self
             .hub
             .handle_with_config(
-                event_cfg, routed, ev, text, replayed, self_id, self_nick, self_cards,
+                event_cfg, routed, ev, text, replayed, self_id, self_nick, self_cards, visual,
             )
             .await
         {
@@ -2676,13 +2690,40 @@ pub(crate) async fn run(
                     ev.admission_key = Some(ev.journal_key(&key, &text));
                 }
             }
+            let visual = if is_message && crate::media::visual::present(&ev.message) {
+                let key = held_conversation(&ev).unwrap_or_default();
+                let receipt = ev.journal_key(&key, &text);
+                if replayed {
+                    crate::media::visual::Intake::replay(journal.suppress_legacy_media(receipt).await?)
+                } else if let (Ok(mode), Ok(cfg)) = (&selection, &read) {
+                    crate::media::visual::Intake::capture(
+                        runtime_context, cfg, &key, receipt, mode, ev.verified_visual_sender(self_id),
+                    )
+                } else {
+                    crate::media::visual::Intake::Restricted
+                }
+            } else {
+                crate::media::visual::Intake::Legacy
+            };
+            ev.suppress_legacy_media = visual.restricted();
+            let mut wake_visual = None;
             let mut admission_failed = false;
             if !replayed {
                 if let Some(key) = held_conversation(&ev) {
-                    match social_state::capture_admission(runtime_context, &key) {
-                        Ok(adm) => ev.admission = Some(adm),
+                    match social_state::capture_admission_with_epoch(
+                        runtime_context, &key, matches!(visual, crate::media::visual::Intake::Live { .. }),
+                    ) {
+                        Ok((adm, epoch)) => {
+                            if adm.mode.mode == crate::config::Mode::Mimic {
+                                wake_visual = crate::media::visual::wake::Grant::bind(
+                                    &visual, &ev, &key, &adm, epoch,
+                                );
+                            }
+                            ev.admission = Some(adm);
+                        }
                         Err(_) => {
                             admission_failed = true;
+                            ev.suppress_legacy_media |= crate::media::visual::present(&ev.message);
                             if read.is_ok() {
                                 read = Err("admission unavailable");
                             }
@@ -2716,12 +2757,13 @@ pub(crate) async fn run(
                         let inbound_key = ev.journal_key(&key, &text);
                         let saved = replayed
                             || journal
-                                .record_received_with_admission(
+                                .record_with_media_policy(
                                     inbound_key.clone(),
                                     key.clone(),
                                     text.clone(),
                                     now_ms() as i64,
                                     ev.admission.clone(),
+                                    ev.suppress_legacy_media,
                                 )
                                 .await?
                                 == inbound::Receipt::New;
@@ -2775,12 +2817,13 @@ pub(crate) async fn run(
                     let inbound_key = ev.journal_key(&key, &text);
                     if !(replayed || recorded_in_loop)
                         && journal
-                            .record_received_with_admission(
+                            .record_with_media_policy(
                                 inbound_key.clone(),
                                 key.clone(),
                                 text.clone(),
                                 now_ms() as i64,
                                 ev.admission.clone(),
+                                ev.suppress_legacy_media,
                             )
                             .await?
                             == inbound::Receipt::Duplicate
@@ -2843,12 +2886,13 @@ pub(crate) async fn run(
                         let inbound_key = ev.journal_key(&key, &text);
                         if !replayed {
                             if journal
-                                .record_received_with_admission(
+                                .record_with_media_policy(
                                     inbound_key.clone(),
                                     key.clone(),
                                     text.clone(),
                                     now_ms() as i64,
                                     ev.admission.clone(),
+                                    ev.suppress_legacy_media,
                                 )
                                 .await?
                                 == inbound::Receipt::Duplicate
@@ -2974,12 +3018,13 @@ pub(crate) async fn run(
                     }
                     if !(replayed || recorded_in_loop)
                         && journal
-                            .record_received_with_admission(
+                            .record_with_media_policy(
                                 inbound_key.clone(),
                                 key.clone(),
                                 text.clone(),
                                 now_ms() as i64,
                                 ev.admission.clone(),
+                                ev.suppress_legacy_media,
                             )
                             .await?
                             == inbound::Receipt::Duplicate
@@ -3014,6 +3059,7 @@ pub(crate) async fn run(
                             &inbound_key,
                             ev.at_ms(now_ms() as i64),
                             chat_admission.clone(),
+                            visual,
                         )
                         .await
                     {
@@ -3056,6 +3102,7 @@ pub(crate) async fn run(
                     self_id,
                     &self_nick,
                     &self_cards,
+                    wake_visual,
                 )
                 .await
             {

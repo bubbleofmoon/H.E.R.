@@ -1472,7 +1472,7 @@ impl Hub {
         inbound_key: &str,
         at_ms: i64,
     ) -> Result<Outcome, String> {
-        self.handle_received_admitted(cfg, inb, inbound_key, at_ms, None)
+        self.handle_received_admitted(cfg, inb, inbound_key, at_ms, None, crate::media::visual::Intake::Legacy)
             .await
     }
 
@@ -1483,6 +1483,7 @@ impl Hub {
         inbound_key: &str,
         at_ms: i64,
         admission: Option<crate::social_state::Admission>,
+        visual: crate::media::visual::Intake,
     ) -> Result<Outcome, String> {
         let key = format!("{}:{}", inb.kind, inb.id);
         let conv = inb.id.to_string();
@@ -1792,7 +1793,7 @@ impl Hub {
                 prompt.inbound_receipt = Some(crate::harness::store::verbatim::inbound_receipt(inbound_key));
                 self.dispatch(&key, Job {
                     prompt,
-                    media: crate::forward_fmt::collect_segment_meta(inb.message.as_array().map(Vec::as_slice).unwrap_or(&[])).0,
+                    media: visual.sources(&inb.message),
                     ack: ack_message(cfg),
                     inbound: vec![inbound_key.to_string()],
                     owner: is_owner,
@@ -1800,7 +1801,7 @@ impl Hub {
                     mode_stamp: inb.mode_stamp.clone(),
                     admission,
                     admission_retries: 0,
-                    control: None,
+                    control: Some(crate::turn_engine::TurnControl::with_visual(visual)),
                     pending: None,
                 });
                 Ok(Outcome::Dispatched { plain, sender })

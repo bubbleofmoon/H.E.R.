@@ -811,10 +811,21 @@ pub(crate) fn capture_learning_revision(
     Ok(grant)
 }
 
+#[cfg(test)]
 pub(crate) fn capture_admission(
     context: &RuntimeContext,
     key: &str,
 ) -> Result<Admission, SocialError> {
+    capture_admission_with_epoch(context, key, false).map(|(admission, _)| admission)
+}
+
+/// Bind a live attachment to the generation in the existing admission read.
+/// A conversation without a token can still mint its first one at dispatch.
+pub(crate) fn capture_admission_with_epoch(
+    context: &RuntimeContext,
+    key: &str,
+    bind_visual: bool,
+) -> Result<(Admission, Option<String>), SocialError> {
     let mode1 = mode_stamp(context)?;
     let doc = ConversationState::for_runtime(context)
         .read_optional_document()
@@ -845,12 +856,15 @@ pub(crate) fn capture_admission(
             "reset epoch changed during admission".to_string(),
         ));
     }
-    Ok(Admission {
-        mode: mode1,
-        reset_epoch,
-        reset_count,
-        learning_revision,
-    })
+    let epoch = if bind_visual && mode1.mode == Mode::Mimic {
+        doc.conversation(key).and_then(|conv| conv.generation())
+    } else {
+        None
+    };
+    Ok((
+        Admission { mode: mode1, reset_epoch, reset_count, learning_revision },
+        epoch,
+    ))
 }
 
 pub(crate) fn validate_admission_now(
@@ -2018,7 +2032,7 @@ pub(crate) fn record_mimic_incoming(
     full: Option<(&str, i64)>,
 ) -> Result<Option<i64>, SocialError> {
     let admission = capture_admission(context, key)?;
-    record_mimic_incoming_admitted(context, cfg, expected, Some(&admission), key, event_key, message, full)
+    record_mimic_incoming_admitted(context, cfg, expected, Some(&admission), key, event_key, message, full, |_, _| {})
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2031,6 +2045,7 @@ pub(crate) fn record_mimic_incoming_admitted(
     event_key: &str,
     mut message: Value,
     full: Option<(&str, i64)>,
+    publish: impl FnOnce(&Value, &str),
 ) -> Result<Option<i64>, SocialError> {
     use crate::harness::store::verbatim;
     let (credentials, gate) = inbound_credentials(context, key, expected.mode, admission)?;
@@ -2051,7 +2066,8 @@ pub(crate) fn record_mimic_incoming_admitted(
             return Ok(None);
         }
     }
-    state
+    let mut inserted = None;
+    let result = state
         .update_or_init_locked(&gate, cfg, key, |conv| {
             if let Some(seq) = conv
                 .field("recentMessages")
@@ -2164,9 +2180,16 @@ pub(crate) fn record_mimic_incoming_admitted(
             let unread_msg =
                 crate::conversation_state::UnreadMessage::from_value(&message).unwrap_or_default();
             conv.push_unread(unread_msg, unread_limit);
+            inserted = conv.generation().map(|generation| (message, generation));
             Ok(Some(seq))
         })
-        .map_err(SocialError::from_http)
+        .map_err(SocialError::from_http)?;
+    // The console takes this same gate to commit its read. Publish only
+    // after a successful new write, before releasing the gate.
+    if let Some((row, generation)) = inserted {
+        publish(&row, &generation);
+    }
+    Ok(result)
 }
 
 /// Patch an already-recorded reserved2 voice message (`seq` + `inboundKey`) with its transcript
@@ -6256,6 +6279,7 @@ mod tests {
                 event,
                 json!({"userId":"41","sender":"member","text":"original","time":42}),
                 None,
+                |_, _| {},
             )
             .unwrap()
             .is_some());

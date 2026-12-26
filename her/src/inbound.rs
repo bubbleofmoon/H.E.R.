@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS inbound_events (
     admission_revision TEXT,
     admission_reset_epoch TEXT,
     admission_reset_count INTEGER,
-    admission_learning_revision INTEGER
+    admission_learning_revision INTEGER,
+    suppress_legacy_media INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS inbound_events_stage ON inbound_events(stage, seq);
 CREATE TABLE IF NOT EXISTS inbound_gaps (
@@ -542,11 +543,13 @@ impl SharedJournal {
         }
     }
 
+    #[cfg(test)]
     pub async fn record_received(&self, event_key: String, conversation: String, raw: String, now: i64) -> Result<Receipt, String> {
         self.record_received_with_admission(event_key, conversation, raw, now, None)
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_received_with_admission(
         &self,
         event_key: String,
@@ -554,6 +557,19 @@ impl SharedJournal {
         raw: String,
         now: i64,
         admission: Option<crate::social_state::Admission>,
+    ) -> Result<Receipt, String> {
+        self.record_with_media_policy(event_key, conversation, raw, now, admission, false).await
+    }
+
+    /// The denial travels with the original receipt. A restart cannot recover a live grant.
+    pub(crate) async fn record_with_media_policy(
+        &self,
+        event_key: String,
+        conversation: String,
+        raw: String,
+        now: i64,
+        admission: Option<crate::social_state::Admission>,
+        suppress_legacy: bool,
     ) -> Result<Receipt, String> {
         self.run_retryable(move |j| {
             j.record_inner(
@@ -565,9 +581,19 @@ impl SharedJournal {
                 now,
                 now,
                 admission.as_ref(),
+                suppress_legacy,
             )
         })
         .await
+    }
+
+    pub(crate) async fn suppress_legacy_media(&self, event: String) -> Result<bool, String> {
+        self.run_retryable(move |journal| {
+            journal.conn.query_row(
+                "SELECT suppress_legacy_media FROM inbound_events WHERE event_key=?1",
+                [&event], |row| row.get(0),
+            ).map_err(JournalError::from_sqlite)
+        }).await
     }
 
     pub async fn mark_processing(&self, keys: Vec<String>, now: i64) -> Result<(), String> {
@@ -1055,6 +1081,7 @@ impl Journal {
             ("admission_reset_epoch", "TEXT"),
             ("admission_reset_count", "INTEGER"),
             ("admission_learning_revision", "INTEGER"),
+            ("suppress_legacy_media", "INTEGER NOT NULL DEFAULT 0"),
         ];
         let event_columns = table_columns(&conn, "inbound_events")?;
         if event_migrations
@@ -1156,6 +1183,7 @@ impl Journal {
             received_ms,
             now,
             None,
+            false,
         )
         .map_err(JournalError::into_string)
     }
@@ -1170,6 +1198,7 @@ impl Journal {
         received_ms: i64,
         now: i64,
         admission: Option<&crate::social_state::Admission>,
+        suppress_legacy: bool,
     ) -> Result<Receipt, JournalError> {
         let tx = self.immediate_tx_inner()?;
         let (mode, preset, revision, reset_epoch, reset_count, learning_revision) = match admission {
@@ -1188,8 +1217,8 @@ impl Journal {
                 "INSERT OR IGNORE INTO inbound_events
                    (event_key, conversation, origin, stage, received_ms, updated_ms, raw,
                     admission_mode, admission_preset, admission_revision,
-                    admission_reset_epoch, admission_reset_count, admission_learning_revision)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    admission_reset_epoch, admission_reset_count, admission_learning_revision, suppress_legacy_media)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     event_key,
                     conversation,
@@ -1204,6 +1233,7 @@ impl Journal {
                     reset_epoch,
                     reset_count,
                     learning_revision,
+                    suppress_legacy,
                 ],
             )
             .map_err(JournalError::from_sqlite)?;
@@ -1252,6 +1282,7 @@ impl Journal {
             now,
             now,
             admission,
+            false,
         )
         .map_err(JournalError::into_string)
     }
@@ -3710,7 +3741,12 @@ mod tests {
         }
 
         let journal = Journal::open_at(&db_path).unwrap();
-        // Legacy rows survived additive migration.
+        // Legacy rows survived additive migration without retroactive restrictions.
+        let suppressed: bool = journal.conn.query_row(
+            "SELECT suppress_legacy_media FROM inbound_events WHERE event_key='group:1|message:legacy'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!suppressed);
         assert_eq!(
             journal.voice_transcript("group:1|message:legacy").unwrap().as_deref(),
             Some("旧转写")

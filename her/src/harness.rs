@@ -17,6 +17,8 @@ pub(crate) mod store;
 mod tools;
 pub(crate) mod usage;
 mod wire;
+mod visuals;
+mod visual_echo;
 
 pub use routes::{ModelRoute, RouteFailure};
 pub use tools::Tools;
@@ -29,7 +31,7 @@ use crate::runtime::{RuntimeArea, RuntimeContext};
 use futures_util::{FutureExt, StreamExt};
 use genai::{
     chat::{
-        Binary, ChatMessage, ChatOptions, ChatRequest, ChatRole, ChatStreamEvent, ContentPart,
+        Binary, ChatMessage, ChatRequest, ChatRole, ChatStreamEvent, ContentPart,
         StopReason, StreamEnd, ToolCall, ToolResponse, Usage,
     },
     Client, ModelSpec,
@@ -396,6 +398,9 @@ impl RenderedProjection {
 /// Reserved2 keeps the current wake's full form available if replay loses its base briefing.
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
+    pub visuals: Option<Arc<crate::media::visual::Batch>>,
+    pub wake_visuals: Option<crate::media::visual::wake::Admission>,
+    pub withheld_visual: bool,
     /// An attachment turn can stop during synchronous admission, before its task exists.
     pub media_cancel: Option<watch::Sender<bool>>,
     /// Original journal grant. A delayed dispatch cannot re-authorize a denied reply.
@@ -1396,6 +1401,18 @@ impl TurnDelivery {
             )
     }
 
+    fn visual_deadline(&self, context: &RuntimeContext, key: &str, deadline: std::time::Instant) -> Option<std::time::Instant> {
+        let budget = self.reserved2_budget?;
+        let state = context.read_social_state().ok()?;
+        #[cfg(test)]
+        let now = self.cap_clock.as_ref().map_or_else(crate::turn_ledger::now_ms, |clock| clock.load(Ordering::Acquire));
+        #[cfg(not(test))]
+        let now = crate::turn_ledger::now_ms();
+        let remaining = budget.deadline_for(&state["conversations"][key])
+            .saturating_sub(now).saturating_sub(crate::console::TURN_CLOSE_MARGIN_MS);
+        (remaining > 0).then(|| deadline.min(std::time::Instant::now() + Duration::from_millis(remaining as u64)))
+    }
+
     fn check_deadline(&self, context: &RuntimeContext, key: &str) -> Result<(), String> {
         if let Some(budget) = self.reserved2_budget {
             let state = context.read_social_state()?;
@@ -1868,6 +1885,7 @@ impl Harness {
             let mut memory_incarnation = delivery.memory_incarnation.clone();
             let mut full_prompt = delivery.full_prompt.clone();
             let mut briefing_confirmed = false;
+            let fixed_deadline = delivery.reserved2_budget.is_none().then_some(deadline);
             let execution = tool_loop(
                 &context,
                 &client,
@@ -1875,7 +1893,7 @@ impl Harness {
                 &request,
                 history,
                 user,
-                &delivery,
+                &mut delivery,
                 &memory_store,
                 instruction,
                 &sent_flag,
@@ -1891,7 +1909,7 @@ impl Harness {
             );
             let (outcome, interrupted) = settle_turn(
                 execution,
-                delivery.reserved2_budget.is_none().then_some(deadline),
+                fixed_deadline,
                 &task_cancel,
                 cancelled,
                 &request.tools,
@@ -2115,7 +2133,7 @@ async fn tool_loop(
     request: &TurnRequest,
     history: store::History,
     user: ChatMessage,
-    delivery: &TurnDelivery,
+    delivery: &mut TurnDelivery,
     memory_store: &TurnMemoryStore,
     instruction: String,
     sent: &AtomicBool,
@@ -2167,9 +2185,11 @@ async fn tool_loop(
     // Pure reads can reuse a provider ID on a new attempt. Submitted effects
     // keep their identity for the turn, including across route changes.
     let mut effects = std::collections::HashSet::new();
+    let mut wake = visuals::Wake::bind(request, delivery);
     loop {
         let outcome = {
             let mut turn_step = TurnStep {
+                wake: wake.as_mut(),
                 context,
                 client,
                 store,
@@ -2341,6 +2361,12 @@ async fn tool_loop(
             }
             let uncertain_search = outcome["_meta"]["herSearch"]["status"] == "unknown";
             let uncertain_delivery = outcome["_meta"]["herDelivery"] == "unknown";
+            let sources = if call.fn_name == "qq_wait_for_messages" {
+                visuals::take_wait_sources(&mut outcome)
+            } else { None };
+            if let Some(wake) = wake.as_mut() {
+                wake.result(request, &call, &outcome, sources);
+            }
             redact(&mut outcome, &request.route.credentials);
             let message = tool_message(&call, &outcome);
             store
@@ -2552,6 +2578,7 @@ std::thread_local! {
 
 /// Streaming turn adapter for `routes::ChainExecutor`.
 struct TurnStep<'turn> {
+    wake: Option<&'turn mut visuals::Wake>,
     context: &'turn RuntimeContext,
     client: &'turn Client,
     store: &'turn Arc<store::Store>,
@@ -2807,6 +2834,9 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
                 Ok((fitted, view, start))
             };
+            // A newly active session token can mask an entire source after
+            // fitting. Remember this view across acquisition and reservation.
+            let mut visual_tokens = self.wake.as_ref().map(|_| crate::activity::known_session_tokens(self.context));
             let (mut fitted, mut projection_view, mut material_start) =
                 match fit_and_finalize(self.messages, self.effective_full_prompt) {
                     Ok(fitted) => fitted,
@@ -2952,6 +2982,37 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             {
                 return abort(Failure::Failed(reason));
             }
+            // A reminder starts without a Briefing. An identity audit can
+            // install one above. A delta still needs replay until a refit
+            // consumes its full projection, including after preparation.
+            let unbriefed_wake = self.wake.is_some()
+                && self.effective_sections.is_none()
+                && !matches!(self.delivery.prompt, Some(PromptSource::Rendered { briefing: true, .. }));
+            let preserve_base = |full: &Option<RenderedProjection>| unbriefed_wake || full.is_some();
+            // Prepare once on the actual masked and previewed delivery, after
+            // every handler in the group settled. Never hold a store across I/O.
+            if let Some(wake) = self.wake.as_deref_mut() {
+                wake.check(&cfg);
+                wake.check(&projection_view);
+                let primary = limits.image_input && ctx.route_idx == 0
+                    && ctx.route.matches_visual(&wake.batch.permission);
+                let prepared = match wake.prepare(self.request, self.delivery, &fitted, self.context,
+                    &projection_view, primary, self.deadline.into_std(), self.cancelled).await {
+                    Ok(prepared) => prepared,
+                    Err(failure) => return abort(failure),
+                };
+                if prepared {
+                    if let Err(failure) = check_bound(self.request, self.cancelled, self.deadline) {
+                        return abort(failure);
+                    }
+                    (fitted, projection_view, material_start) =
+                        match fit_and_finalize(self.messages, self.effective_full_prompt) {
+                            Ok(fitted) => fitted,
+                            Err(reason) => return abort(Failure::Failed(reason)),
+                        };
+                    wake.trim(&fitted, &destination, &projection_view, preserve_base(self.effective_full_prompt));
+                }
+            }
             if ctx.attempt_index == 0 {
                 if let Some(recorder) = &self.delivery.recorder {
                     if let Err(reason) = recorder.started() {
@@ -3036,6 +3097,13 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
                 Ok((reserve_again, material))
             };
+            // Automatic originals are removable independently. Legacy image
+            // parts already present in the fitted baseline keep their guard.
+            let wake = self.wake.as_deref();
+            let automatic = self.delivery.visuals.as_deref().or_else(|| wake.map(|w| &w.batch));
+            let automatic_only = automatic.is_some() && fitted.chat.messages.iter().all(|message| {
+                !message.content.iter().any(|part| matches!(part, ContentPart::Binary(data) if data.is_image()))
+            });
             let current_capacity =
                 |fresh: &Value, deadline: Option<std::time::Instant>| -> Result<u64, Failure> {
                     let live = ctx.route.current(fresh)?;
@@ -3044,7 +3112,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         return Err(Failure::Failed(budget::overflow()));
                     }
                     if (ctx.repeats > 0 && ctx.route.spec.retry_429 && !live.retry_429)
-                        || (limits.image_input && !now.image_input)
+                        || (limits.image_input && !now.image_input && !automatic_only)
                         || limits.tool_result_chars > now.tool_result_chars
                     {
                         return Err(Failure::Cancelled);
@@ -3070,7 +3138,15 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     Ok(ctx.route.input_capacity(fresh, &live, max_tokens))
                 };
             let mut can_refit = true;
-            let (attempt, prefix, submitted_material, capture) = loop {
+            let readable = |view: &Value| {
+                if let Some(wake) = wake {
+                    wake.check(view);
+                }
+                Limits::from_config(view).image_input
+            };
+            let mut visuals = automatic;
+            let mut offer_visuals = automatic.is_some() || self.delivery.withheld_visual;
+            let (attempt, prefix, submitted_material, capture, visual_wire) = loop {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return abort(failure);
                 }
@@ -3099,11 +3175,29 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(reason) = destination.check(fitted.size, capacity) {
                     return abort(Failure::Failed(reason));
                 }
-                let prefix = ctx.route.prefix(&fitted.payload);
+                visuals = visuals.filter(|batch| {
+                    let allowed = limits.image_input && ctx.route_idx == 0
+                        && batch.permission.conversation == self.request.conversation
+                        && ctx.route.matches_visual(&batch.permission)
+                        && readable(&cfg) && readable(&projection_view) && readable(&pending);
+                    batch.current(self.context, self.deadline.into_std(), allowed, crate::settings::VisualRead::Immediate)
+                });
+                let wire = if offer_visuals {
+                    visuals::fit(
+                        &fitted, &destination, capacity, visuals, &projection_view,
+                        wake, preserve_base(self.effective_full_prompt),
+                    )
+                } else {
+                    None
+                };
+                let scope = wake.map(visuals::Wake::scope);
+                let outgoing = wire.as_ref().map_or(&fitted.payload, |w| &w.payload);
+                let size = wire.as_ref().map_or(fitted.size, |w| w.size);
+                let prefix = ctx.route.prefix(outgoing);
                 let attempt = match self.store.next_attempt(
                     self.request,
                     ctx.route_idx,
-                    fitted.size,
+                    size,
                     &prefix,
                     search,
                 ) {
@@ -3124,9 +3218,13 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
                 // Snapshotting can block. Revalidate material and policy after
                 // it, and discard the candidate on any refit or withdrawal.
-                let capture = crate::upstream_capture::snapshot(self.context, || {
-                    ctx.capture_request(&fitted.chat, max_tokens)
-                });
+                let capture = if automatic.is_some() {
+                    None
+                } else {
+                    crate::upstream_capture::snapshot(self.context, || {
+                        ctx.capture_request(&fitted.chat, max_tokens)
+                    })
+                };
                 #[cfg(test)]
                 if let Some(change) = AFTER_MEDIA_CAPTURE.take() {
                     change();
@@ -3167,7 +3265,24 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     {
                         return Err(Failure::Failed("model view changed before submission".into()));
                     }
-                    Ok((projected, fresh))
+                    // A text-only fit or capacity loss cannot hide a withdrawal.
+                    let revoked = visuals.is_some_and(|batch| {
+                        !batch.current(self.context, view_deadline, readable(&fresh), crate::settings::VisualRead::Immediate)
+                    });
+                    let withdrawn = wire.is_some() && (revoked || destination.check(size, capacity).is_err());
+                    let mut projected = projected;
+                    if let Some(previous) = visual_tokens.as_mut() {
+                        let current = crate::activity::known_session_tokens(self.context);
+                        if current != *previous {
+                            *previous = current;
+                            let (updated, start) = refit(self.messages, self.effective_full_prompt)
+                                .map_err(Failure::Failed)?;
+                            projected.0 |= fitted.size != updated.size || fitted.payload != updated.payload;
+                            fitted = updated;
+                            material_start = start;
+                        }
+                    }
+                    Ok((projected, fresh, withdrawn))
                 });
 
                 // Any synchronous policy read can cross a turn boundary. Preserve
@@ -3187,7 +3302,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return withdraw(failure);
                 }
-                let ((reserve_again, submitted_material), fresh) = match (validation, live_cap) {
+                let ((reserve_again, submitted_material), fresh, withdrawn) = match (validation, live_cap) {
                     (_, Err(reason)) if reason == DEADLINE_EXCEEDED => {
                         return withdraw(Failure::Failed(reason));
                     }
@@ -3195,6 +3310,23 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     (Ok(_), Err(reason)) => return withdraw(Failure::Failed(reason)),
                     (Ok(projected), Ok(())) => projected,
                 };
+                if withdrawn {
+                    if let Err(reason) = self.store.not_submitted(&self.request.id, &attempt) {
+                        return abort(Failure::Failed(reason));
+                    }
+                    // At most one optional notice attempt follows withdrawal.
+                    // A notice that loses capacity falls back to pure text.
+                    offer_visuals = visuals.take().is_some();
+                    continue;
+                }
+                if wire.is_some() && scope != wake.map(visuals::Wake::scope) {
+                    // Per-read permissions only narrow. Refit the surviving
+                    // sources without charging a retry or replaying handlers.
+                    if let Err(reason) = self.store.not_submitted(&self.request.id, &attempt) {
+                        return abort(Failure::Failed(reason));
+                    }
+                    continue;
+                }
                 if reserve_again {
                     if !can_refit {
                         return withdraw(Failure::Failed(
@@ -3207,7 +3339,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     can_refit = false;
                     continue;
                 }
-                if !self.request.media.is_empty() {
+                if !self.request.media.is_empty() || wire.is_some() {
                     let current = self.request.tools.check_dispatch_authority(self.context, &fresh)
                         .map_err(policy_failure)
                         .and_then(|_| check_time(self.cancelled, self.deadline));
@@ -3215,7 +3347,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         return withdraw(failure);
                     }
                 }
-                break (attempt, prefix, submitted_material, capture);
+                break (attempt, prefix, submitted_material, capture, wire);
             };
             let budget::Request {
                 kept,
@@ -3224,9 +3356,15 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 size,
                 ..
             } = fitted;
+            let (payload, size, selected, _wire_space) = visual_wire
+                .map(|wire| (wire.payload, wire.size, wire.selected, Some(wire.space)))
+                .unwrap_or((payload, size, Vec::new(), None));
             let request_bytes = size.bytes;
             if let Some(snapshot) = capture {
                 snapshot.offer(self.context, crate::upstream_capture::Route::Harness);
+            }
+            if let Some(batch) = visuals {
+                batch.note_submission(&selected);
             }
             ctx.submit(attempt.clone(), prefix);
             self.progress
@@ -3510,6 +3648,18 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     };
                 }
             };
+            // Check every field before recording any assistant output or dispatching
+            // even a harmless sibling. A retry can still echo an earlier submission.
+            if let Some(batch) = automatic {
+                if visual_echo::refuses(&raw, batch.submitted(), wake.map(|w| &w.retired)) {
+                    return routes::StepResult::Abort {
+                        abort: routes::StepAbort::Failed(
+                            crate::model_failure::Failure::new("refusal", "ATTACHMENT_ECHO").summary(),
+                        ),
+                        response_usage,
+                    };
+                }
+            }
             raw["usage_late"] = Value::Bool(late_usage);
             redact(&mut raw, ctx.credentials);
             let end: StreamEnd = match serde_json::from_value(raw.clone()) {
@@ -3649,8 +3799,7 @@ async fn model_step(
     // Only the synchronous frame callback and this reader touch the guard. No nested locks or I/O.
     let sink = frames.clone();
     let protocol = route.spec.protocol;
-    let options = ChatOptions::default()
-        .with_extra_body(payload)
+    let options = wire::options(payload)
         .with_stream_accumulation(true)
         .with_include_usage(true)
         .with_raw_frame_fn(move |_, frame| {
@@ -4329,7 +4478,16 @@ fn tool_message(call: &ToolCall, outcome: &Value) -> ChatMessage {
 /// A route without image input (`image_input` false) gets `NO_IMAGE_INPUT` text in place of every
 /// image part, inbound or from a tool, live and on replay; canonical facts keep the image.
 fn model_messages(messages: Vec<ChatMessage>, image_input: bool) -> Vec<ChatMessage> {
+    indexed_model_messages(messages, image_input, |_| {})
+}
+
+fn indexed_model_messages(
+    messages: Vec<ChatMessage>,
+    image_input: bool,
+    mut position: impl FnMut(usize),
+) -> Vec<ChatMessage> {
     let mut result = Vec::new();
+    let mut wire_index = 0;
     let mut images = Vec::new();
     for mut message in messages {
         if message.role == ChatRole::Tool {
@@ -4351,10 +4509,17 @@ fn model_messages(messages: Vec<ChatMessage>, image_input: bool) -> Vec<ChatMess
         } else if !images.is_empty() {
             if images.iter().any(|p| matches!(p, ContentPart::Binary(_))) {
                 result.push(ChatMessage::user(std::mem::take(&mut images)));
+                wire_index += 1;
             } else {
                 images.clear();
             }
         }
+        position(wire_index);
+        wire_index += if message.role == ChatRole::Tool {
+            message.content.tool_responses().len()
+        } else {
+            1
+        };
         result.push(message);
     }
     if images.iter().any(|p| matches!(p, ContentPart::Binary(_))) {
