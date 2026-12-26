@@ -204,7 +204,6 @@ struct ControlState {
     // cannot be reacquired when admission is retried.
     prepared: Option<Vec<Value>>,
     visuals: Option<Arc<crate::media::visual::Batch>>,
-    wake_visuals: Option<crate::media::visual::wake::Inbox>,
 }
 
 /// Single turn control and cancellation handle shared between a mode hub and `TurnEngine`.
@@ -214,6 +213,7 @@ struct ControlState {
 #[derive(Clone)]
 pub(crate) struct TurnControl {
     visual: Arc<crate::media::visual::Intake>,
+    pub(crate) wake_visuals: crate::media::visual::wake::Channel,
     state: Arc<Mutex<ControlState>>,
     cancel_tx: watch::Sender<bool>,
     _keepalive_rx: watch::Receiver<bool>,
@@ -224,6 +224,7 @@ impl TurnControl {
         let (cancel_tx, keepalive_rx) = watch::channel(false);
         Self {
             visual: Arc::default(),
+            wake_visuals: Default::default(),
             state: Arc::new(Mutex::new(ControlState {
                 route,
                 ..Default::default()
@@ -256,7 +257,7 @@ impl TurnControl {
     }
 
     pub(crate) fn receive_wake_visuals(&self, inbox: crate::media::visual::wake::Inbox) {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).wake_visuals = Some(inbox);
+        self.wake_visuals.receive(inbox);
     }
 
     fn save_prepared(&self, parts: Vec<Value>, visuals: Option<Arc<crate::media::visual::Batch>>) {
@@ -1658,66 +1659,6 @@ impl TurnEngine {
         }
     }
 
-    async fn prepare_wake_visuals(
-        &self, active: &ActiveTurn, route: &mut crate::harness::ModelRoute,
-        prompt: &str, delivery: &mut crate::harness::TurnDelivery,
-    ) {
-        let inbox = active.control.state.lock().unwrap_or_else(|p| p.into_inner()).wake_visuals.take();
-        let Some(inbox) = inbox else { return };
-        // Only a primary attempt can consume this grant. Admission rechecks
-        // failover memory after preparation, including expiry or a chain edit.
-        crate::harness::routes::select_start(&self.context, route, &active.key, &active.turn_epoch);
-        if route.start != 0 {
-            return;
-        }
-        let Some(budget) = active.reserved2_budget else { return };
-        let engine = self.clone();
-        let probe = active.probe();
-        let prompt = route.redact(prompt);
-        let selection = tokio::task::spawn_blocking(move || {
-            let cfg = engine.context.load_config().ok()?;
-            let state = engine.check_mimic_authority(&probe, &cfg).ok()?;
-            let remaining = budget.deadline_for(&state["conversations"][&probe.key])
-                .saturating_sub(engine.now_ms()).saturating_sub(crate::console::TURN_CLOSE_MARGIN_MS);
-            if remaining <= 0 {
-                return None;
-            }
-            let end = std::time::Instant::now() + Duration::from_millis(remaining as u64);
-            inbox.select(&engine.context, &probe.key, &probe.turn_epoch, &prompt, &cfg, end)
-                .map(|selection| (selection, end))
-        }).await;
-        let (selection, end) = match selection {
-            Ok(Some(result)) => result,
-            Ok(None) => return,
-            Err(_) => {
-                crate::safe_eprintln!("[media] wake selection worker stopped");
-                return;
-            }
-        };
-        if !route.routes[0].matches_visual(&selection.permission) {
-            return;
-        }
-        let engine = self.clone();
-        let probe = active.probe();
-        let check: ChatCheck = Arc::new(move || match engine.check_turn_cap_probe(&probe) {
-            Ok(false) => None,
-            _ => Some("wake authority or deadline changed".into()),
-        });
-        let batch = crate::media::visual::prepare(
-            self.context.clone(), &selection.cfg, selection.media, selection.permission,
-            end, active.control.subscribe_cancel(),
-            async { stale_during_preparation(Some(check)).await; },
-        ).await;
-        match batch {
-            Ok(batch) => {
-                delivery.visuals = Some(batch);
-                delivery.wake_rows = Some(selection.rows);
-                delivery.media_cancel = Some(active.control.cancel_tx.clone());
-            }
-            Err(_) => crate::safe_eprintln!("[media] wake preparation worker stopped"),
-        }
-    }
-
     fn check_mimic_authority(&self, probe: &TurnProbe, cfg: &Value) -> Result<Value, AuthorityCheckError> {
         let doc = ConversationState::for_runtime(&self.context)
             .read_document()
@@ -2503,7 +2444,7 @@ impl TurnEngine {
             Ok(false) => {}
         }
 
-        let (mut route, harness, mut capacity_wait) = {
+        let (route, harness, mut capacity_wait) = {
             let context = self.context.clone();
             let config = cfg.clone();
             let conv_key = key.clone();
@@ -2555,6 +2496,8 @@ impl TurnEngine {
             withheld_visual: active.chat_deadline.is_some() && active.media_parts.is_empty(),
             visuals: active.control.state.lock().unwrap_or_else(|p| p.into_inner()).visuals.take(),
             media_cancel: active.chat_deadline.map(|_| active.control.cancel_tx.clone()),
+            wake_visuals: (active.mode == Mode::Mimic && route.routes[0].spec.visual_model())
+                .then(|| active.control.wake_visuals.clone()),
             recorder: Some(recorder.clone()),
             inbound_learning_revision: active.admission.as_ref().and_then(|a| a.learning_revision),
             reserved2_budget: active.reserved2_budget,
@@ -2776,11 +2719,6 @@ impl TurnEngine {
             crate::activity::mask_session_tokens(text, &mask_tokens)
         });
 
-        if active.mode == Mode::Mimic && matches!(delivery.prompt,
-            Some(crate::harness::PromptSource::Rendered { snapshot: true, .. }))
-        {
-            self.prepare_wake_visuals(active, &mut route, &prompt, &mut delivery).await;
-        }
         let deadline = if let Some(budget) = active.reserved2_budget {
             match self
                 .check_turn_cap_blocking(active)

@@ -120,6 +120,13 @@ impl From<CheckError> for String {
 }
 
 impl Tools {
+    pub(super) fn delivered_urgent(&self, cfg: &Value, turn: &str, timeout: std::time::Duration) -> Result<Vec<i64>, String> {
+        let auth = self.authority.as_ref().ok_or("missing turn authority")?;
+        crate::qq_tools::wake_delivered_urgent_within(
+            &auth.context, cfg, &auth.conversation, &auth.token, turn, Some(timeout),
+        )
+    }
+
     /// Match console authority, including its mimic default for an absent mode.
     pub(crate) fn current_mode(context: &RuntimeContext) -> Result<crate::config::Mode, String> {
         crate::social_state::mode_checked(context).map_err(|e| e.to_string())
