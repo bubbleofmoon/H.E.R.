@@ -207,15 +207,19 @@ struct Audio {
 impl Audio {
     fn push(&mut self, pts: u64, duration: Option<u64>, clock: &Clock) -> Option<()> {
         if let Some(last) = self.last.replace(pts) {
-            let gap = pts.checked_sub(last)?;
+            let mut gap = pts.checked_sub(last)?;
+            if self
+                .declared_end
+                .is_some_and(|end| end.abs_diff(pts) > clock.scale)
+            {
+                // A conflicting duration cannot start or continue a run.
+                gap = 0;
+            }
             self.repeated = self.interval > clock.scale
                 && gap > 0
-                && gap.abs_diff(self.interval) <= clock.scale
-                && self
-                    .declared_end
-                    .is_none_or(|end| end.abs_diff(pts) <= clock.scale);
+                && gap.abs_diff(self.interval) <= clock.scale;
             if !self.repeated {
-                self.since = pts;
+                self.since = last;
                 self.interval = gap;
             }
         }
@@ -305,6 +309,10 @@ impl Timeline {
                     }
                     if block[0] & 4 == 0 {
                         if block.get(1..4)? != [0x49, 0x83, 0x42] {
+                            return None;
+                        }
+                        // Profile zero requires 4:2:0 chroma, excluding RGB.
+                        if *block.get(4)? >> 5 == 7 {
                             return None;
                         }
                         let dims = u32::from_be_bytes(block.get(4..8)?.try_into().ok()?) << 4
