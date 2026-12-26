@@ -1,7 +1,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-fn pictures(rig: &mut Rig, originals: Vec<Vec<u8>>) -> Vec<Value> {
+pub(super) fn pictures(rig: &mut Rig, originals: Vec<Vec<u8>>) -> Vec<Value> {
     let mut segments = vec![text_seg("study movement")];
     for (id, source) in originals.iter().enumerate() {
         segments.push(json!({"type":"image","data":{
@@ -32,7 +32,7 @@ fn motion_rig(model: &str) -> Rig {
     )
 }
 
-fn videos(body: &Value) -> Vec<Vec<u8>> {
+pub(super) fn videos(body: &Value) -> Vec<Vec<u8>> {
     body["messages"]
         .as_array()
         .unwrap()
@@ -160,7 +160,7 @@ fn solid(width: u32, [r, g, b]: [u8; 3], alpha: u8) -> RgbaImage {
     RgbaImage::from_pixel(width, 24, Rgba([r, g, b, alpha]))
 }
 
-fn gif(single: bool) -> Vec<u8> {
+pub(super) fn gif(single: bool) -> Vec<u8> {
     let mut data = vec![];
     {
         let mut encoder = image::codecs::gif::GifEncoder::new(&mut data);
@@ -206,7 +206,7 @@ fn encoded(image: RgbaImage, format: ImageFormat) -> Vec<u8> {
     out.into_inner()
 }
 
-fn webp() -> Vec<u8> {
+pub(super) fn webp() -> Vec<u8> {
     webp_frames(
         32,
         24,
@@ -490,6 +490,31 @@ fn non_target_chat_samples_webp_as_stills() {
     }
 }
 
+pub(super) fn check_gif_and_webp(gif: &[u8], webp: &[u8]) {
+    playback(
+        gif,
+        (32, 24),
+        &[
+            (500, RED, RED),
+            (500, BLUE, RED),
+            (500, RED, GREEN),
+            (500, WHITE, WHITE),
+        ],
+    );
+    let blue_matte = [127, 127, 247];
+    playback(
+        webp,
+        (32, 24),
+        &[
+            (10, RED, RED),
+            (130, BLUE, RED),
+            (260, WHITE, GREEN),
+            (800, blue_matte, [0, 120, 120]),
+        ]
+        .repeat(2),
+    );
+}
+
 #[test]
 fn automatic_visual_input_plays_composed_frames_in_order_and_keeps_a_single_frame_lossless() {
     let mut rig = motion_rig("qwen4-max");
@@ -502,28 +527,8 @@ fn automatic_visual_input_plays_composed_frames_in_order_and_keeps_a_single_fram
     for (file, bytes) in ["gif.avi", "webp.avi", "apng.avi"].into_iter().zip(&clips) {
         media_fixtures::evidence(file, bytes);
     }
-    playback(
-        &clips[0],
-        (32, 24),
-        &[
-            (500, RED, RED),
-            (500, BLUE, RED),
-            (500, RED, GREEN),
-            (500, WHITE, WHITE),
-        ],
-    );
+    check_gif_and_webp(&clips[0], &clips[1]);
     let blue_matte = [127, 127, 247];
-    playback(
-        &clips[1],
-        (32, 24),
-        &[
-            (10, RED, RED),
-            (130, BLUE, RED),
-            (260, WHITE, GREEN),
-            (800, blue_matte, [0, 120, 120]),
-        ]
-        .repeat(2),
-    );
     // The poster is excluded. Background followed by Previous restores a clear left half.
     playback(
         &clips[2],

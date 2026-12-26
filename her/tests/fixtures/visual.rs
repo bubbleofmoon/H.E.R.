@@ -90,7 +90,7 @@ fn automatic_visual_input_keeps_current_video_originals_only_on_the_live_request
     }
 }
 
-fn movie(duration_ms: u32) -> Vec<u8> {
+pub(super) fn movie(duration_ms: u32) -> Vec<u8> {
     let mut bytes = STANDARD
         .decode(include_str!("visual/sample.mp4.b64").trim())
         .unwrap();
@@ -111,6 +111,13 @@ fn movie(duration_ms: u32) -> Vec<u8> {
     bytes
 }
 
+pub(super) fn padded(mut file: Vec<u8>, len: usize, fill: u8) -> Vec<u8> {
+    file.extend_from_slice(&((len - file.len()) as u32).to_be_bytes());
+    file.extend_from_slice(b"free");
+    file.resize(len, fill);
+    file
+}
+
 #[test]
 fn automatic_visual_input_validates_real_span_size_and_local_media_per_source() {
     let mut rig = Rig::new(
@@ -126,19 +133,12 @@ fn automatic_visual_input_validates_real_span_size_and_local_media_per_source() 
     external[5422] = 0;
     let mut bad_size = clip(&rig, 7, &movie(3000));
     bad_size["data"]["file_size"] = json!(10);
-    let padded = |len: usize| {
-        let mut file = movie(41_000);
-        file.extend_from_slice(&((len - file.len()) as u32).to_be_bytes());
-        file.extend_from_slice(b"free");
-        file.resize(len, 0);
-        file
-    };
-    let mut oversized = clip(&rig, 8, &padded(7_499_998));
+    let mut oversized = clip(&rig, 8, &padded(movie(41_000), 7_499_998, 0));
     oversized["data"]
         .as_object_mut()
         .unwrap()
         .remove("file_size");
-    let largest = padded(7_499_997);
+    let largest = padded(movie(41_000), 7_499_997, 0);
     let second = clip(&rig, 2, &movie(2000));
     rig.push(group_event(
         19502,

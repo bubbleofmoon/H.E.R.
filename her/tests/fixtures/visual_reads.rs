@@ -1,5 +1,6 @@
 //! Active Mimic turns observed at the QQ gateway and the model's HTTP connection.
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::sync::mpsc::{channel, Receiver};
 
 type Requests = Receiver<(Value, TcpStream)>;
@@ -196,6 +197,38 @@ fn originals(request: &Value, after: &str, expected: &[(&str, u32)]) {
     assert!(!body.contains("first.png") && !body.contains("second.png"));
 }
 
+fn stop_and_read_history(rig: &mut Rig) -> String {
+    let mut bridge = rig.candidate.take().unwrap();
+    bridge.kill().unwrap();
+    bridge.wait().unwrap();
+    fs::rename(
+        rig.root.join("candidate-out.log"),
+        rig.root.join("before-restart.log"),
+    )
+    .unwrap();
+    let history = rusqlite::Connection::open_with_flags(
+        rig.root.join("data/conversations.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let events: String = history
+        .query_row("SELECT group_concat(payload) FROM events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(rig.root.join("data/upstream-capture/armed.json").exists());
+    assert!(!rig
+        .root
+        .join("data/upstream-capture/captured.json")
+        .exists());
+    assert!(
+        !events.contains("data:image/")
+            && !events.contains("data:video/")
+            && !events.contains("[seq=")
+    );
+    events
+}
+
 #[test]
 fn automatic_visual_wait_reads_an_already_settled_ordinary_arrival() {
     let (mut rig, rx) = fixture("visual-ordinary", 1);
@@ -233,36 +266,9 @@ fn automatic_visual_wait_reads_an_already_settled_ordinary_arrival() {
     assert_eq!(wait["newMessages"][1]["seq"], 3, "{wait}");
     finish(&rig, stream);
     assert!(wait_for(LONG, || stage(&rig, 83501) == "handled"));
-    let capture_skipped = rig.root.join("data/upstream-capture/armed.json").exists()
-        && !rig
-            .root
-            .join("data/upstream-capture/captured.json")
-            .exists();
-    let mut bridge = rig.candidate.take().unwrap();
-    bridge.kill().unwrap();
-    bridge.wait().unwrap();
-    fs::rename(
-        rig.root.join("candidate-out.log"),
-        rig.root.join("before-restart.log"),
-    )
-    .unwrap();
-    let history = rusqlite::Connection::open_with_flags(
-        rig.root.join("data/conversations.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let events: String = history
-        .query_row("SELECT group_concat(payload) FROM events", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
+    let events = stop_and_read_history(&mut rig);
     assert!(events.contains("ordinary update"));
-    assert!(
-        !events.contains("data:image/")
-            && !events.contains("[seq=2")
-            && !events.contains("first.png")
-    );
-    drop(history);
+    assert!(!events.contains("first.png"));
     rig.start();
     rig.push(arrival);
     rig.push(group_event(
@@ -285,16 +291,118 @@ fn automatic_visual_wait_reads_an_already_settled_ordinary_arrival() {
         &[("[seq=2 图片1]", 46), ("[seq=2 图片2]", 52)],
     );
     assert_eq!(rig.gateway_calls("get_image"), 2);
-    assert!(
-        capture_skipped,
-        "automatic visual input must skip diagnostic capture"
+}
+
+#[test]
+fn automatic_visual_wait_keeps_both_animations_until_the_primary_changes() {
+    let (mut rig, rx) = configured("visual-motion", 1, |cfg| {
+        cfg["harness"] = json!({"routes":[
+            {"id":"flash","model":"qwen3.8-flash"},
+            {"id":"max","model":"qwen4-max"}
+        ]});
+    });
+    let mut opening = motion::pictures(&mut rig, vec![motion::gif(false), motion::webp()]);
+    let update = opening.pop().unwrap();
+    opening.insert(0, directed());
+    arm_visual_capture(&rig);
+    rig.start();
+    rig.push(group_event(83601, 1001, "tester", "", opening));
+    let (first, stream) = rx.recv_timeout(LONG).expect("opening animation");
+    let messages = first["messages"].as_array().unwrap();
+    let wake = messages.last().unwrap();
+    assert_eq!(wake["role"], "user");
+    assert!(wake["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("study movement"));
+    assert_eq!(wake["content"][1]["text"], "[seq=1 视频1]");
+    assert_eq!(wake["content"][2]["type"], "video_url");
+    let clips = motion::videos(&first);
+    assert_eq!(clips.len(), 1);
+    assert_eq!(rig.gateway_calls("get_image"), 1);
+    pending_wait(&rig, stream);
+    rig.push(group_event(
+        83602,
+        1002,
+        "other",
+        "",
+        vec![directed(), text_seg("second movement"), update],
+    ));
+    let (wait, stream) = rx.recv_timeout(LONG).expect("animation after wait");
+    assert_eq!(packet(&wait, "observe")["newMessages"][0]["seq"], 2);
+    let both = motion::videos(&wait);
+    assert_eq!(both.len(), 2);
+    assert!(both[0] == clips[0]);
+    motion::check_gif_and_webp(&both[0], &both[1]);
+    media_fixtures::evidence("wake-gif.avi", &clips[0]);
+    media_fixtures::evidence("wait-webp.avi", &both[1]);
+    calls(stream, vec![send("sent", GROUP_KEY, "watched")]);
+    let (sent, stream) = rx.recv_timeout(LONG).expect("confirmed send");
+    assert_eq!(packet(&sent, "sent")["sent"], 1);
+    assert!(motion::videos(&sent) == both);
+    for request in [&first, &wait, &sent] {
+        assert_eq!(request["model"], "qwen3.8-flash");
+        assert!(request["messages"][messages.len() - 1] == *wake);
+        let wire = request.to_string();
+        assert!(
+            !wire.contains("data:image/")
+                && !wire.contains("不可用或超出请求限制")
+                && !wire.contains("部分图片或视频不可用")
+        );
+    }
+    for request in [&wait, &sent] {
+        let parts = visual_parts(request, "observe");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "[seq=2 视频1]");
+        assert_eq!(parts[1]["type"], "video_url");
+    }
+    let (status, response) = rig.console(
+        "POST",
+        "/api/settings/conversation/set",
+        Some(&json!({"conversation":GROUP_KEY,"setting":"conversation.route","value":"max"})),
     );
+    assert_eq!(status, 200, "{response}");
+    calls(stream, vec![recent()]);
+    let (changed, stream) = rx
+        .recv_timeout(LONG)
+        .expect("continuation after primary change");
+    assert_eq!(packet(&changed, "history")["messages"][0]["seq"], 3);
+    let wire = changed.to_string();
+    finish(&rig, stream);
+    assert_eq!(rig.texts_to(GROUP_KEY), ["watched"]);
+    assert_eq!(rig.gateway_calls("get_image"), 2);
+    assert!(wait_for(LONG, || stage(&rig, 83601) == "handled"
+        && stage(&rig, 83602) == "handled"));
+    let events = stop_and_read_history(&mut rig);
+    rig.start();
+    rig.push(group_event(
+        83603,
+        1001,
+        "tester",
+        "",
+        vec![directed(), text_seg("after restart")],
+    ));
+    let (next, mut stream) = rx.recv_timeout(LONG).expect("new primary after restart");
+    assert_eq!(next["model"], "qwen4-max");
+    let replay = next.to_string();
+    assert!(replay.contains("after restart") && !replay.contains("[seq="));
+    for text in [&wire, &events, &replay] {
+        assert!(text.contains("study movement") && text.contains("second movement"));
+        assert!(!text.contains("data:video/") && !text.contains("data:image/"));
+        for clip in &both {
+            assert!(!text.contains(&STANDARD.encode(&clip[..48])));
+        }
+    }
+    write_sse_text(&mut stream, "done");
+    drop(stream);
+    assert!(wait_for(LONG, || stage(&rig, 83603) == "handled"));
+    assert_eq!(rig.texts_to(GROUP_KEY), ["watched"]);
+    assert_eq!(rig.gateway_calls("get_image"), 2);
 }
 
 #[cfg(feature = "parity-clock")]
 #[test]
 fn automatic_visual_wait_forwards_original_video_only_after_the_live_read() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let (mut rig, rx) = fixture("visual-clip", 1);
     let fake = install_t249_fake_curl(&rig.root);
     start_t249_candidate(&mut rig, &fake);
@@ -321,6 +429,127 @@ fn automatic_visual_wait_forwards_original_video_only_after_the_live_read() {
     let wire = request.to_string();
     assert_eq!(wire.matches(encoded).count(), 1);
     assert!(!wire.contains("private-fixture") && !wire.contains("untrusted.gif"));
+}
+
+#[cfg(feature = "parity-clock")]
+#[test]
+fn automatic_visual_unread_displaces_only_the_large_submitted_clip() {
+    use video_fixtures::{clip, movie, padded};
+    let (mut rig, rx) = fixture("visual-displace", 1);
+    let fake = install_t249_fake_curl(&rig.root);
+    arm_visual_capture(&rig);
+    start_t249_candidate(&mut rig, &fake);
+    let original = STANDARD
+        .decode(include_str!("visual/sample.mp4.b64").trim())
+        .unwrap();
+    let earlier = padded(original, 6_500_000, 0);
+    let later = padded(movie(41_000), 6_500_000, 1);
+    rig.push(group_event(
+        83611,
+        1001,
+        "tester",
+        "",
+        vec![
+            directed(),
+            text_seg("original proposal"),
+            clip(&rig, 1, &earlier),
+            photo("first.png"),
+        ],
+    ));
+    let (first, stream) = rx.recv_timeout(LONG).expect("original proposal");
+    let messages = first["messages"].as_array().unwrap();
+    let wake = messages.last().unwrap();
+    assert_eq!(wake["role"], "user");
+    let parts = wake["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 5);
+    assert!(parts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("original proposal"));
+    assert_eq!(parts[1]["text"], "[seq=1 视频1]");
+    assert_eq!(parts[3]["text"], "[seq=1 图片2]");
+    assert_eq!(parts[4]["type"], "image_url");
+    let uri = format!(
+        "data:image/png;base64,{}",
+        synthetic_still(image::ImageFormat::Png, 46)
+    );
+    assert_eq!(parts[4]["image_url"]["url"], uri);
+
+    // The correction is read only after the peer received the first complete movie.
+    // A third, too-short movie must leave both the correction and the small still intact.
+    arrive(
+        &rig,
+        83612,
+        2,
+        vec![
+            text_seg("corrected proposal"),
+            clip(&rig, 2, &later),
+            clip(&rig, 3, &movie(1999)),
+        ],
+    );
+    calls(stream, vec![unread("read", GROUP_KEY, 1), read_state()]);
+    let (next, stream) = rx.recv_timeout(LONG).expect("updated proposal");
+    let row = &packet(&next, "read")["messages"][0];
+    assert_eq!(row["seq"], 2);
+    assert!(row["text"].as_str().unwrap().contains("corrected proposal"));
+    assert_eq!(packet(&next, "state")["unreadCount"], 2);
+    let group = &next["messages"].as_array().unwrap()[messages.len()..];
+    assert_eq!(group.len(), 4);
+    assert_eq!(group[0]["tool_calls"][0]["id"], "read");
+    assert_eq!(group[0]["tool_calls"][1]["id"], "state");
+    assert_eq!(group[1]["tool_call_id"], "read");
+    assert_eq!(group[2]["tool_call_id"], "state");
+    let kept = next["messages"][messages.len() - 1]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(kept.len(), 4);
+    assert_eq!(kept[0], parts[0]);
+    assert_eq!(kept[1..3], parts[3..5]);
+    assert!(kept[3]["text"].as_str().unwrap().contains("seq=1 附件1"));
+    let update = visual_parts(&next, "state");
+    assert_eq!(update.len(), 3);
+    assert_eq!(update[0]["text"], "[seq=2 视频1]");
+    assert!(update[2]["text"].as_str().unwrap().contains("seq=2 附件2"));
+    finish(&rig, stream);
+    assert!(wait_for(LONG, || stage(&rig, 83611) == "handled"
+        && stage(&rig, 83612) == "handled"));
+    let events = stop_and_read_history(&mut rig);
+    assert!(events.contains("original proposal") && events.contains("corrected proposal"));
+    assert!(!events.contains("private-fixture") && !events.contains("untrusted.gif"));
+    let mut total = 0;
+    for (request, part, source, file) in [
+        (&first, &parts[2], earlier, "earlier.mp4"),
+        (&next, &update[1], later, "later.mp4"),
+    ] {
+        assert_eq!(request["model"], "qwen4-max");
+        let wire = request.to_string();
+        assert_eq!(wire.matches("data:video/").count(), 1);
+        assert_eq!(wire.matches("data:image/").count(), 1);
+        assert!(!wire.contains("private-fixture") && !wire.contains("untrusted.gif"));
+        assert_eq!(part["type"], "video_url");
+        assert_eq!(part["fps"], 2);
+        let data = part["video_url"]["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:video/mp4;base64,")
+            .unwrap();
+        assert_eq!(data.len(), 8_666_668);
+        assert!(!events.contains(&data[..64]));
+        total += data.len();
+        let captured = STANDARD.decode(data).unwrap();
+        assert!(captured == source, "changed original {file}");
+        media_fixtures::evidence(file, &captured);
+    }
+    let limit = 16 * 1024 * 1024;
+    assert!(total > limit);
+    assert_eq!(lock(&rig.model.requests).len(), 2);
+    let largest = rig.model.largest_peer_body.load(Ordering::Relaxed);
+    assert!((8_666_668..=limit).contains(&largest), "{largest}");
+    assert_eq!(rig.gateway_calls("get_image"), 1);
+    for id in 1..=3 {
+        let reads = fs::read_to_string(rig.root.join(format!("fake-bin/clip-{id}.read"))).unwrap();
+        assert_eq!(reads, "read\n");
+    }
 }
 
 #[test]
@@ -356,6 +585,14 @@ fn automatic_visual_wait_covers_an_urgent_arrival_once_after_a_successful_send()
     assert_eq!(lock(&rig.model.requests).len(), 3);
     originals(&request, "observe", &[("[seq=3 图片1]", 52)]);
     assert_eq!(rig.gateway_calls("get_image"), 1);
+}
+
+fn read_state() -> Call {
+    (
+        "state".into(),
+        "qq_social_state".into(),
+        json!({"key":GROUP_KEY,"token":""}),
+    )
 }
 
 #[test]
@@ -398,12 +635,7 @@ fn automatic_visual_unread_binds_idless_rows_to_their_complete_tool_group() {
     assert!(!history.to_string().contains("data:image/"));
     assert_eq!(rig.gateway_calls("get_image"), 0);
 
-    let sibling = (
-        "state".into(),
-        "qq_social_state".into(),
-        json!({"key":GROUP_KEY,"token":""}),
-    );
-    calls(stream, vec![unread("read", GROUP_KEY, 1), sibling]);
+    calls(stream, vec![unread("read", GROUP_KEY, 1), read_state()]);
     let (first, stream) = rx.recv_timeout(LONG).expect("first unread result");
     assert_eq!(packet(&first, "read")["messages"][0]["seq"], 2);
     assert_eq!(packet(&first, "state")["unreadCount"], 2);
@@ -735,7 +967,6 @@ fn automatic_visual_unread_distinguishes_tool_clipping_from_a_complete_list_prev
 #[cfg(feature = "parity-clock")]
 #[test]
 fn automatic_visual_unread_long_previews_require_an_explicit_attachment() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let (mut rig, rx) = fixture("visual-preview", 1);
     let fake = install_t249_fake_curl(&rig.root);
     start_t249_candidate(&mut rig, &fake);
@@ -830,7 +1061,6 @@ fn automatic_visual_unread_revocation_preserves_an_independent_wait() {
 
 #[test]
 fn automatic_visual_unread_refits_newest_with_one_slot_and_a_shared_byte_limit() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let (mut rig, rx) = configured("visual-read-limits", 1, |cfg| {
         cfg["socialV2"]["media"] = json!({"maxCount":1,"maxBytes":262_144})
     });

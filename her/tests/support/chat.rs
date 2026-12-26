@@ -198,6 +198,7 @@ struct PromptRec {
 struct ChatModel {
     /// A test may answer each captured request directly, including a tool continuation.
     peer: Mutex<Option<std::sync::mpsc::Sender<(Value, TcpStream)>>>,
+    largest_peer_body: AtomicUsize,
     loop_fixture: Mutex<Option<(PathBuf, u16, Arc<Mutex<Gateway>>)>>,
     loop_results: Mutex<Vec<Value>>,
     requests: Mutex<Vec<Value>>,
@@ -213,6 +214,7 @@ impl ChatModel {
     fn new(stop: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             peer: Mutex::new(None),
+            largest_peer_body: AtomicUsize::new(0),
             loop_fixture: Mutex::new(None),
             loop_results: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
@@ -262,6 +264,7 @@ fn serve_chat_model_conn(model: Arc<ChatModel>, mut stream: TcpStream) {
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     lock(&model.requests).push(body.clone());
     if let Some(peer) = lock(&model.peer).as_ref() {
+        model.largest_peer_body.fetch_max(req.body.len(), Ordering::Relaxed);
         peer.send((body, stream)).expect("model peer");
         return;
     }
