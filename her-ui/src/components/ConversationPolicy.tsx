@@ -32,7 +32,7 @@ const fields: Record<FieldKey, { label: string; options: Record<string, string>;
   [visualKey]: {
     label: '自动附带图片和视频',
     options: { true: '开启', false: '关闭' },
-    hint: '普通聊天和管理员代理可自动附带当前消息的原图和视频。拟人模式仅附带本次唤醒中实际展示的未读消息附件。图片工具权限和语音转文字设置独立生效。',
+    hint: '普通聊天和管理员代理可自动附带当前消息的原图和视频。拟人模式可附带本次唤醒实际展示的未读消息附件，以及本轮首次读到的新消息附件。图片工具权限和语音转文字设置独立生效。',
   },
   'conversation.temporary': {
     label: '单会话临时模式',
