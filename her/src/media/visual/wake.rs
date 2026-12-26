@@ -97,9 +97,26 @@ impl Inbox {
 }
 
 impl Receipt {
-    fn new(grant: Grant, row: &Value) -> Option<Self> {
+    fn new(mut grant: Grant, row: &Value) -> Option<Self> {
         if row["inboundKey"] != grant.key || row["isSelf"] != false || row["hasForward"] == true {
             return None;
+        }
+        if row["textTruncated"] == true {
+            // A preview can hide a video, and literal markers are ordinary text.
+            // Match segment metadata in order before compaction removes references.
+            // Keep the original sources with their additional size declarations.
+            let mut media = row["media"].as_array()?.iter();
+            grant.sources.retain(|source| {
+                matches!(source["kind"].as_str(), Some("image" | "sticker" | "face"))
+                    && media.any(|item| {
+                        item.as_object().is_some_and(|fields| {
+                            fields.iter().all(|(k, v)| source.get(k) == Some(v))
+                        })
+                    })
+            });
+            if grant.sources.is_empty() {
+                return None;
+            }
         }
         let row = model_view::compact_model_message(row);
         // This reservation never waits, including during publication.

@@ -732,6 +732,65 @@ fn automatic_visual_unread_distinguishes_tool_clipping_from_a_complete_list_prev
     assert_eq!(rig.gateway_calls("get_image"), 1);
 }
 
+#[cfg(feature = "parity-clock")]
+#[test]
+fn automatic_visual_unread_long_previews_require_an_explicit_attachment() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (mut rig, rx) = fixture("visual-preview", 1);
+    let fake = install_t249_fake_curl(&rig.root);
+    start_t249_candidate(&mut rig, &fake);
+    let stream = opening(&rig, &rx);
+    let video = STANDARD
+        .decode(include_str!("visual/sample.mp4.b64").trim())
+        .unwrap();
+    let caption = text_seg(&format!("{} end", "x".repeat(250)));
+    arrive(
+        &rig,
+        83533,
+        2,
+        vec![
+            text_seg(&"a".repeat(250)),
+            video_fixtures::clip(&rig, 1, &video),
+            caption.clone(),
+        ],
+    );
+    arrive(
+        &rig,
+        83534,
+        3,
+        vec![
+            text_seg(&format!("literal [视频] {}", "b".repeat(250))),
+            video_fixtures::clip(&rig, 2, &video),
+            photo("second.png"),
+            caption,
+        ],
+    );
+    let (request, stream) = read_after(&rx, stream, "preview", 1);
+    let rows = packet(&request, "preview");
+    let rows = rows["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["textTruncated"], true);
+        assert!(row["tail"].as_str().unwrap().ends_with(" end"));
+    }
+    assert!(!rows[0].to_string().contains("[视频]"));
+    assert!(rows[0].get("media").is_none());
+    assert!(rows[1]["text"].as_str().unwrap().contains("literal [视频]"));
+    assert_eq!(rows[1]["media"], json!([{"kind":"image","index":1}]));
+    finish(&rig, stream);
+    for id in [1, 2] {
+        assert!(
+            !rig.root.join(format!("fake-bin/clip-{id}.read")).exists(),
+            "fetched hidden video {id}"
+        );
+    }
+    let wire = request.to_string();
+    assert!(!wire.contains("data:video/") && !wire.contains("private-fixture"));
+    assert!(!wire.contains("[seq=2") && !wire.contains("部分图片或视频不可用"));
+    originals(&request, "preview", &[("[seq=3 图片1]", 52)]);
+    assert_eq!(rig.gateway_calls("get_image"), 1);
+}
+
 #[test]
 fn automatic_visual_unread_revocation_preserves_an_independent_wait() {
     let (mut rig, rx) = fixture("visual-read-revoked", 1);
