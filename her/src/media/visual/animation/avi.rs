@@ -143,7 +143,7 @@ pub(super) fn encode(
         out.extend(b"00dc");
         words(&mut out, &[sample.len() as u32]);
         out.extend_from_slice(sample);
-        if sample.len() % 2 != 0 {
+        if !sample.len().is_multiple_of(2) {
             out.push(0);
         }
     }

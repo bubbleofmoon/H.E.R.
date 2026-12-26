@@ -127,7 +127,7 @@ fn read_avi(bytes: &[u8], expected: (u32, u32)) -> Vec<(u32, [u8; 3], [u8; 3])> 
     assert_eq!(index.len(), count as usize * 16);
     let movie_size = movie.len() + 4; // offsets start at the movi FourCC
     let mut frames = Vec::new();
-    for entry in index.chunks_exact(16) {
+    for entry in index.as_chunks::<16>().0 {
         assert_eq!(&entry[..4], b"00dc");
         assert_eq!(word(entry, 4), 0x10); // AVIIF_KEYFRAME
         assert_eq!(word(entry, 8) as usize, movie_size - movie.len());
@@ -211,7 +211,7 @@ fn webp() -> Vec<u8> {
         out.extend(tag);
         out.extend((data.len() as u32).to_le_bytes());
         out.extend(data);
-        if data.len() % 2 != 0 {
+        if !data.len().is_multiple_of(2) {
             out.push(0)
         }
     }
