@@ -952,10 +952,16 @@ async fn visual_read_keeps_group_ranking_and_follows_the_complete_tool_group() {
 #[derive(Clone, Copy, PartialEq)]
 enum GroupRead {
     Arrive,
+    CancelUrgent,
     Correct,
     Pressure,
     DisableInline,
     LaterMask,
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_cancels_before_submission_while_urgent_proof_is_stalled() {
+    group_read(GroupRead::CancelUrgent).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1031,7 +1037,13 @@ async fn group_read(case: GroupRead) {
     rig.context
         .write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"mimic"}"#)
         .unwrap();
-    let (port, server) = crate::console::tests::start_bounded_http_fixture(rig.context.clone());
+    let (port, server, proof_peer) = if case == GroupRead::CancelUrgent {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        (listener.local_addr().unwrap().port(), None, Some(listener))
+    } else {
+        let (port, server) = crate::console::tests::start_bounded_http_fixture(rig.context.clone());
+        (port, Some(server), None)
+    };
     rig.context = rig.context.clone().with_console_port(port);
     let ctx = &rig.context;
     let token = crate::social_state::ensure_or_rotate(ctx, key, false).unwrap();
@@ -1102,6 +1114,7 @@ async fn group_read(case: GroupRead) {
     });
     let incoming = ctx.clone();
     let cfg = rig.cfg.clone();
+    let cancel = control.clone();
     let arrival = move || {
         let (admission, epoch) =
             crate::social_state::capture_admission_with_epoch(&incoming, key, true).unwrap();
@@ -1112,8 +1125,11 @@ async fn group_read(case: GroupRead) {
             ..Default::default()
         };
         let grant = wake::Grant::bind(&intake, &event, key, &admission, epoch).unwrap();
-        let row = json!({"userId":"41","sender":"Elm","text":"new picture","time":43,"isSelf":false,
+        let mut row = json!({"userId":"41","sender":"Elm","text":"new picture","time":43,"isSelf":false,
             "hasMedia":true,"media":[{"kind":"image","file":"view.png"},{"kind":"image","file":"view.png"}]});
+        if case == GroupRead::CancelUrgent {
+            row["atSelf"] = json!(true);
+        }
         let seq = crate::social_state::record_mimic_incoming_admitted(
             &incoming,
             &cfg,
@@ -1253,6 +1269,47 @@ async fn group_read(case: GroupRead) {
         ]);
         first.write_all(response.as_bytes()).await.unwrap();
         let mut done = done;
+        if let Some(listener) = proof_peer {
+            // Let the actual console serve the unread row. Hold its separate
+            // read-only confirmation open until the cancelled turn settles.
+            let (mut unread, _) = listener.accept().await.unwrap();
+            let (line, _, _) = read_http_request(&mut unread).await;
+            assert!(line.starts_with("GET /api/socialV2/unread?"));
+            let path = format!("/api/socialV2/unread?key={key}&afterSeq=2");
+            let active = crate::social_state::token(ctx, key).unwrap().unwrap();
+            let (status, packet) = crate::console::agent_request(ctx, "GET", &path, None, &active);
+            assert_eq!(status, 200, "{packet}");
+            assert_eq!(packet["messages"][0]["atSelf"], true);
+            let body = packet.to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            unread.write_all(reply.as_bytes()).await.unwrap();
+            drop(unread);
+            let (mut blocked, _) = tokio::select! {
+                conn = listener.accept() => conn.unwrap(),
+                _ = rig.model.accept() => panic!("urgent row did not require confirmation"),
+                _ = done.changed() => panic!("turn ended before urgent confirmation"),
+            };
+            let (path, _, body) = read_http_request(&mut blocked).await;
+            assert!(path.starts_with("POST /api/socialV2/wake-snapshot "));
+            assert_eq!(body["readOnly"], true);
+            assert_eq!(body["key"], key);
+            BEFORE_MODEL_SUBMISSION.set(Some(Box::new(|| {})));
+            cancel.cancel("stop");
+            tokio::select! {
+                biased;
+                _ = rig.model.accept() => panic!("cancelled proof started a fetch or model request"),
+                _ = blocked.read_u8() => panic!("waited for the urgent proof to time out"),
+                _ = done.changed() => {}
+            }
+            assert!(
+                BEFORE_MODEL_SUBMISSION.take().is_some(),
+                "cancelled proof entered submission"
+            );
+            return (None, files);
+        }
         let request = tokio::select! {
             (mut next,request)=wake_model_with(&rig,&mut files,original)=>{
                 let reply=if let Some(old)=&old {
@@ -1279,7 +1336,21 @@ async fn group_read(case: GroupRead) {
     })
     .await
     .unwrap();
-    server.join().unwrap().unwrap();
+    if let Some(server) = server {
+        server.join().unwrap().unwrap();
+    }
+    if case == GroupRead::CancelUrgent {
+        assert!(
+            matches!(
+                out.disposition,
+                crate::turn_engine::TurnDisposition::Cancelled { .. }
+            ),
+            "{out:?}"
+        );
+        assert!(files.is_empty());
+        assert_eq!(rig.attempts().len(), 1);
+        return;
+    }
     if pressure {
         assert_eq!(files, ["first.png", "view.png"]);
     } else {

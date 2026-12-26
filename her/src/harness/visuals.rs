@@ -1,6 +1,6 @@
 //! Fit originals on a separate delivery copy. No probe encodes or copies an attachment.
 use super::budget::{Destination, Request, Size, IMAGE_TOKENS};
-use super::{RuntimeContext, ToolCall, TurnDelivery, TurnRequest};
+use super::{Failure, RuntimeContext, ToolCall, TurnDelivery, TurnRequest};
 use crate::media::visual::wake::{self, INLINE, RECENT, UNREAD, WAIT};
 use crate::media::visual::{Batch, Kind, MAX_IMAGES, MAX_URI, MAX_VIDEOS};
 use serde_json::{json, Value};
@@ -282,9 +282,9 @@ impl Wake {
         cfg: &Value,
         deadline: Instant,
         cancelled: &tokio::sync::watch::Receiver<bool>,
-    ) -> bool {
+    ) -> Result<bool, Failure> {
         let Some(view) = View::new(base) else {
-            return false;
+            return Ok(false);
         };
         let mut opening = self.opening.take();
         if opening.is_some() {
@@ -330,10 +330,10 @@ impl Wake {
             pending.push(Pending { row, sources });
         }
         if pending.is_empty() {
-            return false;
+            return Ok(false);
         }
         let Some(end) = delivery.visual_deadline(context, &request.conversation, deadline) else {
-            return false;
+            return Ok(false);
         };
         let start = Instant::now();
         let until = end
@@ -344,32 +344,43 @@ impl Wake {
             row.call.is_some() && (row.shown["isOwner"] == true || row.shown["atSelf"] == true)
         };
         if pending.iter().any(|p| urgent(&p.row)) {
-            let tools = request.tools.clone();
-            let turn = request.id.clone();
-            let cfg = cfg.clone();
-            let proof = tokio::task::spawn_blocking(move || {
-                let timeout = until
-                    .checked_duration_since(Instant::now())
-                    .ok_or("delivery proof expired")?;
-                tools.delivered_urgent(&cfg, &turn, timeout)
-            });
             let mut stop = cancelled.clone();
-            let confirmed = match tokio::select! {
+            // Poll cancellation before scheduling the read. A queued worker
+            // can outlive this wait, so it also checks its own bounds.
+            let proof = async {
+                let tools = request.tools.clone();
+                let turn = request.id.clone();
+                let cfg = cfg.clone();
+                let cancel = cancelled.clone();
+                tokio::task::spawn_blocking(move || {
+                    if *cancel.borrow() || cancel.has_changed().is_err() {
+                        return Err("delivery proof cancelled".into());
+                    }
+                    let timeout = crate::loopback_http::remaining_timeout(until)
+                        .ok_or("delivery proof expired")?;
+                    tools.delivered_urgent(&cfg, &turn, timeout)
+                })
+                .await
+            };
+            let result = tokio::select! {
                 biased;
-                _ = stop.wait_for(|v| *v) => return false,
-                result=tokio::time::timeout_at(until.into(), proof)=>result,
-            } {
-                Ok(Ok(Ok(seqs))) => seqs,
+                _ = stop.wait_for(|v| *v) => return Err(Failure::Cancelled),
+                result = tokio::time::timeout_at(until.into(), proof) => result,
+            };
+            self.batch.charge_time(start.elapsed());
+            super::check_time(cancelled, deadline.into())?;
+            delivery.check_deadline(context, &request.conversation)?;
+            let confirmed = match result {
+                Ok(Ok(Ok(seqs))) if Instant::now() < until => seqs,
                 _ => {
                     crate::safe_eprintln!("[media] urgent confirmation unavailable");
                     Vec::new()
                 }
             };
             pending.retain(|p| !urgent(&p.row) || confirmed.contains(&p.row.seq));
-            self.batch.charge_time(start.elapsed());
         }
         if pending.is_empty() {
-            return false;
+            return Ok(false);
         }
         let mut media = Vec::new();
         for Pending { mut row, sources } in pending {
@@ -398,7 +409,7 @@ impl Wake {
             self.batch.revoke();
             crate::safe_eprintln!("[media] visual preparation worker stopped");
         }
-        true
+        Ok(true)
     }
 }
 
