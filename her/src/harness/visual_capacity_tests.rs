@@ -755,12 +755,130 @@ async fn wake_model_with(
 
 fn wake_lookup(id: &str) -> String {
     let args = json!({"key":"private:8808","token":"","query":"weather"});
+    wake_tool(id, "memory_search", args)
+}
+
+fn wake_tool(id: &str, name: &str, args: Value) -> String {
     let call = json!({"index":0,"id":id,"type":"function",
-        "function":{"name":"memory_search","arguments":args.to_string()}});
+        "function":{"name":name,"arguments":args.to_string()}});
     sse(&[
         json!({"id":"test","object":CHUNK,"model":"fake","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[call]},"finish_reason":null}]}),
         stop("tool_calls"),
     ])
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_on_reminder_keeps_the_only_briefing_and_the_fitting_image() {
+    reminder_read(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_on_reminder_trims_the_oversized_image_under_shared_pressure() {
+    reminder_read(true).await;
+}
+
+async fn reminder_read(shared_pressure: bool) {
+    use crate::media::visual::{available_encoded, reserve_encoded, wake, Intake};
+    let mut rig = rig(
+        "reminder-read",
+        json!({"model":"qwen4-max","contextTokens":{"qwen4-max":36_000}}),
+        None,
+    )
+    .await;
+    let poster = large_screen(0, 4096, 4096);
+    let history = "山".repeat(14_000);
+    let mut seed = visual_wake(&rig, "screen");
+    if let crate::turn_engine::TurnPayload::Reserved2 { harness_prompt, .. } = &mut seed.payload {
+        *harness_prompt = "【你的身份】Oriole".into();
+    }
+    let (port, server) = crate::console::tests::start_bounded_http_fixture(rig.context.clone());
+    rig.context = rig.context.clone().with_console_port(port);
+    let mut reminder = visual_wake(&rig, "pending");
+    reminder.reason = "wakeReminder".into();
+    let channel = reminder.control.wake_visuals.clone();
+    let cfg = reminder.cfg.clone();
+    let key = reminder.key.clone();
+    let turns = async {
+        run_visual_wake(&rig, seed).await;
+        run_visual_wake(&rig, reminder).await;
+    };
+    let peer = async {
+        let mut files = Vec::new();
+        let (mut first, _) = wake_model_request(&rig, &mut files).await;
+        first.write_all(text(&history).as_bytes()).await.unwrap();
+        let (mut next, opening) = wake_model_request(&rig, &mut files).await;
+        files.clear();
+        // Both originals can be retained. Sending the poster would require
+        // evicting the smaller original before fitting the final request.
+        let _busy = shared_pressure
+            .then(|| reserve_encoded(available_encoded() - 2 * poster.len()).unwrap());
+        let ctx = &rig.context;
+        let (admission, epoch) =
+            crate::social_state::capture_admission_with_epoch(ctx, &key, true).unwrap();
+        let intake = Intake::capture(ctx, &cfg, &key, "new".into(), &admission.mode, true);
+        let event = crate::Event {
+            admission_key: Some("new".into()),
+            message: json!([{"type":"image","data":{"file":"small.png"}},{"type":"image","data":{"file":"poster.png"}}]),
+            ..Default::default()
+        };
+        let grant = wake::Grant::bind(&intake, &event, &key, &admission, epoch).unwrap();
+        let row = json!({"userId":"8808","sender":"Elm","text":"new pictures","time":3,"isSelf":false,
+            "hasMedia":true,"media":[{"kind":"image","file":"small.png"},{"kind":"image","file":"poster.png"}]});
+        let seq = crate::social_state::record_mimic_incoming_admitted(
+            ctx,
+            &cfg,
+            &admission.mode,
+            Some(&admission),
+            &key,
+            "new",
+            row,
+            None,
+            |row, generation| channel.publish(grant, row, generation),
+        )
+        .unwrap()
+        .unwrap();
+        let read = wake_tool(
+            "read",
+            "qq_get_unread_messages",
+            json!({"key":key,"token":"","afterSeq":seq-1}),
+        );
+        next.write_all(read.as_bytes()).await.unwrap();
+        let (mut last, body) = wake_model_with(&rig, &mut files, |name| {
+            if name == "poster.png" {
+                poster.clone()
+            } else {
+                visual_png()
+            }
+        })
+        .await;
+        last.write_all(text("[SILENT]").as_bytes()).await.unwrap();
+        files.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        assert_eq!(files, ["poster.png", "small.png"]);
+        (opening, body)
+    };
+    let (_, (opening, body)) =
+        tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(turns, peer) })
+            .await
+            .unwrap();
+    server.join().unwrap().unwrap();
+    let baseline = opening["messages"].as_array().unwrap();
+    assert!(opening.to_string().contains("【简报 revision="));
+    assert!(opening.to_string().contains("【你的身份】Oriole"));
+    assert!(opening.to_string().contains(&history));
+    let messages = body["messages"].as_array().unwrap();
+    assert!(
+        messages.starts_with(baseline),
+        "reminder lost its Replay base after the read"
+    );
+    assert_eq!(messages[baseline.len() + 1]["tool_call_id"], "read");
+    assert_eq!(
+        messages[baseline.len() + 2]["content"][0]["text"],
+        "[seq=3 图片1]"
+    );
+    let wire = body.to_string();
+    assert!(wire.contains(&visual_png()));
+    assert!(!wire.contains(&poster));
+    assert!(wire.contains("seq=3 附件2"));
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -686,8 +686,8 @@ fn draft(
     // Each prefix retains complete historical rounds. A whole removed round
     // includes the delimiter before the mandatory current turn.
     let mut suffixes = vec![cost];
-    // A delta depends on the full Briefing in the baseline. Only the
-    // ordinary fitter can replace that delta with its verified full form.
+    // Only the ordinary fitter or identity audit can replace a missing
+    // Briefing. A transient attachment cannot evict its Replay base.
     for range in base.wire_rounds.iter().take_while(|_| !preserve_base) {
         for message in &messages[range.clone()] {
             let mut removed = Cost::json(message);

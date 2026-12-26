@@ -2982,6 +2982,13 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             {
                 return abort(Failure::Failed(reason));
             }
+            // A reminder starts without a Briefing. An identity audit can
+            // install one above. A delta still needs replay until a refit
+            // consumes its full projection, including after preparation.
+            let unbriefed_wake = self.wake.is_some()
+                && self.effective_sections.is_none()
+                && !matches!(self.delivery.prompt, Some(PromptSource::Rendered { briefing: true, .. }));
+            let preserve_base = |full: &Option<RenderedProjection>| unbriefed_wake || full.is_some();
             // Prepare once on the actual masked and previewed delivery, after
             // every handler in the group settled. Never hold a store across I/O.
             if let Some(wake) = self.wake.as_deref_mut() {
@@ -3003,7 +3010,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             Ok(fitted) => fitted,
                             Err(reason) => return abort(Failure::Failed(reason)),
                         };
-                    wake.trim(&fitted, &destination, &projection_view, self.effective_full_prompt.is_some());
+                    wake.trim(&fitted, &destination, &projection_view, preserve_base(self.effective_full_prompt));
                 }
             }
             if ctx.attempt_index == 0 {
@@ -3178,7 +3185,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 let wire = if offer_visuals {
                     visuals::fit(
                         &fitted, &destination, capacity, visuals, &projection_view,
-                        wake, self.effective_full_prompt.is_some(),
+                        wake, preserve_base(self.effective_full_prompt),
                     )
                 } else {
                     None
