@@ -25,6 +25,15 @@ const POLICY_READ: Duration = Duration::from_millis(100);
 // resulting turn-local attachment. Neither admission nor replay waits for space.
 static ENCODED: Semaphore = Semaphore::const_new(256 * MIB);
 
+#[cfg(test)]
+pub(crate) fn fixture_load(mib: u32) -> SemaphorePermit<'static> {
+    ENCODED.try_acquire_many(mib * MIB as u32).unwrap()
+}
+
+pub(crate) fn reserve_encoded(bytes: usize) -> Option<SemaphorePermit<'static>> {
+    ENCODED.try_acquire_many(u32::try_from(bytes).ok()?).ok()
+}
+
 pub(crate) fn body_limit(endpoint: &str) -> usize {
     let Ok(url) = url::Url::parse(endpoint) else {
         return 16 * MIB;
@@ -346,6 +355,12 @@ pub(crate) struct Attachment {
     _space: SemaphorePermit<'static>,
 }
 
+impl Attachment {
+    pub(crate) fn submitted(&self) -> bool {
+        self.submitted.load(Ordering::Relaxed)
+    }
+}
+
 pub(crate) struct Batch {
     pub(crate) permission: Arc<VisualPermission>,
     pub(crate) items: Vec<Attachment>,
@@ -404,7 +419,7 @@ impl Batch {
             .map(|item| item.uri.as_str())
     }
 
-    fn revoke(&mut self) {
+    pub(crate) fn revoke(&mut self) {
         *self.revoked.get_mut() = true;
         self.items
             .retain(|item| item.submitted.load(Ordering::Relaxed));
@@ -606,7 +621,14 @@ impl Batch {
             if !slots.can_fetch(is_video) {
                 continue;
             }
-            let mut bytes = (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining);
+            // A picture may produce a smaller converted video. Bound its
+            // source by the endpoint, and its output by the residual space.
+            let envelope = if is_video {
+                remaining
+            } else {
+                batch.body_limit()
+            };
+            let mut bytes = (envelope.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining);
             if is_video {
                 bytes = bytes.min(video::MAX_BYTES);
             }
@@ -697,9 +719,9 @@ impl Batch {
                 if size > MAX_URI.min(remaining) {
                     return None;
                 }
-                // Account for the retained source and its single wire copy. Fitting
-                // probes carry only lengths. Retries replace the prior wire copy.
-                let space = ENCODED.try_acquire_many(2 * size as u32).ok()?;
+                // Only the retained original survives between requests. The
+                // fitter reserves its wire copy for the actual attempt.
+                let space = reserve_encoded(size)?;
                 let mut uri = String::with_capacity(size);
                 uri.push_str(&prefix);
                 STANDARD.encode_string(bytes, &mut uri);
@@ -724,7 +746,14 @@ impl Batch {
                     if !check_grant(&context, &batch.permission, batch.reads.clone(), turn_end)
                         .await?
                     {
-                        return Ok::<_, tokio::task::JoinError>(());
+                        return Ok::<_, tokio::task::JoinError>(true);
+                    }
+                    if batch
+                        .reads
+                        .as_ref()
+                        .is_some_and(|reads| !reads.allows(required))
+                    {
+                        return Ok(false);
                     }
                 }
             };
@@ -732,8 +761,7 @@ impl Batch {
                 biased;
                 _ = tokio::time::sleep_until(deadline.into()) => break,
                 revoked = withdrawn => {
-                    revoked?;
-                    batch.revoke();
+                    if revoked? {batch.revoke();}
                     break;
                 }
                 _ = cancel.wait_for(|v| *v) => break,

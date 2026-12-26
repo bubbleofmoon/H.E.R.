@@ -2997,6 +2997,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             Ok(fitted) => fitted,
                             Err(reason) => return abort(Failure::Failed(reason)),
                         };
+                    wake.trim(&fitted, &destination, &projection_view, self.effective_full_prompt.is_some());
                 }
             }
             if ctx.attempt_index == 0 {
@@ -3322,9 +3323,9 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 size,
                 ..
             } = fitted;
-            let (payload, size, selected) = visual_wire
-                .map(|wire| (wire.payload, wire.size, wire.selected))
-                .unwrap_or((payload, size, Vec::new()));
+            let (payload, size, selected, _wire_space) = visual_wire
+                .map(|wire| (wire.payload, wire.size, wire.selected, Some(wire.space)))
+                .unwrap_or((payload, size, Vec::new(), None));
             let request_bytes = size.bytes;
             if let Some(snapshot) = capture {
                 snapshot.offer(self.context, crate::upstream_capture::Route::Harness);
@@ -3617,7 +3618,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             // Check every field before recording any assistant output or dispatching
             // even a harmless sibling. A retry can still echo an earlier submission.
             if let Some(batch) = automatic {
-                if visual_echo::refuses(&raw, batch.submitted()) {
+                if visual_echo::refuses(&raw, batch.submitted(), wake.map(|w| &w.retired)) {
                     return routes::StepResult::Abort {
                         abort: routes::StepAbort::Failed(
                             crate::model_failure::Failure::new("refusal", "ATTACHMENT_ECHO").summary(),

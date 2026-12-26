@@ -73,6 +73,7 @@ impl Inbox {
             || row["seq"] != seq
             || row["time"] != now
             || row["inboundKey"] != key
+            || row["textTruncated"] == true
             || row["isSelf"] != false
             || row["hasForward"] == true
             || grant
@@ -204,6 +205,16 @@ impl Channel {
 
     pub(crate) fn opening(&self) -> Inbox {
         std::mem::take(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()).opening)
+    }
+
+    pub(crate) fn matches(&self, seq: i64, row: &Value) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .arrivals
+            .0
+            .get(&seq)
+            .is_some_and(|r| r.row == *row)
     }
 
     pub(crate) fn take(&self, seq: i64) -> Option<Receipt> {
