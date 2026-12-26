@@ -1,7 +1,7 @@
 {
   "inventory": {
     "overview": 5,
-    "conversations": 12,
+    "conversations": 13,
     "persona": 20,
     "memory": 36,
     "rules": 3,
@@ -1020,6 +1020,14 @@
       ],
       "readOnlySources": [
         "conversations.settings-list"
+      ]
+    },
+    "conversation-automatic-visual-input": {
+      "label": "自动附带图片和视频",
+      "area": "conversations",
+      "section": "conversation-settings",
+      "sources": [
+        "conversations.automatic-visual-input"
       ]
     },
     "conversation-setting-set": {

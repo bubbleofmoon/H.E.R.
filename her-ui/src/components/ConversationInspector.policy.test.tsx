@@ -8,6 +8,9 @@ import { ConfirmModal } from './Primitives';
 const conversation = 'group:101';
 const search = 'conversation.search';
 const temporary = 'conversation.temporary';
+const visual = 'conversation.automaticVisualInput';
+const visualLabel = '自动附带图片和视频';
+const visualRevision = '1'.repeat(64);
 const route = 'conversation.route';
 const routeRevision = 'e'.repeat(64);
 const nextRouteRevision = 'f'.repeat(64);
@@ -20,7 +23,9 @@ function fixture() {
   const row = {
     conversation,
     admitted: true,
+    automaticVisualInputStatus: 'enabled' as string | undefined,
     settings: {
+      [visual]: { stored: null, storedNone: false, value: true },
       [search]: { stored: null, storedNone: false, value: 'managed' },
       [temporary]: { stored: false, storedNone: false, value: false },
       [route]: { stored: null, storedNone: false, value: 'first' },
@@ -33,7 +38,7 @@ function fixture() {
       { key: temporary, global: 'memory.temporary', default: false, scope: 'conversation' },
     ],
     conversations: [row],
-    editRevisions: { [conversation]: { [search]: searchRevision, [temporary]: temporaryRevision, [route]: routeRevision } },
+    editRevisions: { [conversation]: { [search]: searchRevision, [temporary]: temporaryRevision, [route]: routeRevision, [visual]: visualRevision } },
     storeError: undefined as string | undefined,
   };
   const requests: { path: string; body: Record<string, unknown> }[] = [];
@@ -97,8 +102,118 @@ async function openSettings() {
   return user;
 }
 
-describe('ConversationInspector search and temporary settings', () => {
+describe('ConversationInspector conversation policies', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('exposes the automatic visual default, eligibility and privacy warning at keyboard focus', async () => {
+    fixture();
+    const user = await openSettings();
+    const control = screen.getByRole('combobox', { name: visualLabel });
+    screen.getByLabelText('单会话临时模式').focus();
+    await user.tab();
+    expect(control).toHaveFocus();
+    expect(control).toHaveDisplayValue('使用默认值（开启）');
+    expect(control).toHaveAccessibleDescription(/已保存为开启（默认）.*当前生效.*首选路由/);
+    expect(control).toHaveAccessibleDescription(/完整原文件.*原声.*位置.*元数据.*模型只理解画面/);
+    expect(control).toHaveAccessibleDescription(/图片工具.*语音转文字.*独立/);
+  });
+
+  it('opts out of automatic visual input and restores the default with the saved revision', async () => {
+    const api = fixture();
+    const offRevision = '2'.repeat(64);
+    api.write = async (path) => {
+      const reset = path.endsWith('/reset');
+      api.row.settings[visual] = { stored: reset ? null : false, storedNone: false, value: reset };
+      api.view.editRevisions[conversation][visual] = reset ? visualRevision : offRevision;
+      api.row.automaticVisualInputStatus = reset ? 'enabled' : 'disabled';
+      return Response.json({ ok: true });
+    };
+    const user = await openSettings();
+    const control = screen.getByLabelText(visualLabel);
+    await user.selectOptions(control, 'false');
+    expect(control).toHaveAccessibleDescription(/已保存为开启（默认）.*当前生效/);
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(api.requests).toEqual([{
+      path: '/api/settings/conversation/set',
+      body: { conversation, setting: visual, value: false, expectedRevision: visualRevision },
+    }]);
+    await waitFor(() => expect(control).toHaveAccessibleDescription(/已保存为关闭（本会话指定）.*本会话已关闭/));
+    await user.selectOptions(control, '');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(control).toHaveAccessibleDescription(/已保存为开启（默认）.*当前生效/));
+    expect(api.requests.slice(1)).toEqual([{
+      path: '/api/settings/conversation/reset',
+      body: { conversation, setting: visual, expectedRevision: offRevision },
+    }]);
+    expect(screen.queryByText('有未保存的更改')).toBeNull();
+  });
+
+  it.each([
+    ['globalDisabled', /全局设置已禁止图片输入/],
+    ['ineligibleRoute', /首选路由不支持/],
+  ] as const)('explains visual input restriction %s without overriding the saved choice', async (status, reason) => {
+    const api = fixture();
+    api.row.automaticVisualInputStatus = status;
+    await openSettings();
+    const control = screen.getByLabelText(visualLabel);
+    expect(control).toBeEnabled();
+    expect(control).toHaveAccessibleDescription(/已保存为开启（默认）.*未生效/);
+    expect(control).toHaveAccessibleDescription(reason);
+  });
+
+  it.each(['unavailable', 'unknown', 'missing', 'missing-revision', 'contradiction', 'bad-boolean'] as const)(
+    'never displays a visual grant or writable default for %s data', async (fault) => {
+      const api = fixture();
+      if (fault === 'missing') api.row.automaticVisualInputStatus = undefined;
+      if (fault === 'unknown' || fault === 'unavailable') api.row.automaticVisualInputStatus = fault;
+      if (fault === 'missing-revision') api.read = async () => Response.json({ ...api.view, editRevisions: {} });
+      if (fault === 'contradiction') api.row.settings[visual] = { stored: false, storedNone: false, value: false };
+      if (fault === 'bad-boolean') api.row.settings[visual].value = 'true';
+      await openSettings();
+      const control = screen.getByLabelText(visualLabel);
+      expect(control).toBeDisabled();
+      expect(control).toHaveDisplayValue('暂不可用');
+      expect(control).toHaveAccessibleDescription(/当前值暂不可用/);
+      expect(control).not.toHaveAccessibleDescription(/当前生效|已保存为开启/);
+      expect(screen.getByLabelText('单会话临时模式')).toBeEnabled();
+    },
+  );
+
+  it.each(['read', 'write'] as const)('requires review of a stale visual %s even after editing again', async (stage) => {
+    const api = fixture();
+    const user = await openSettings();
+    const control = screen.getByLabelText(visualLabel);
+    await user.selectOptions(control, 'false');
+    const changedRevision = '3'.repeat(64);
+    const change = () => {
+      api.row.settings[visual] = { stored: true, storedNone: false, value: true };
+      api.view.editRevisions[conversation][visual] = changedRevision;
+    };
+    if (stage === 'read') change();
+    api.write = async () => {
+      change();
+      return Response.json({ ok: false, code: 'settingsRevisionConflict' }, { status: 409 });
+    };
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/已在别处更改.*草稿/);
+    expect(api.requests).toHaveLength(stage === 'read' ? 0 : 1);
+    expect(control).toHaveValue('false');
+    expect(control).toHaveAccessibleDescription(/已保存为开启（本会话指定）/);
+    await user.selectOptions(control, '');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '核对后保留草稿' }));
+    api.write = async () => {
+      api.row.settings[visual] = { stored: null, storedNone: false, value: true };
+      api.view.editRevisions[conversation][visual] = visualRevision;
+      return Response.json({ ok: true });
+    };
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(control).toHaveAccessibleDescription(/已保存为开启（默认）/));
+    expect(api.requests.at(-1)).toEqual({
+      path: '/api/settings/conversation/reset',
+      body: { conversation, setting: visual, expectedRevision: changedRevision },
+    });
+  });
 
   it('shows the saved source, effective value and first route cap separately from drafts', async () => {
     const { requests } = fixture();
