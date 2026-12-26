@@ -297,6 +297,8 @@ export interface PersonaListResponse {
   }[];
 }
 
+export type AutomaticVisualInputStatus = 'enabled' | 'disabled' | 'globalDisabled' | 'ineligibleRoute' | 'unavailable';
+
 export interface ConversationSettingsListResponse {
   ok: boolean;
   note: string;
@@ -315,6 +317,7 @@ export interface ConversationSettingsListResponse {
   conversations: {
     conversation: string;
     admitted: boolean;
+    automaticVisualInputStatus?: AutomaticVisualInputStatus;
     settings: Record<string, { stored: unknown; storedNone?: boolean; value: unknown }>;
   }[];
 }
@@ -651,6 +654,7 @@ export type ConversationSettingKey =
   | 'conversation.route'
   | 'conversation.search'
   | 'conversation.temporary'
+  | 'conversation.automaticVisualInput'
   | 'conversation.voiceTranscription'
   | 'conversation.voiceTts'
   | 'conversation.forwardLongReplies';
