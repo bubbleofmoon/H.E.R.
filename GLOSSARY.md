@@ -34,6 +34,9 @@ _Avoid_: notes, full prompt, initial prompt
 What one wake tells the agent beyond the briefing: why it woke, the new messages, the current state, and any changed parts of the briefing.
 _Avoid_: wake prompt, diff
 
+**Automatic visual input (自动附带图片和视频)**:
+Pictures and videos from a conversation's newly read messages, supplied to a **Model route** alongside the text of the current turn. An image requested through a tool and a **Voice transcript** are separate from automatic visual input.
+
 **Voice transcript (语音转文字)**:
 The text a member's QQ voice message becomes on HER's own machine, shown to the agent in place of the voice label in conversations the owner opted in; it may carry a short hint of the speaker's detected vocal emotion or audio event.
 _Avoid_: speech recognition result, voice-to-text (the feature)
