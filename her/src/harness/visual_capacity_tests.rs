@@ -107,6 +107,46 @@ async fn visual_preparation_withdrawal_survives_restored_configuration() {
     assert!(request.to_string().contains("部分图片或视频不可用"));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_withdrawn_wait_leaves_the_same_file_available_to_unread() {
+    use crate::media::visual::{wake, Batch};
+    let rig = rig("visual-read-dedup", json!({"model":"qwen4-max"}), None).await;
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let (crate::settings::VisualPolicy::Enabled(permission), access) =
+        crate::settings::visual_input_for(&rig.context, "private:8808", end, true).unwrap()
+    else {
+        panic!("eligible primary")
+    };
+    let mut batch = Batch::new(permission.into(), Some(Arc::new(wake::Guard::new(access))));
+    let file = json!({"kind":"image","file":"shared.png"});
+    let unread = (file.clone(), wake::UNREAD);
+    let wait = (file, wake::WAIT | wake::RECENT);
+    // Both reads were admitted. Only the newer wait loses access before acquisition.
+    let mut cfg = rig.cfg.clone();
+    cfg["socialV2"]["tools"]["waitMessages"] = json!(false);
+    rig.context
+        .write_atomic(
+            RuntimeArea::Config,
+            "config.json",
+            cfg.to_string().as_bytes(),
+        )
+        .unwrap();
+    let (_owner, cancel) = tokio::sync::watch::channel(false);
+    let mut files = Vec::new();
+    for media in [vec![unread.clone(), wait], vec![unread]] {
+        tokio::select! {
+            result = batch.append(
+                rig.context.clone(), &rig.cfg, media, end, cancel.clone(), std::future::pending(),
+            ) => result.unwrap(),
+            _ = wake_model_request(&rig, &mut files) => panic!("unexpected model request"),
+        }
+    }
+    assert_eq!(files, ["shared.png"]);
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].index, 1);
+    assert_eq!(batch.items[0].uri, visual_png());
+}
+
 // Only the body class uses the fixture URL. The actual POST is always loopback.
 #[tokio::test(flavor = "current_thread")]
 async fn visual_capacity_applies_the_complete_inline_envelope() {

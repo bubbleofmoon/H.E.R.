@@ -647,14 +647,13 @@ impl Batch {
             if bytes == 0 {
                 break;
             }
-            if let Some(id) = item["url"]
+            let source = item["url"]
                 .as_str()
                 .or_else(|| item["file"].as_str())
                 .filter(|s| !s.is_empty())
-            {
-                if !batch.seen.insert((is_video, id.to_owned())) {
-                    continue;
-                }
+                .map(|id| (is_video, id.to_owned()));
+            if source.as_ref().is_some_and(|id| batch.seen.contains(id)) {
+                continue;
             }
             // The download cutoff is not permission expiry. Bound policy reads by
             // the turn itself, just as we do on the final check before submission.
@@ -678,6 +677,10 @@ impl Batch {
             let Some(permit) = super::admit_source() else {
                 break;
             };
+            // A withdrawn read leaves the same source available to an independent read.
+            if let Some(id) = source {
+                batch.seen.insert(id);
+            }
             let (ctx, cfg, gateway) = (context.clone(), cfg.clone(), gateway.clone());
             let permission = batch.permission.clone();
             let (stop, alive) = (cancel.clone(), alive.clone());
