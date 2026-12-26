@@ -1,12 +1,19 @@
 //! Bridge-owned one-Wake grants. The console offers rows, never download references.
-use super::{Intake, VisualPermission, VisualPolicy, ENCODED, POLICY_READ};
-use crate::{model_view, runtime::RuntimeContext, social_state};
+use super::{Intake, VisualPermission, ENCODED};
+use crate::{model_view, social_state};
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc, Mutex,
+    },
+};
 use tokio::sync::SemaphorePermit;
 
 pub(crate) struct Grant {
     permission: Arc<VisualPermission>,
+    access: Access,
     epoch: Option<String>,
     sources: Vec<Value>,
 }
@@ -21,18 +28,22 @@ impl Grant {
     ) -> Option<Self> {
         let receipt = event.admission_key.as_ref()?;
         let permission = intake.grant(key, std::slice::from_ref(receipt), Some(admission))?;
+        let Intake::Live { access, .. } = intake else {
+            return None;
+        };
         let sources = intake.sources(&event.message);
         (!sources.is_empty()).then_some(Self {
             permission,
+            access: *access,
             epoch,
             sources,
         })
     }
 }
 
-struct Receipt {
+pub(crate) struct Receipt {
     grant: Grant,
-    row: Value,
+    pub row: Value,
     _space: SemaphorePermit<'static>,
 }
 
@@ -63,7 +74,6 @@ impl Inbox {
             || row["time"] != now
             || row["inboundKey"] != key
             || row["isSelf"] != false
-            || row["textTruncated"] == true
             || row["hasForward"] == true
             || grant
                 .epoch
@@ -75,6 +85,10 @@ impl Inbox {
         if !token.is_empty() {
             grant.epoch = Some(social_state::generation(token));
         }
+        self.insert(grant, row, seq);
+    }
+
+    fn insert(&mut self, grant: Grant, row: &Value, seq: i64) {
         let row = model_view::compact_model_message(row);
         // Reserve for queued source descriptors as well as acquired originals.
         // This never waits or holds the social gate.
@@ -99,103 +113,172 @@ impl Inbox {
         }
     }
 
-    pub(crate) fn select(
-        mut self,
-        context: &RuntimeContext,
-        key: &str,
-        epoch: &str,
-        prompt: &str,
-        cfg: &Value,
-        end: Instant,
-    ) -> Option<Selection> {
-        let (_, packet, _) = model_view::snapshot_packet(prompt)?;
-        let cfg = model_view::with_blacklist_checked(context, cfg).ok()?;
-        if !readable(&cfg) {
-            return None;
-        }
-        let VisualPolicy::Enabled(permission) =
-            super::visual_input_for(context, key, end.min(Instant::now() + POLICY_READ), true)
-                .ok()?
-        else {
-            return None;
-        };
-        let mut rows = Rows::default();
-        let mut media = Vec::new();
-        for shown in packet["messages"].as_array()? {
-            let Some(seq) = shown["seq"].as_i64() else {
-                continue;
-            };
-            let Some(receipt) = self.0.remove(&seq) else {
-                continue;
-            };
-            let grant = receipt.grant;
-            if grant.permission.as_ref() != permission.as_ref()
-                || grant
-                    .epoch
-                    .as_deref()
-                    .is_some_and(|original| original != epoch)
-                || shown != &receipt.row
-                || model_view::strip_model_chat_data(shown, &cfg) != *shown
-            {
-                continue;
-            }
-            let start = media.len() + 1;
-            rows.0.push(Row {
-                seq,
-                shown: receipt.row,
-                start,
-                count: grant.sources.len(),
-            });
-            media.extend(grant.sources);
-        }
-        (!media.is_empty()).then_some(Selection {
-            permission: permission.into(),
-            media,
-            rows,
-            cfg,
-        })
+    pub(crate) fn take(&mut self, seq: i64) -> Option<Receipt> {
+        self.0.remove(&seq)
     }
 }
 
-pub(crate) struct Selection {
-    pub permission: Arc<VisualPermission>,
-    pub media: Vec<Value>,
-    pub rows: Rows,
-    pub cfg: Value,
+impl Receipt {
+    pub(crate) fn sources(
+        self,
+        permission: &VisualPermission,
+        epoch: &str,
+        guard: &Guard,
+        required: u16,
+    ) -> Option<Vec<Value>> {
+        let grant = self.grant;
+        (grant.permission.as_ref() == permission
+            && grant
+                .epoch
+                .as_deref()
+                .is_none_or(|original| original == epoch)
+            && guard.allows(required)
+            && guard.initial.unchanged(grant.access) & required == required)
+            .then_some(grant.sources)
+    }
 }
 
-pub(crate) fn readable(cfg: &Value) -> bool {
-    crate::settings::tool_enabled(cfg, "getUnread")
-        && crate::config::social_v2(cfg).context.inline_wake_messages
+/// Leaf lock, taken after the social gate for fresh arrivals. Never take
+/// ControlState or any other lock, perform I/O or await while holding this.
+#[derive(Default, Clone)]
+pub(crate) struct Channel(Arc<Mutex<Inbox>>);
+
+impl Channel {
+    pub(crate) fn receive(&self, inbox: Inbox) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .0
+            .extend(inbox.0);
+    }
+
+    pub(crate) fn publish(&self, grant: Grant, row: &Value, generation: &str) {
+        let Some(seq) = row["seq"].as_i64() else {
+            return;
+        };
+        if grant.epoch.as_deref() != Some(generation)
+            || seq <= 0
+            || row["isSelf"] != false
+            || row["hasForward"] == true
+        {
+            return;
+        }
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(grant, row, seq);
+    }
+
+    pub(crate) fn drain(&self) -> Inbox {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub(crate) fn take(&self, seq: i64) -> Option<Receipt> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take(seq)
+    }
 }
 
-struct Row {
-    seq: i64,
-    shown: Value,
-    start: usize,
-    count: usize,
+const FLAGS: [&str; 8] = [
+    "getUnread",
+    "getRecent",
+    "waitMessages",
+    "sendMessage",
+    "sendBurst",
+    "sendGroup",
+    "sendPrivate",
+    "reply",
+];
+pub(crate) const UNREAD: u16 = 1;
+pub(crate) const RECENT: u16 = 2;
+pub(crate) const WAIT: u16 = 4;
+pub(crate) const INLINE: u16 = 1 << 8;
+pub(crate) fn sender(name: &str) -> Option<u16> {
+    match name {
+        "qq_send_message" => Some(1 << 3),
+        "qq_send_burst" => Some(1 << 4),
+        "qq_send_group_message" => Some(1 << 5),
+        "qq_send_private_message" => Some(1 << 6),
+        "qq_reply" => Some(1 << 7),
+        _ => None,
+    }
 }
 
-#[derive(Default)]
-pub(crate) struct Rows(Vec<Row>);
+/// Capture the applicable tool revisions in the same transaction as the
+/// primary. An unrelated read's withdrawal cannot revoke a different path.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Access {
+    revisions: [i64; FLAGS.len()],
+    enabled: u16,
+}
 
-impl Rows {
-    /// Only the exact complete unread rows on the final owned user message
-    /// can supply an attachment or even an omission label.
-    pub(crate) fn visible(&self, text: &str) -> BTreeMap<usize, (i64, usize)> {
-        let mut slots = BTreeMap::new();
-        if let Some((_, packet, _)) = model_view::snapshot_packet(text) {
-            for row in &self.0 {
-                if packet["messages"]
-                    .as_array()
-                    .is_some_and(|messages| messages.contains(&row.shown))
-                {
-                    for i in 0..row.count {
-                        slots.insert(row.start + i, (row.seq, i + 1));
-                    }
-                }
+impl Access {
+    pub(crate) fn from_config(cfg: &Value) -> Self {
+        let mut enabled = if crate::config::social_v2(cfg).context.inline_wake_messages {
+            INLINE
+        } else {
+            0
+        };
+        for (i, flag) in FLAGS.iter().enumerate() {
+            if crate::settings::tool_enabled(cfg, flag) {
+                enabled |= 1 << i;
             }
         }
-        slots
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn capture<E>(
+        cfg: &Value,
+        mut revision: impl FnMut(&str) -> Result<i64, E>,
+    ) -> Result<Self, E> {
+        let mut access = Self::from_config(cfg);
+        for (i, flag) in FLAGS.iter().enumerate() {
+            access.revisions[i] = revision(flag)?;
+        }
+        Ok(access)
+    }
+
+    fn unchanged(self, other: Self) -> u16 {
+        let mut enabled = self.enabled & other.enabled;
+        for (i, revision) in self.revisions.iter().enumerate() {
+            if *revision != other.revisions[i] {
+                enabled &= !(1 << i);
+            }
+        }
+        enabled
+    }
+}
+
+pub(crate) struct Guard {
+    initial: Access,
+    enabled: AtomicU16,
+}
+
+impl Guard {
+    pub(crate) fn new(initial: Access) -> Self {
+        Self {
+            initial,
+            enabled: AtomicU16::new(initial.enabled),
+        }
+    }
+
+    pub(crate) fn observe(&self, access: Access) {
+        self.enabled
+            .fetch_and(self.initial.unchanged(access), Ordering::Relaxed);
+    }
+
+    pub(crate) fn restrict(&self, cfg: &Value) {
+        self.enabled
+            .fetch_and(Access::from_config(cfg).enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mask(&self) -> u16 {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn allows(&self, required: u16) -> bool {
+        self.enabled.load(Ordering::Relaxed) & required == required
     }
 }

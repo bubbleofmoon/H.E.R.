@@ -934,3 +934,148 @@ async fn visual_capacity_counts_animated_pictures_as_videos_and_charges_raw_sour
         assert!(wire.contains("[图片1]") && !wire.contains("[视频2]") && wire.contains("[视频3]"));
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_keeps_group_ranking_and_follows_the_complete_tool_group() {
+    use crate::media::visual::{wake, Intake};
+    use crate::turn_engine::{TurnControl, TurnEngine, TurnPayload};
+    let mut rig = rig("visual-read", json!({"model":"qwen4-max"}), None).await;
+    let key = "group:401";
+    rig.cfg["allow"] = json!({"groups":[401]});
+    rig.cfg["rollout"] = json!({"rustGroups":[401]});
+    rig.context
+        .write_atomic(
+            RuntimeArea::Config,
+            "config.json",
+            rig.cfg.to_string().as_bytes(),
+        )
+        .unwrap();
+    rig.context
+        .write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"mimic"}"#)
+        .unwrap();
+    let (port, server) = crate::console::tests::start_bounded_http_fixture(rig.context.clone());
+    rig.context = rig.context.clone().with_console_port(port);
+    let ctx = &rig.context;
+    let token = crate::social_state::ensure_or_rotate(ctx, key, false).unwrap();
+    let store = crate::memory::open_store(ctx, &rig.cfg).unwrap();
+    for id in [41, 42] {
+        store
+            .correct_card_line(
+                &id.to_string(),
+                key,
+                None,
+                &format!("orchard {id}"),
+                Some("owner:console"),
+            )
+            .unwrap();
+        let row =
+            json!({"userId":id.to_string(),"sender":"Elm","text":"tea","time":id,"isSelf":false});
+        crate::social_state::record_reserved2_incoming(
+            ctx,
+            &rig.cfg,
+            key,
+            &format!("item-{id}"),
+            row,
+        )
+        .unwrap();
+    }
+    let control = TurnControl::default_harness();
+    let engine = TurnEngine::new(ctx, &rig.cfg, true)
+        .unwrap()
+        .with_preview_wake_snapshot();
+    let turn = engine.run(crate::turn_engine::TurnRequest {
+        key: key.into(),
+        reason: "at".into(),
+        inbound: vec![],
+        prompt_refs: vec![],
+        cfg: rig.cfg.clone(),
+        control: control.clone(),
+        payload: TurnPayload::Reserved2 {
+            harness_prompt: "fixture".into(),
+            self_identity: None,
+            dispatch_token: Some(token.clone()),
+            dispatch_deadline: Some(crate::turn_ledger::now_ms() + 60_000),
+            dispatch_wake: None,
+            retries_remaining: Some(false),
+        },
+    });
+    let peer = async {
+        let mut files = vec![];
+        let (mut first, opening) = wake_model_request(&rig, &mut files).await;
+        let body = opening.to_string();
+        assert!(body.find("orchard 42").unwrap() < body.find("orchard 41").unwrap());
+        assert!(!body.contains("image_url"));
+        let (admission, epoch) =
+            crate::social_state::capture_admission_with_epoch(ctx, key, true).unwrap();
+        let intake = Intake::capture(ctx, &rig.cfg, key, "screen".into(), &admission.mode, true);
+        let event = crate::Event {
+            admission_key: Some("screen".into()),
+            message: json!([{"type":"image","data":{"file":"view.png"}}]),
+            ..Default::default()
+        };
+        let grant = wake::Grant::bind(&intake, &event, key, &admission, epoch).unwrap();
+        let row = json!({"userId":"41","sender":"Elm","text":"new picture","time":43,"isSelf":false,
+            "hasMedia":true,"media":[{"kind":"image","file":"view.png"}]});
+        let seq = crate::social_state::record_reserved2_incoming(ctx, &rig.cfg, key, "screen", row)
+            .unwrap();
+        assert_eq!(seq, 3);
+        let mut inbox = wake::Inbox::default();
+        inbox.admit(
+            grant,
+            &ctx.read_social_state().unwrap()["conversations"][key],
+            "screen",
+            seq,
+            43,
+            &token,
+        );
+        control.receive_wake_visuals(inbox);
+        let read = json!({"key":key,"token":"","afterSeq":2});
+        let lookup = json!({"key":key,"token":"","query":"weather"});
+        let calls = json!([
+            {"index":0,"id":"read","type":"function","function":{"name":"qq_get_unread_messages","arguments":read.to_string()}},
+            {"index":1,"id":"lookup","type":"function","function":{"name":"memory_search","arguments":lookup.to_string()}}
+        ]);
+        let response = sse(&[
+            json!({"id":"test","object":CHUNK,"model":"fake","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":calls},"finish_reason":null}]}),
+            stop("tool_calls"),
+        ]);
+        first.write_all(response.as_bytes()).await.unwrap();
+        let (mut next, request) = wake_model_request(&rig, &mut files).await;
+        next.write_all(text("[SILENT]").as_bytes()).await.unwrap();
+        (request, files)
+    };
+    let (out, (request, files)) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(turn, peer) })
+            .await
+            .unwrap();
+    assert!(out.is_completed(), "{out:?}");
+    server.join().unwrap().unwrap();
+    let body = request.to_string();
+    assert!(body.find("orchard 42").unwrap() < body.find("orchard 41").unwrap());
+    let messages = request["messages"].as_array().unwrap();
+    let read = messages
+        .iter()
+        .position(|m| m["tool_call_id"] == "read")
+        .unwrap();
+    assert!(
+        messages[read]["content"]
+            .to_string()
+            .contains("new picture"),
+        "{}",
+        messages[read]
+    );
+    assert_eq!(messages[read + 1]["tool_call_id"], "lookup");
+    assert_eq!(
+        files,
+        ["view.png"],
+        "missing same-turn source after a complete unread response"
+    );
+    assert_eq!(messages[read + 2]["role"], "user");
+    let media = &messages[read + 2]["content"];
+    assert_eq!(media[0]["text"], "[seq=3 图片1]");
+    assert_eq!(media[1]["image_url"]["url"], visual_png());
+    assert!(!body.contains("view.png"));
+    assert!(!json!(visual_events(&rig))
+        .to_string()
+        .contains(&visual_png()));
+}

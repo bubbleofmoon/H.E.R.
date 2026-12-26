@@ -174,6 +174,7 @@ fn post_wake_snapshot(
     cfg: &Value,
     body: Value,
     label: &str,
+    timeout: Option<std::time::Duration>,
 ) -> Result<Value, String> {
     let port = context
         .console_port()
@@ -194,10 +195,13 @@ fn post_wake_snapshot(
             ],
             body: Some(body.as_bytes()),
         },
-        crate::loopback_http::Deadlines::with_shared_transmit(
-            std::time::Duration::from_secs(10),
-            std::time::Duration::from_secs(5),
-        ),
+        match timeout {
+            Some(total) => crate::loopback_http::Deadlines::within(total, total),
+            None => crate::loopback_http::Deadlines::with_shared_transmit(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(5),
+            ),
+        },
         crate::loopback_http::ResponseLimits::new(crate::loopback_http::DEFAULT_MAX_BODY_BYTES),
     )
     .map_err(|err| err.to_qq_tools_message())?;
@@ -222,6 +226,7 @@ pub(crate) fn fetch_wake_snapshot_packet(
         cfg,
         serde_json::json!({"key": key, "token": token, "turnId": turn}),
         "wake snapshot",
+        None,
     )?;
     if packet.is_null() { Ok(None) } else { Ok(Some(packet)) }
 }
@@ -260,11 +265,18 @@ pub(crate) fn wake_snapshot(
 
 /// Query only positive urgent-message delivery evidence; never grant new receipts.
 pub(crate) fn wake_delivered_urgent(context: &RuntimeContext, cfg: &Value, key: &str, token: &str, turn: &str) -> Result<Vec<i64>, String> {
+    wake_delivered_urgent_within(context, cfg, key, token, turn, None)
+}
+
+pub(crate) fn wake_delivered_urgent_within(
+    context: &RuntimeContext, cfg: &Value, key: &str, token: &str, turn: &str, timeout: Option<std::time::Duration>,
+) -> Result<Vec<i64>, String> {
     let packet = post_wake_snapshot(
         context,
         cfg,
         serde_json::json!({"key": key, "token": token, "turnId": turn, "readOnly": true}),
         "wake evidence",
+        timeout,
     )?;
     serde_json::from_value(packet["urgentDeliveredSeqs"].clone()).map_err(|e|e.to_string())
 }

@@ -1457,6 +1457,8 @@ impl Hub {
         if let Some(ref record) = immediate_record {
             message["voiceTranscript"] = crate::voice_stt::transcript_record_to_json(record);
         }
+        let mut visual = visual.filter(|_| !replayed && !is_poke);
+        let live = self.active.get(&key).filter(|turn| turn.mode_stamp.as_ref() == Some(routed));
         let seq = match social_state::record_mimic_incoming_admitted(
             &self.context,
             &cfg,
@@ -1466,6 +1468,13 @@ impl Hub {
             &inbound_key,
             message,
             Some((&text, ev.at_ms(now))),
+            |row, generation| {
+                if let Some(turn) = live {
+                    if let Some(grant) = visual.take() {
+                        turn.control.wake_visuals.publish(grant, row, generation);
+                    }
+                }
+            },
         ) {
             Ok(Some(seq)) => seq,
             Ok(None) => {
@@ -1516,7 +1525,7 @@ impl Hub {
             self.invalidate_key(&key, now).await?;
         }
         self.tokens.insert(key.clone(), token.clone());
-        if let Some(grant) = visual.filter(|_| !replayed && !is_poke && !in_turn) {
+        if let Some(grant) = visual.filter(|_| !in_turn) {
             self.wake_visuals.entry(key.clone()).or_default().admit(
                 grant, conv, &inbound_key, seq, now, &token,
             );
@@ -5051,6 +5060,7 @@ mod tests {
             "incoming",
             json!({}),
             None,
+            |_, _| {},
         );
         crate::runtime::MODE_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
         assert_eq!(stored.unwrap(), Some(1));
@@ -5100,7 +5110,7 @@ mod tests {
         let before = hub.state().unwrap();
         std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"mimic","revision":"after"}"#).unwrap();
         let stored = social_state::record_mimic_incoming_admitted(
-            &hub.context, &cfg, stamp, Some(&admission), key, "incoming", json!({}), None,
+            &hub.context, &cfg, stamp, Some(&admission), key, "incoming", json!({}), None, |_, _| {},
         ).unwrap();
         assert!(stored.is_none());
         assert_eq!(hub.state().unwrap(), before);

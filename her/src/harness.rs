@@ -399,7 +399,7 @@ impl RenderedProjection {
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
     pub visuals: Option<Arc<crate::media::visual::Batch>>,
-    pub wake_rows: Option<crate::media::visual::wake::Rows>,
+    pub wake_visuals: Option<crate::media::visual::wake::Channel>,
     pub withheld_visual: bool,
     /// An attachment turn can stop during synchronous admission, before its task exists.
     pub media_cancel: Option<watch::Sender<bool>>,
@@ -1401,6 +1401,18 @@ impl TurnDelivery {
             )
     }
 
+    fn visual_deadline(&self, context: &RuntimeContext, key: &str, deadline: std::time::Instant) -> Option<std::time::Instant> {
+        let budget = self.reserved2_budget?;
+        let state = context.read_social_state().ok()?;
+        #[cfg(test)]
+        let now = self.cap_clock.as_ref().map_or_else(crate::turn_ledger::now_ms, |clock| clock.load(Ordering::Acquire));
+        #[cfg(not(test))]
+        let now = crate::turn_ledger::now_ms();
+        let remaining = budget.deadline_for(&state["conversations"][key])
+            .saturating_sub(now).saturating_sub(crate::console::TURN_CLOSE_MARGIN_MS);
+        (remaining > 0).then(|| deadline.min(std::time::Instant::now() + Duration::from_millis(remaining as u64)))
+    }
+
     fn check_deadline(&self, context: &RuntimeContext, key: &str) -> Result<(), String> {
         if let Some(budget) = self.reserved2_budget {
             let state = context.read_social_state()?;
@@ -2172,9 +2184,11 @@ async fn tool_loop(
     // Pure reads can reuse a provider ID on a new attempt. Submitted effects
     // keep their identity for the turn, including across route changes.
     let mut effects = std::collections::HashSet::new();
+    let mut wake = visuals::Wake::bind(context, request, delivery, deadline.into_std());
     loop {
         let outcome = {
             let mut turn_step = TurnStep {
+                wake: wake.as_mut(),
                 context,
                 client,
                 store,
@@ -2346,6 +2360,9 @@ async fn tool_loop(
             }
             let uncertain_search = outcome["_meta"]["herSearch"]["status"] == "unknown";
             let uncertain_delivery = outcome["_meta"]["herDelivery"] == "unknown";
+            if let Some(wake) = wake.as_mut() {
+                wake.result(request, &call, &outcome);
+            }
             redact(&mut outcome, &request.route.credentials);
             let message = tool_message(&call, &outcome);
             store
@@ -2557,6 +2574,7 @@ std::thread_local! {
 
 /// Streaming turn adapter for `routes::ChainExecutor`.
 struct TurnStep<'turn> {
+    wake: Option<&'turn mut visuals::Wake>,
     context: &'turn RuntimeContext,
     client: &'turn Client,
     store: &'turn Arc<store::Store>,
@@ -2957,6 +2975,27 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             {
                 return abort(Failure::Failed(reason));
             }
+            // Prepare once on the actual masked and previewed delivery, after
+            // every handler in the group settled. Never hold a store across I/O.
+            if let Some(wake) = self.wake.as_deref_mut() {
+                wake.check(&cfg);
+                wake.check(&projection_view);
+                let primary = limits.image_input && ctx.route_idx == 0
+                    && ctx.route.matches_visual(&wake.batch.permission);
+                if wake.batch.current(self.context, self.deadline.into_std(), primary)
+                    && wake.prepare(self.request, self.delivery, &fitted, self.context,
+                        &projection_view, self.deadline.into_std(), self.cancelled).await
+                {
+                    if let Err(failure) = check_bound(self.request, self.cancelled, self.deadline) {
+                        return abort(failure);
+                    }
+                    (fitted, projection_view, material_start) =
+                        match fit_and_finalize(self.messages, self.effective_full_prompt) {
+                            Ok(fitted) => fitted,
+                            Err(reason) => return abort(Failure::Failed(reason)),
+                        };
+                }
+            }
             if ctx.attempt_index == 0 {
                 if let Some(recorder) = &self.delivery.recorder {
                     if let Err(reason) = recorder.started() {
@@ -3043,7 +3082,9 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             };
             // Automatic originals are removable independently. Legacy image
             // parts already present in the fitted baseline keep their guard.
-            let automatic_only = self.delivery.visuals.is_some() && fitted.chat.messages.iter().all(|message| {
+            let wake = self.wake.as_deref();
+            let automatic = self.delivery.visuals.as_deref().or_else(|| wake.map(|w| &w.batch));
+            let automatic_only = automatic.is_some() && fitted.chat.messages.iter().all(|message| {
                 !message.content.iter().any(|part| matches!(part, ContentPart::Binary(data) if data.is_image()))
             });
             let current_capacity =
@@ -3081,11 +3122,13 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 };
             let mut can_refit = true;
             let readable = |view: &Value| {
-                Limits::from_config(view).image_input && (self.delivery.wake_rows.is_none()
-                    || crate::media::visual::wake::readable(view))
+                if let Some(wake) = wake {
+                    wake.check(view);
+                }
+                Limits::from_config(view).image_input
             };
-            let mut visuals = self.delivery.visuals.as_deref();
-            let mut offer_visuals = self.delivery.visuals.is_some() || self.delivery.withheld_visual;
+            let mut visuals = automatic;
+            let mut offer_visuals = automatic.is_some() || self.delivery.withheld_visual;
             let (attempt, prefix, submitted_material, capture, visual_wire) = loop {
                 if let Err(failure) = check_time(self.cancelled, self.deadline) {
                     return abort(failure);
@@ -3125,11 +3168,12 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 let wire = if offer_visuals {
                     visuals::fit(
                         &fitted, &destination, capacity, visuals, &projection_view,
-                        self.delivery.wake_rows.as_ref(), self.effective_full_prompt.is_some(),
+                        wake, self.effective_full_prompt.is_some(),
                     )
                 } else {
                     None
                 };
+                let scope = wake.map(visuals::Wake::scope);
                 let outgoing = wire.as_ref().map_or(&fitted.payload, |w| &w.payload);
                 let size = wire.as_ref().map_or(fitted.size, |w| w.size);
                 let prefix = ctx.route.prefix(outgoing);
@@ -3157,7 +3201,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
                 // Snapshotting can block. Revalidate material and policy after
                 // it, and discard the candidate on any refit or withdrawal.
-                let capture = if self.delivery.visuals.is_some() {
+                let capture = if automatic.is_some() {
                     None
                 } else {
                     crate::upstream_capture::snapshot(self.context, || {
@@ -3208,7 +3252,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     let revoked = visuals.is_some_and(|batch| {
                         !batch.current(self.context, view_deadline, readable(&fresh))
                     });
-                    let withdrawn = wire.is_some() && (revoked || destination.check(size, capacity).is_err());
+                    let withdrawn = wire.is_some() && (revoked || scope != wake.map(visuals::Wake::scope) || destination.check(size, capacity).is_err());
                     Ok((projected, fresh, withdrawn))
                 });
 
@@ -3569,7 +3613,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             };
             // Check every field before recording any assistant output or dispatching
             // even a harmless sibling. A retry can still echo an earlier submission.
-            if let Some(batch) = &self.delivery.visuals {
+            if let Some(batch) = automatic {
                 if visual_echo::refuses(&raw, batch.submitted()) {
                     return routes::StepResult::Abort {
                         abort: routes::StepAbort::Failed(

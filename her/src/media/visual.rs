@@ -74,6 +74,7 @@ pub(crate) enum Intake {
         receipt: String,
         mode: ModeStamp,
         permission: Arc<VisualPermission>,
+        access: wake::Access,
     },
 }
 
@@ -88,19 +89,20 @@ impl Intake {
     ) -> Self {
         let mimic = mode.mode == crate::config::Mode::Mimic;
         let allowed = if mimic {
-            crate::social_state::inbound_admitted(cfg, key)
-                && crate::config::social_v2_enabled(cfg)
-                && wake::readable(cfg)
+            crate::social_state::inbound_admitted(cfg, key) && crate::config::social_v2_enabled(cfg)
         } else {
             crate::chat::allowed_in_mode(cfg, mode.mode, key)
         };
         match visual_input_for(context, key, Instant::now() + POLICY_READ, mimic) {
-            Ok(VisualPolicy::Other) => Self::Other,
-            Ok(VisualPolicy::Enabled(permission)) if verified_sender && allowed => Self::Live {
-                receipt,
-                mode: mode.clone(),
-                permission: permission.into(),
-            },
+            Ok((VisualPolicy::Other, _)) => Self::Other,
+            Ok((VisualPolicy::Enabled(permission), access)) if verified_sender && allowed => {
+                Self::Live {
+                    access,
+                    receipt,
+                    mode: mode.clone(),
+                    permission: permission.into(),
+                }
+            }
             _ => Self::Restricted,
         }
     }
@@ -183,6 +185,7 @@ impl Intake {
             receipt,
             mode,
             permission,
+            ..
         } = self
         else {
             return None;
@@ -348,11 +351,38 @@ pub(crate) struct Batch {
     pub(crate) items: Vec<Attachment>,
     pub(crate) total: usize,
     revoked: AtomicBool,
+    pub(crate) reads: Option<Arc<wake::Guard>>,
+    elapsed: Duration,
+    seen: std::collections::HashSet<(bool, String)>,
+    charged: usize,
     #[cfg(test)]
     fixture_endpoint: Option<&'static str>,
 }
 
 impl Batch {
+    pub(crate) fn new(permission: Arc<VisualPermission>, reads: Option<Arc<wake::Guard>>) -> Self {
+        Self {
+            permission,
+            reads,
+            total: 0,
+            items: Vec::new(),
+            revoked: AtomicBool::new(false),
+            elapsed: Duration::ZERO,
+            seen: Default::default(),
+            charged: 0,
+            #[cfg(test)]
+            fixture_endpoint: None,
+        }
+    }
+
+    pub(crate) fn charge_time(&mut self, elapsed: Duration) {
+        self.elapsed += elapsed;
+    }
+
+    pub(crate) fn remaining_time(&self) -> Duration {
+        Duration::from_secs(8).saturating_sub(self.elapsed)
+    }
+
     pub(crate) fn body_limit(&self) -> usize {
         #[cfg(test)]
         if let Some(endpoint) = self.fixture_endpoint {
@@ -376,7 +406,8 @@ impl Batch {
 
     fn revoke(&mut self) {
         *self.revoked.get_mut() = true;
-        self.items.clear();
+        self.items
+            .retain(|item| item.submitted.load(Ordering::Relaxed));
     }
 
     // A denial in any observed snapshot survives later tool steps. Retain
@@ -394,6 +425,7 @@ impl Batch {
             && permitted(
                 context,
                 &self.permission,
+                self.reads.as_deref(),
                 deadline.min(Instant::now() + POLICY_READ),
             );
         if !valid {
@@ -442,17 +474,28 @@ pub(crate) fn fixture_batch(
         })
         .collect::<Vec<_>>();
     Arc::new(Batch {
-        permission: permission.into(),
         total: items.len(),
         items,
         fixture_endpoint,
-        revoked: AtomicBool::new(false),
+        ..Batch::new(permission.into(), None)
     })
 }
 
-fn permitted(context: &RuntimeContext, bound: &VisualPermission, until: Instant) -> bool {
-    matches!(visual_input_for(context, &bound.conversation, until, bound.wake),
-        Ok(VisualPolicy::Enabled(live)) if live.as_ref() == bound && Instant::now() < until)
+fn permitted(
+    context: &RuntimeContext,
+    bound: &VisualPermission,
+    reads: Option<&wake::Guard>,
+    until: Instant,
+) -> bool {
+    let Ok((VisualPolicy::Enabled(live), access)) =
+        visual_input_for(context, &bound.conversation, until, reads.is_some())
+    else {
+        return false;
+    };
+    if let Some(reads) = reads {
+        reads.observe(access);
+    }
+    live.as_ref() == bound && Instant::now() < until
 }
 
 // Settings reads can wait on a busy store. Bound queue time as well as the
@@ -460,11 +503,14 @@ fn permitted(context: &RuntimeContext, bound: &VisualPermission, until: Instant)
 async fn check_grant(
     context: &RuntimeContext,
     permission: &Arc<VisualPermission>,
+    reads: Option<Arc<wake::Guard>>,
     end: Instant,
 ) -> Result<bool, tokio::task::JoinError> {
     let (context, permission) = (context.clone(), permission.clone());
     let until = end.min(Instant::now() + POLICY_READ);
-    let read = tokio::task::spawn_blocking(move || permitted(&context, &permission, until));
+    let read = tokio::task::spawn_blocking(move || {
+        permitted(&context, &permission, reads.as_deref(), until)
+    });
     tokio::time::timeout_at(until.into(), read)
         .await
         .unwrap_or(Ok(false))
@@ -498,177 +544,215 @@ pub(crate) async fn prepare(
     media: Vec<Value>,
     permission: Arc<VisualPermission>,
     turn_end: Instant,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
     cutoff: impl std::future::Future<Output = ()>,
 ) -> Result<Arc<Batch>, tokio::task::JoinError> {
-    let deadline = (Instant::now() + Duration::from_secs(8)).min(
-        turn_end
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or(turn_end),
-    );
-    let mut batch = Batch {
-        permission,
-        total: media.len(),
-        items: Vec::new(),
-        revoked: AtomicBool::new(false),
-        #[cfg(test)]
-        fixture_endpoint: None,
-    };
-    let mut remaining = body_limit(&batch.permission.endpoint);
-    let mut raw_remaining = batch.permission.bytes.unwrap_or(usize::MAX);
-    let cfg = Arc::new(cfg.clone());
-    let gateway = Arc::new(crate::console::media_onebot(&context, &cfg).ok());
-    let (_owner, alive) = watch::channel(());
-    tokio::pin!(cutoff);
-    let mut seen = std::collections::HashSet::new();
-    let mut slots = Slots::default();
-    for (index, item) in media.into_iter().enumerate().rev() {
-        if batch.items.len() >= batch.permission.count
-            || Instant::now() >= deadline
-            || *cancel.borrow()
-        {
-            break;
-        }
-        if !item.is_object() {
-            continue;
-        }
-        let is_video = item["kind"] == "video";
-        if !slots.can_fetch(is_video) {
-            continue;
-        }
-        let mut bytes = (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining);
-        if is_video {
-            bytes = bytes.min(video::MAX_BYTES);
-        }
-        let limits = Limits {
-            bytes,
-            pixels: batch.permission.pixels,
-            count: batch.permission.count,
-        };
-        if !size_allowed(&item, limits.bytes) {
-            continue;
-        }
-        if bytes == 0 {
-            break;
-        }
-        if let Some(id) = item["url"]
-            .as_str()
-            .or_else(|| item["file"].as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if !seen.insert((is_video, id.to_owned())) {
-                continue;
-            }
-        }
-        // The download cutoff is not permission expiry. Bound policy reads by
-        // the turn itself, just as we do on the final check before submission.
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(deadline.into()) => break,
-            _ = cancel.wait_for(|v| *v) => break,
-            _ = &mut cutoff => break,
-            allowed = check_grant(&context, &batch.permission, turn_end) => if !allowed? {
-                batch.revoke();
+    let mut batch = Batch::new(permission, None);
+    batch
+        .append(
+            context,
+            cfg,
+            media.into_iter().map(|m| (m, 0)).collect(),
+            turn_end,
+            cancel,
+            cutoff,
+        )
+        .await?;
+    Ok(Arc::new(batch))
+}
+
+impl Batch {
+    pub(crate) async fn append(
+        &mut self,
+        context: RuntimeContext,
+        cfg: &Value,
+        media: Vec<(Value, u16)>,
+        turn_end: Instant,
+        mut cancel: watch::Receiver<bool>,
+        cutoff: impl std::future::Future<Output = ()>,
+    ) -> Result<(), tokio::task::JoinError> {
+        let batch = self;
+        let start = Instant::now();
+        let deadline = (start + batch.remaining_time()).min(
+            turn_end
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or(turn_end),
+        );
+        let offset = batch.total;
+        batch.total += media.len();
+        let first = batch.items.len();
+        let mut remaining = batch.body_limit();
+        let mut raw_remaining = batch
+            .permission
+            .bytes
+            .unwrap_or(usize::MAX)
+            .saturating_sub(batch.charged);
+        let cfg = Arc::new(cfg.clone());
+        let gateway = Arc::new(crate::console::media_onebot(&context, &cfg).ok());
+        let (_owner, alive) = watch::channel(());
+        tokio::pin!(cutoff);
+        let mut slots = Slots::default();
+        for (index, (item, required)) in media.into_iter().enumerate().rev() {
+            if batch.items.len() - first >= batch.permission.count
+                || Instant::now() >= deadline
+                || *cancel.borrow()
+            {
                 break;
             }
-        }
-        let Some(permit) = super::admit_source() else {
-            break;
-        };
-        let (ctx, cfg, gateway) = (context.clone(), cfg.clone(), gateway.clone());
-        let permission = batch.permission.clone();
-        let (stop, alive) = (cancel.clone(), alive.clone());
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let budget = Budget {
-                deadline: Some(deadline),
-                cancelled: &|| *stop.borrow() || alive.has_changed().is_err(),
-                reduced: std::cell::Cell::new(false),
-            };
-            budget.check().ok()?;
-            let Original {
-                source_len,
+            if !item.is_object() {
+                continue;
+            }
+            let is_video = item["kind"] == "video";
+            if !slots.can_fetch(is_video) {
+                continue;
+            }
+            let mut bytes = (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining);
+            if is_video {
+                bytes = bytes.min(video::MAX_BYTES);
+            }
+            let limits = Limits {
                 bytes,
-                mime,
-                width,
-                height,
-                kind,
-            } = if is_video {
-                fetch_video(&item, limits, &budget)?
-            } else {
-                super::fetch_image_diagnosed::<Original>(
-                    &ctx,
-                    &cfg,
-                    gateway.as_ref().as_ref(),
-                    &item,
-                    limits,
-                    &budget,
-                )
-                .ok()?
+                pixels: batch.permission.pixels,
+                count: batch.permission.count,
             };
-            budget.check().ok()?;
-            // A source too costly even by itself must not consume a slot
-            // or the byte allowance of a fitting sibling. Full fitting still
-            // happens on the final filtered request before each submission.
-            let next = slots.admit(kind)?;
-            let input = kind.tokens(width, height, &permission.model);
-            if input + input.div_ceil(20) > permission.input_capacity {
-                return None;
+            if !size_allowed(&item, limits.bytes) {
+                continue;
             }
-            let prefix = format!("data:{mime};base64,");
-            let size = prefix.len() + bytes.len().div_ceil(3) * 4;
-            if size > MAX_URI.min(remaining) {
-                return None;
+            if bytes == 0 {
+                break;
             }
-            // Account for the retained source and its single wire copy. Fitting
-            // probes carry only lengths. Retries replace the prior wire copy.
-            let space = ENCODED.try_acquire_many(2 * size as u32).ok()?;
-            let mut uri = String::with_capacity(size);
-            uri.push_str(&prefix);
-            STANDARD.encode_string(bytes, &mut uri);
-            budget.check().ok()?;
-            Some((
-                Attachment {
-                    index: index + 1,
-                    uri,
+            if let Some(id) = item["url"]
+                .as_str()
+                .or_else(|| item["file"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if !batch.seen.insert((is_video, id.to_owned())) {
+                    continue;
+                }
+            }
+            // The download cutoff is not permission expiry. Bound policy reads by
+            // the turn itself, just as we do on the final check before submission.
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline.into()) => break,
+                _ = cancel.wait_for(|v| *v) => break,
+                _ = &mut cutoff => break,
+                allowed = check_grant(&context, &batch.permission, batch.reads.clone(), turn_end) => if !allowed? {
+                    batch.revoke();
+                    break;
+                }
+            }
+            if batch
+                .reads
+                .as_ref()
+                .is_some_and(|reads| !reads.allows(required))
+            {
+                continue;
+            }
+            let Some(permit) = super::admit_source() else {
+                break;
+            };
+            let (ctx, cfg, gateway) = (context.clone(), cfg.clone(), gateway.clone());
+            let permission = batch.permission.clone();
+            let (stop, alive) = (cancel.clone(), alive.clone());
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let budget = Budget {
+                    deadline: Some(deadline),
+                    cancelled: &|| *stop.borrow() || alive.has_changed().is_err(),
+                    reduced: std::cell::Cell::new(false),
+                };
+                budget.check().ok()?;
+                let Original {
+                    source_len,
+                    bytes,
+                    mime,
                     width,
                     height,
                     kind,
-                    submitted: AtomicBool::new(false),
-                    _space: space,
-                },
-                source_len,
-                next,
-            ))
-        });
-        let withdrawn = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                if !check_grant(&context, &batch.permission, turn_end).await? {
-                    return Ok::<_, tokio::task::JoinError>(());
+                } = if is_video {
+                    fetch_video(&item, limits, &budget)?
+                } else {
+                    super::fetch_image_diagnosed::<Original>(
+                        &ctx,
+                        &cfg,
+                        gateway.as_ref().as_ref(),
+                        &item,
+                        limits,
+                        &budget,
+                    )
+                    .ok()?
+                };
+                budget.check().ok()?;
+                // A source too costly even by itself must not consume a slot
+                // or the byte allowance of a fitting sibling. Full fitting still
+                // happens on the final filtered request before each submission.
+                let next = slots.admit(kind)?;
+                let input = kind.tokens(width, height, &permission.model);
+                if input + input.div_ceil(20) > permission.input_capacity {
+                    return None;
+                }
+                let prefix = format!("data:{mime};base64,");
+                let size = prefix.len() + bytes.len().div_ceil(3) * 4;
+                if size > MAX_URI.min(remaining) {
+                    return None;
+                }
+                // Account for the retained source and its single wire copy. Fitting
+                // probes carry only lengths. Retries replace the prior wire copy.
+                let space = ENCODED.try_acquire_many(2 * size as u32).ok()?;
+                let mut uri = String::with_capacity(size);
+                uri.push_str(&prefix);
+                STANDARD.encode_string(bytes, &mut uri);
+                budget.check().ok()?;
+                Some((
+                    Attachment {
+                        index: offset + index + 1,
+                        uri,
+                        width,
+                        height,
+                        kind,
+                        submitted: AtomicBool::new(false),
+                        _space: space,
+                    },
+                    source_len,
+                    next,
+                ))
+            });
+            let withdrawn = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if !check_grant(&context, &batch.permission, batch.reads.clone(), turn_end)
+                        .await?
+                    {
+                        return Ok::<_, tokio::task::JoinError>(());
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline.into()) => break,
+                revoked = withdrawn => {
+                    revoked?;
+                    batch.revoke();
+                    break;
+                }
+                _ = cancel.wait_for(|v| *v) => break,
+                _ = &mut cutoff => break,
+                result = task => if let Some((attachment, charged, next)) = result? {
+                    remaining -= attachment.uri.len();
+                    raw_remaining -= charged;
+                    batch.charged += charged;
+                    slots = next;
+                    batch.items.push(attachment);
                 }
             }
-        };
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(deadline.into()) => break,
-            revoked = withdrawn => {
-                revoked?;
-                batch.revoke();
-                break;
-            }
-            _ = cancel.wait_for(|v| *v) => break,
-            _ = &mut cutoff => break,
-            result = task => if let Some((attachment, charged, next)) = result? {
-                remaining -= attachment.uri.len();
-                raw_remaining -= charged;
-                slots = next;
-                batch.items.push(attachment);
-            }
         }
+        if let Some(new) = batch.items.get_mut(first..) {
+            new.reverse();
+        }
+        batch.elapsed += start.elapsed();
+        Ok(())
     }
-    batch.items.reverse();
-    Ok(Arc::new(batch))
 }
 
 #[cfg(test)]
