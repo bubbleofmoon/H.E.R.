@@ -122,7 +122,7 @@ fn fetch_image_checked(
         5,
         budget,
         accepts,
-        "远端响应并非合法图档（仅接受 PNG、JPEG、GIF 或 WebP）",
+        "远端响应并非合法图档",
         #[cfg(test)]
         false,
     );

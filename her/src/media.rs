@@ -449,8 +449,14 @@ fn from_gateway_diagnosed<T: Acquired>(
     let obj = reply
         .get("data")
         .ok_or_else(|| "gateway_missing_data".to_string())?;
-    if T::ORIGINAL && !visual::size_allowed(obj, limits.bytes) {
-        return Err("gateway_size_invalid".into());
+    if T::ORIGINAL {
+        if !visual::size_allowed(obj, limits.bytes) {
+            return Err("gateway_size_invalid".into());
+        }
+        // A gateway can return the same thumbnail as inline bytes or a cache file.
+        if let Some(url) = obj["url"].as_str().filter(|url| !url.trim().is_empty()) {
+            visual::require_original_url(url)?;
+        }
     }
     let mut reasons = Vec::new();
     if let Some(img) = try_gateway_b64_fields::<T>(obj, limits, budget, &mut reasons) {

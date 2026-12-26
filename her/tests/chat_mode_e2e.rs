@@ -1252,6 +1252,48 @@ fn automatic_visual_input_treats_plain_qq_faces_as_text() {
 }
 
 #[test]
+fn automatic_visual_input_refuses_gateway_thumbnails_even_with_inline_bytes() {
+    let mut rig = Rig::new(
+        "visual-thumbnail",
+        Seed {
+            config: json!({"harness":{"model":"qwen3.8-flash"}}),
+            ..Default::default()
+        },
+    );
+    let original = synthetic_still(image::ImageFormat::Png, 128);
+    let expected = format!("data:image/png;base64,{original}");
+    let thumbnail = synthetic_still(image::ImageFormat::Png, 64);
+    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
+        if action != "get_image" {
+            return None;
+        }
+        let (spec, bytes) = match body["file"].as_str()? {
+            "original.png" => (0, &original),
+            "smaller.png" => (720, &thumbnail),
+            _ => return None,
+        };
+        let url = format!("https://multimedia.nt.qq.com.cn/download?spec={spec}");
+        Some(json!({"status":"ok","data":{"base64":bytes,"url":url}}))
+    }));
+    rig.start();
+    rig.push(group_event(
+        19205,
+        1001,
+        "tester",
+        "",
+        vec![
+            text_seg("inspect full size"),
+            json!({"type":"image","data":{"file":"original.png"}}),
+            json!({"type":"image","data":{"file":"smaller.png"}}),
+        ],
+    ));
+    let prompt = rig.wait_prompts(1).remove(0);
+    assert_eq!(prompt.images.len(), 1, "gateway thumbnail reached the model");
+    assert_eq!(prompt.images[0], expected);
+    assert!(prompt.text.contains("inspect full size") && prompt.text.contains("不可用"));
+}
+
+#[test]
 fn automatic_visual_input_applies_explicit_limits_across_the_batch() {
     for (label, caps, expected) in [
         ("bytes", json!({"maxBytes":262_144}), vec![1900]),
