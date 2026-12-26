@@ -4615,6 +4615,7 @@ fn responses_texts(wire: &Value) -> Vec<String> {
 enum GroupChange {
     Reorder,
     Join,
+    Eviction,
     Correction,
     Revocation,
 }
@@ -4683,7 +4684,7 @@ async fn group_wake_after_tool(change: GroupChange) {
                     )
                     .unwrap();
             }
-            GroupChange::Correction | GroupChange::Revocation => {
+            GroupChange::Eviction | GroupChange::Correction | GroupChange::Revocation => {
                 for seq in 3..=15 {
                     incoming(seq + 40, seq);
                 }
@@ -4697,7 +4698,7 @@ async fn group_wake_after_tool(change: GroupChange) {
                             Some("owner:console"),
                         )
                         .unwrap();
-                } else {
+                } else if matches!(change, GroupChange::Revocation) {
                     assert!(store
                         .admin()
                         .revoke("session", KEY, "session", SOURCE, "fixture")
@@ -4720,7 +4721,7 @@ async fn group_wake_after_tool(change: GroupChange) {
     assert_eq!(rig.events("tool_result")[0]["state"], "completed");
     assert_eq!(rig.events("wake_briefing_confirmed").len(), 1);
     match change {
-        GroupChange::Reorder | GroupChange::Join => {
+        GroupChange::Reorder | GroupChange::Join | GroupChange::Eviction => {
             if let TurnDisposition::Failed {
                 attribution: FailureAttribution::BridgeFailure { message },
                 ..
@@ -4759,6 +4760,7 @@ async fn mimic_group_wake_continues_across_tool_steps() {
 
 #[tokio::test]
 async fn mimic_group_wake_rechecks_cards_even_after_speakers_leave_the_recent_window() {
+    group_wake_after_tool(GroupChange::Eviction).await;
     group_wake_after_tool(GroupChange::Correction).await;
     group_wake_after_tool(GroupChange::Revocation).await;
 }

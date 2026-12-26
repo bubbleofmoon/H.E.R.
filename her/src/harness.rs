@@ -1316,7 +1316,7 @@ fn revalidate_all_material(
     );
     if !material.relationships_current {
         if material.credentials.is_some() {
-            crate::safe_eprintln!("[harness] wake relationship revision changed");
+            crate::safe_eprintln!("[harness] wake relationship verification did not match the admitted view");
         } else {
             crate::safe_eprintln!("[harness] wake relationship verification unavailable");
         }
