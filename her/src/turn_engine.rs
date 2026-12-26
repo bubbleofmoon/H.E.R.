@@ -2497,7 +2497,7 @@ impl TurnEngine {
         let mut delivery = crate::harness::TurnDelivery {
             withheld_visual: active.chat_deadline.is_some() && active.media_parts.is_empty(),
             visuals: active.control.state.lock().unwrap_or_else(|p| p.into_inner()).visuals.take(),
-            media_cancel: active.chat_deadline.map(|_| active.control.cancel_tx.clone()),
+            media_cancel: (active.chat_deadline.is_some() || wake_visuals.is_some()).then(|| active.control.cancel_tx.clone()),
             wake_visuals,
             recorder: Some(recorder.clone()),
             inbound_learning_revision: active.admission.as_ref().and_then(|a| a.learning_revision),

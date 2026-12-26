@@ -2833,6 +2833,9 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
                 Ok((fitted, view, start))
             };
+            // A newly active session token can mask an entire source after
+            // fitting. Remember this view across acquisition and reservation.
+            let mut visual_tokens = self.wake.as_ref().map(|_| crate::activity::known_session_tokens(self.context));
             let (mut fitted, mut projection_view, mut material_start) =
                 match fit_and_finalize(self.messages, self.effective_full_prompt) {
                     Ok(fitted) => fitted,
@@ -3256,7 +3259,19 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     let revoked = visuals.is_some_and(|batch| {
                         !batch.current(self.context, view_deadline, readable(&fresh))
                     });
-                    let withdrawn = wire.is_some() && (revoked || scope != wake.map(visuals::Wake::scope) || destination.check(size, capacity).is_err());
+                    let withdrawn = wire.is_some() && (revoked || destination.check(size, capacity).is_err());
+                    let mut projected = projected;
+                    if let Some(previous) = visual_tokens.as_mut() {
+                        let current = crate::activity::known_session_tokens(self.context);
+                        if current != *previous {
+                            *previous = current;
+                            let (updated, start) = refit(self.messages, self.effective_full_prompt)
+                                .map_err(Failure::Failed)?;
+                            projected.0 |= fitted.size != updated.size || fitted.payload != updated.payload;
+                            fitted = updated;
+                            material_start = start;
+                        }
+                    }
                     Ok((projected, fresh, withdrawn))
                 });
 
@@ -3292,6 +3307,14 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     // At most one optional notice attempt follows withdrawal.
                     // A notice that loses capacity falls back to pure text.
                     offer_visuals = visuals.take().is_some();
+                    continue;
+                }
+                if wire.is_some() && scope != wake.map(visuals::Wake::scope) {
+                    // Per-read permissions only narrow. Refit the surviving
+                    // sources without charging a retry or replaying handlers.
+                    if let Err(reason) = self.store.not_submitted(&self.request.id, &attempt) {
+                        return abort(Failure::Failed(reason));
+                    }
                     continue;
                 }
                 if reserve_again {

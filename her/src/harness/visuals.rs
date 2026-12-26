@@ -264,13 +264,15 @@ impl Wake {
     }
 
     pub(super) fn scope(&self) -> u16 {
-        self.guard.mask()
+        let used = self.rows.iter().fold(0, |flags, row| flags | row.required);
+        self.guard.mask() & used
     }
 
     pub(super) fn check(&self, cfg: &Value) {
         self.guard.restrict(cfg);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare(
         &mut self,
         request: &TurnRequest,
@@ -351,7 +353,12 @@ impl Wake {
                     .ok_or("delivery proof expired")?;
                 tools.delivered_urgent(&cfg, &turn, timeout)
             });
-            let confirmed = match tokio::time::timeout_at(until.into(), proof).await {
+            let mut stop = cancelled.clone();
+            let confirmed = match tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return false,
+                result=tokio::time::timeout_at(until.into(), proof)=>result,
+            } {
                 Ok(Ok(Ok(seqs))) => seqs,
                 _ => {
                     crate::safe_eprintln!("[media] urgent confirmation unavailable");
@@ -632,6 +639,9 @@ fn draft(
     let label = |text: &str| json!({"type":"text","text":crate::model_view::strip_from_model_text(text, view)});
     let opening = &messages[user]["content"];
     let mut added = Cost::default();
+    // The headroom is only a fitting hint. Hold a reservation for exactly
+    // the selected wire copies before materializing any of them.
+    let mut available = crate::media::visual::available_encoded();
     let mut groups = BTreeSet::new();
     let mut selected = Vec::new();
     let mut parts = Vec::new();
@@ -652,6 +662,9 @@ fn draft(
     for (i, item) in items.iter().enumerate().rev() {
         if batch.is_some_and(|b| selected.len() >= b.permission.count) {
             break;
+        }
+        if item.uri.len() > available {
+            continue;
         }
         let mut next = added;
         let name = match item.kind {
@@ -695,6 +708,7 @@ fn draft(
         if fits(&cost, next) {
             added = next;
             groups.insert(after);
+            available -= item.uri.len();
             selected.push(i);
             parts.push((after, caption));
         }
