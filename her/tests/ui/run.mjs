@@ -39,11 +39,7 @@ if (isWebViewStatus) {
 let AxeBuilder;
 let chromium;
 let withWebView;
-let withWebViewStatus;
-let verifySharedStatusWebView;
-if (isWebViewStatus) {
-  ({ withWebView: withWebViewStatus, verifySharedStatusWebView } = await import('./webviewStatus.mjs'));
-} else {
+if (!isWebViewStatus) {
   ([{ default: AxeBuilder }, { chromium }, { withWebView }] = await Promise.all([
     import('@axe-core/playwright'),
     import('playwright'),
@@ -548,27 +544,32 @@ async function runWebViewSchedule(page, fixture, token) {
 
 if (isWebViewStatus) {
   const browser = 'WebView2';
-  const faultId = 'shared-status-webview';
-  const faultLabel = 'Initial loading, unavailable, stale and recovered status via WebView2 keyboard refresh and response ordering';
-  try {
-    await withFixture(HER_TEST_CLI, async fixture => {
-      await withWebViewStatus(HER_TEST_CLI, fixture, async (control, _session, version) => {
-        report.browsers[browser] = version;
-        await verifySharedStatusWebView(control, fixture.origin);
-        report.faults.push({
-          id: faultId,
-          label: faultLabel,
-          status: 'pass',
+  const { withWebView: withWebViewStatus, verifySharedStatusWebView, verifyVisualInputWebView } =
+    await import('./webviewStatus.mjs');
+  const proofs = [
+    {
+      id: 'shared-status-webview',
+      label: 'Initial loading, unavailable, stale and recovered status via WebView2 keyboard refresh and response ordering',
+      verify: (control, fixture) => verifySharedStatusWebView(control, fixture.origin),
+    },
+    {
+      id: 'visual-input-webview',
+      label: 'Automatic visual input warning, keyboard opt-out, reopen and reset with scoped edit revisions',
+      verify: verifyVisualInputWebView,
+    },
+  ];
+  for (const { id, label, verify } of proofs) {
+    try {
+      await withFixture(HER_TEST_CLI, async fixture => {
+        await withWebViewStatus(HER_TEST_CLI, fixture, async (control, _session, version) => {
+          report.browsers[browser] = version;
+          await verify(control, fixture);
         });
       });
-    });
-  } catch (error) {
-    report.faults.push({
-      id: faultId,
-      label: faultLabel,
-      status: 'fail',
-      detail: fixtureMessage(error),
-    });
+      report.faults.push({ id, label, status: 'pass' });
+    } catch (error) {
+      report.faults.push({ id, label, status: 'fail', detail: fixtureMessage(error) });
+    }
   }
 } else if (useWebView) {
   const browser = 'WebView2';
