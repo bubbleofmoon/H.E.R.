@@ -80,7 +80,7 @@ const MAX_FRAMES: usize = 256;
 const MAX_FRAME_PIXELS: u64 = 128_000_000;
 const WORK_MEMORY: u64 = 192 * 1024 * 1024;
 // Serialize decoder/encoder working sets within a process, including concurrent HTTP calls.
-static DECODE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static DECODE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug)]
 pub struct EncodedImage {
@@ -690,6 +690,14 @@ fn webp_frame_bitstream(bytes: &[u8], width: u64, height: u64) -> Result<(), Nor
         Ok(())
     } else {
         Err(NormalizeError::WebpMalformed)
+    }
+}
+
+pub(crate) fn webp_decode_safe(bytes: &[u8], w: u64, h: u64) -> Option<bool> {
+    match webp_frame_count(bytes, w, h, 1) {
+        Ok(_) => Some(true),
+        Err(NormalizeError::WebpUnsupportedLossless) => Some(false),
+        Err(_) => None,
     }
 }
 

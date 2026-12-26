@@ -1278,12 +1278,13 @@ impl Hub {
         if !replayed
             && self
                 .journal
-                .record_received_with_admission(
+                .record_with_media_policy(
                     inbound_key.clone(),
                     key.clone(),
                     raw.to_string(),
                     now,
                     ev.admission.clone(),
+                    ev.suppress_legacy_media,
                 )
                 .await?
                 == inbound::Receipt::Duplicate

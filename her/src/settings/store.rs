@@ -20,7 +20,7 @@ pub(crate) use conversation::{
     canonical_conversation, conversation_admitted, conversation_value, conversation_value_checked,
     conversation_value_checked_now, conversation_view, edit_conversation, learning_allowed, learning_allowed_now, temporary, learning_scope_within, CONVERSATION_ERROR,
 };
-pub(crate) use conversation::LearningScope;
+pub(crate) use conversation::{LearningScope, visual_input, VisualPolicy, VisualPermission};
 
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
@@ -1158,6 +1158,14 @@ pub(super) fn read_stored_values_checked_within(
     conn: &Connection,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<(&'static Setting, Value)>, InspectError> {
+    read_overlay(conn, deadline, false)
+}
+
+fn read_overlay(
+    conn: &Connection,
+    deadline: Option<std::time::Instant>,
+    strict_visual: bool,
+) -> Result<Vec<(&'static Setting, Value)>, InspectError> {
     check_read_deadline(deadline)?;
     let mut statement = conn
         .prepare("SELECT key, value FROM settings")
@@ -1173,7 +1181,11 @@ pub(super) fn read_stored_values_checked_within(
         let Some(setting) = find(&key).filter(|setting| !setting.secret) else { continue };
         match serde_json::from_str::<Value>(&text).ok().and_then(|value| setting.storable(&value)) {
             Some(value) => values.push((setting, value)),
-            None if setting.confirmed() => return Err(InspectError::Fatal(STORAGE_ERROR.to_owned())),
+            None if setting.confirmed() || (strict_visual && matches!(
+                setting.key,
+                "harness.model" | "harness.routes" | "harness.firstRoute" | "harness.apiBaseUrl"
+                    | "socialV2.media.maxCount" | "socialV2.media.maxBytes" | "socialV2.media.maxPixels"
+            )) => return Err(InspectError::Fatal(STORAGE_ERROR.to_owned())),
             None if setting.kind.text_default().is_some() => {
                 report_refused_text(setting.key);
                 if let Some(value) = last_good_within(conn, setting, |_| true, deadline)? {

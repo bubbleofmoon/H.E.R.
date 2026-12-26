@@ -33,6 +33,52 @@ fn conversation_entry(context: &RuntimeContext, conversation: &str) -> Option<Va
 }
 
 #[test]
+fn automatic_visual_input_defaults_on_and_tracks_live_permissions() {
+    let (root, context) = settings_fixture("automatic visual input");
+    std::fs::write(root.0.join("config/harness-api-key"), "local-fixture-credential").unwrap();
+    let key = "conversation.automaticVisualInput";
+    let status = "automaticVisualInputStatus";
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({"routes":[
+            {"id":"flash","model":"qwen3.8-flash"},
+            {"id":"max","model":"qwen4-max"},
+            {"id":"other","model":"qwen4-max-preview"},
+            {"id":"responses","model":"qwen4-max","protocol":"responses"}
+        ]});
+    });
+    let row = |ctx| conversation_entry(ctx, OWNER_CHAT).unwrap();
+    assert_eq!(row(&context)["settings"][key]["value"], true);
+    assert_eq!(row(&context)[status], "enabled");
+    let rev = || conversations_view(&context)["editRevisions"][OWNER_CHAT][key].clone();
+    let before = rev();
+    let change = |action: &str, revision: Value| {
+        let mut body = json!({"conversation": OWNER_CHAT, "setting":key, "expectedRevision":revision});
+        if action == "set" {
+            body["value"] = json!(false);
+        }
+        post(&context, &format!("/api/settings/conversation/{action}"), body)
+    };
+    assert_eq!(change("set", before.clone()).0, 200);
+    assert_eq!(change("reset", before).0, 409);
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    assert_eq!(row(&reopened)["settings"][key]["stored"], false);
+    assert_eq!(row(&reopened)[status], "disabled");
+    admit_groups(&root, json!([7001]));
+    assert_eq!(conversation_entry(&context, KEPT_GROUP).unwrap()[status], "enabled");
+    assert_eq!(change("reset", rev()).0, 200);
+    assert_eq!(row(&context)["settings"][key], json!({"stored":null,"storedNone":false,"value":true}));
+    for (route, expected) in [("other","ineligibleRoute"), ("responses","ineligibleRoute"), ("max","enabled")] {
+        assert_eq!(set_route(&context, OWNER_CHAT, json!(route)).0, 200);
+        assert_eq!(row(&context)[status], expected);
+    }
+    write_config(&root, |cfg| cfg["harness"]["imageInput"] = json!(false));
+    assert_eq!(row(&context)[status], "globalDisabled");
+    let db = rusqlite::Connection::open(settings_db(&root)).unwrap();
+    db.execute("UPDATE conversation_settings SET value='42' WHERE key=?1", [ROUTE]).unwrap();
+    assert_eq!(row(&context)[status], "unavailable");
+}
+
+#[test]
 fn conversation_revision_two_editors_have_one_winner_and_one_audit() {
     let (root, context) = settings_fixture("two scoped editors");
     let setting = "conversation.voiceTts";
@@ -704,7 +750,7 @@ fn conversation_settings_registry_agrees_with_the_engine_reader() {
         assert!(crate::settings::find(setting.key).is_none(), "{} is not a global setting", setting.key);
         assert_eq!(crate::settings::find_conversation(setting.key).map(|found| found.key), Some(setting.key));
         assert!(
-            setting.key == "conversation.forwardLongReplies"
+            matches!(setting.key, "conversation.forwardLongReplies" | "conversation.automaticVisualInput")
                 || globals.iter().any(|global| global.key == setting.global.key),
             "{}: its global setting is registered",
             setting.key
@@ -747,6 +793,11 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
                 "key": "conversation.search", "scope": "conversation", "group": "model and cost", "label": "Search permission",
                 "hint": crate::settings::CONVERSATION_SEARCH.hint, "applies": "live",
                 "kind": {"type":"choice", "options":["route","managed","off"]}, "default":"route", "global":"webSearch.mode",
+            },
+            {
+                "key": "conversation.automaticVisualInput", "scope":"conversation", "group":"model and cost",
+                "label":"Automatic visual input", "hint":crate::settings::AUTOMATIC_VISUAL_INPUT.hint,
+                "applies":"live", "kind":{"type":"switch"}, "default":true, "global":"conversation.automaticVisualInput",
             },
             {
                 "key": crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.key,
@@ -792,7 +843,8 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
     );
     assert_eq!(
         body["conversations"],
-        json!([{"conversation": OWNER_CHAT, "admitted": true, "settings": {
+        json!([{"conversation": OWNER_CHAT, "admitted": true, "automaticVisualInputStatus":"unavailable", "settings": {
+            "conversation.automaticVisualInput": {"stored": null, "storedNone": false, "value": true},
             ROUTE: {"stored": null, "storedNone": false, "value": null},
             "conversation.search": {"stored": null, "storedNone": false, "value": "route"},
             "conversation.voiceTranscription": {"stored": null, "storedNone": false, "value": false},
@@ -1442,4 +1494,25 @@ fn temporary_scope_is_independent_of_recall_and_exposes_a_revocation_revision() 
     let (temporary, restored) = crate::settings::temporary(&context, &cfg, OWNER_CHAT).unwrap();
     assert!(!temporary && restored > revoked);
     assert_eq!(crate::settings::LEARNING_MODE.read(&cfg), "scheduled");
+}
+
+#[test]
+fn automatic_visual_input_requires_a_known_policy_even_when_the_file_has_a_working_primary() {
+    let (root, context) = settings_fixture("visual invalid policy");
+    std::fs::write(root.0.join("config/harness-api-key"), "local-fixture-credential").unwrap();
+    write_config(&root, |cfg| {
+        cfg["harness"] = json!({"routes":[{"id":"a","model":"qwen3.8-flash"}]});
+    });
+    let status = || conversation_entry(&context, OWNER_CHAT).unwrap()["automaticVisualInputStatus"].clone();
+    assert_eq!(status(),"enabled");
+    assert_eq!(post(&context,"/api/settings/set",json!({"setting":"harness.firstRoute","value":"a"})).0,200);
+    let db = rusqlite::Connection::open(settings_db(&root)).unwrap();
+    db.execute("UPDATE settings SET value='false' WHERE key='harness.firstRoute'", []).unwrap();
+    assert_eq!(status(),"unavailable");
+    db.execute("UPDATE settings SET value='null' WHERE key='harness.firstRoute'", []).unwrap();
+    assert_eq!(status(),"enabled");
+    let setting = "conversation.automaticVisualInput";
+    assert_eq!(post(&context,"/api/settings/conversation/set",json!({"setting":setting,"value":true,"conversation":OWNER_CHAT})).0,200);
+    db.execute("UPDATE conversation_settings SET value='null' WHERE key=?1",[setting]).unwrap();
+    assert_eq!(status(),"unavailable");
 }

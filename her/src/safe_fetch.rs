@@ -84,6 +84,31 @@ pub(crate) fn fetch_image_until(
     deadline: Option<std::time::Instant>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Fetched, String> {
+    fetch_image_checked(raw_url, max_bytes, deadline, cancelled, crate::media_normalize::looks_like_image)
+}
+
+pub(crate) fn fetch_original_until(
+    raw_url: &str,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Fetched, String> {
+    fetch_image_checked(raw_url, max_bytes, deadline, cancelled, |bytes| {
+        crate::media_normalize::looks_like_image(bytes)
+            || bytes.starts_with(b"BM")
+            || bytes.starts_with(b"II*\0")
+            || bytes.starts_with(b"MM\0*")
+            || bytes.get(4..8) == Some(b"ftyp")
+    })
+}
+
+fn fetch_image_checked(
+    raw_url: &str,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+    cancelled: &dyn Fn() -> bool,
+    accepts: fn(&[u8]) -> bool,
+) -> Result<Fetched, String> {
     let attempt_cap = Some(Duration::from_secs(8));
     let budget = match deadline {
         Some(deadline) => BudgetMode::Deadline { deadline, attempt_cap },
@@ -96,7 +121,7 @@ pub(crate) fn fetch_image_until(
         max_bytes,
         5,
         budget,
-        crate::media_normalize::looks_like_image,
+        accepts,
         "远端响应并非合法图档（仅接受 PNG、JPEG、GIF 或 WebP）",
         #[cfg(test)]
         false,

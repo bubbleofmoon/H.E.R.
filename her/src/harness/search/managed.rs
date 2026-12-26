@@ -5,7 +5,7 @@ use crate::harness::{
     TurnDelivery, TurnRequest,
 };
 use crate::runtime::RuntimeContext;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest, StopReason, Tool};
+use genai::chat::{ChatMessage, ChatRequest, StopReason, Tool};
 use genai::{resolver::AuthData, Client, ModelSpec};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -132,8 +132,7 @@ impl Managed<'_> {
             usage::withdraw_submission(self.context, run, at, usage::SEARCH);
             return (refused("search cancelled"), Some(reason));
         }
-        let options = ChatOptions::default()
-            .with_extra_body(payload)
+        let options = wire::options(payload)
             .with_capture_raw_body(true);
         let mut cancel = routes::Cancellation::from_watch(self.cancelled.clone());
         let call = self.client.exec_chat(

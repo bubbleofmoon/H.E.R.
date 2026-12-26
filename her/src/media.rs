@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 mod incoming;
+mod still;
+pub(crate) mod visual;
 pub(crate) use incoming::model_parts;
 
 struct Budget<'a> {
@@ -307,24 +309,49 @@ pub fn fetch_url_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     })
 }
 
-fn from_url_diagnosed(
+/// Choose the acceptance policy before reading a source. Originals cannot fall
+/// through to a thumbnail or a decoder that emits sampled frames.
+trait Acquired: Sized {
+    const ORIGINAL: bool;
+    fn declared(self, _metadata: &Value) -> Result<Self, String> { Ok(self) }
+    fn accept(bytes: Vec<u8>, limits: Limits, budget: &Budget<'_>) -> Result<Self, String>;
+}
+
+impl Acquired for (Normalized, usize) {
+    const ORIGINAL: bool = false;
+
+    fn accept(bytes: Vec<u8>, limits: Limits, budget: &Budget<'_>) -> Result<Self, String> {
+        accepted_diagnosed(bytes, limits, budget)
+    }
+}
+
+fn from_url_diagnosed<T: Acquired>(
     url: &str,
     limits: Limits,
     budget: &Budget<'_>,
-) -> Result<(Normalized, usize), String> {
+) -> Result<T, String> {
+    if T::ORIGINAL {
+        budget.check()?;
+        visual::require_original_url(url)?;
+        let fetched = crate::safe_fetch::fetch_original_until(
+            url, limits.bytes, budget.deadline, budget.cancelled,
+        )?;
+        visual::require_original_url(&fetched.url)?;
+        return T::accept(fetched.bytes, limits, budget);
+    }
     let bytes = fetch_url_bytes_with(url, limits.bytes, budget, |u, cap| {
         crate::safe_fetch::fetch_image_until(u, cap, budget.deadline, budget.cancelled)
             .map(|f| f.bytes)
     })?;
-    accepted_diagnosed(bytes, limits, budget)
+    T::accept(bytes, limits, budget)
 }
 
-fn try_gateway_b64_fields(
+fn try_gateway_b64_fields<T: Acquired>(
     obj: &Value,
     limits: Limits,
     budget: &Budget<'_>,
     reasons: &mut Vec<String>,
-) -> Option<(Normalized, usize)> {
+) -> Option<T> {
     for name in ["data", "base64", "file"] {
         budget.check().ok()?;
         let Some(s) = obj.get(name).and_then(Value::as_str) else {
@@ -363,7 +390,7 @@ fn try_gateway_b64_fields(
         if compact.is_empty() {
             continue;
         }
-        if compact.len().saturating_mul(3) / 4 > limits.bytes {
+        if compact.trim_end_matches('=').len().saturating_mul(3) / 4 > limits.bytes {
             if name != "file" || explicit_b64 {
                 reasons.push(format!(
                     "gateway_b64:{name}:exceeded(len={},max_bytes={})",
@@ -374,7 +401,7 @@ fn try_gateway_b64_fields(
             continue;
         }
         match STANDARD.decode(compact) {
-            Ok(bytes) => match accepted_diagnosed(bytes, limits, budget) {
+            Ok(bytes) => match T::accept(bytes, limits, budget) {
                 Ok(img) => return Some(img),
                 Err(reason) => reasons.push(format!("gateway_b64:{name}:{reason}")),
             },
@@ -388,14 +415,14 @@ fn try_gateway_b64_fields(
     None
 }
 
-fn from_gateway_diagnosed(
+fn from_gateway_diagnosed<T: Acquired>(
     context: &RuntimeContext,
     cfg: &Value,
     ob: &OneBot,
     media: &Value,
     limits: Limits,
     budget: &Budget<'_>,
-) -> Result<(Normalized, usize), String> {
+) -> Result<T, String> {
     let file = media
         .get("file")
         .and_then(Value::as_str)
@@ -422,14 +449,17 @@ fn from_gateway_diagnosed(
     let obj = reply
         .get("data")
         .ok_or_else(|| "gateway_missing_data".to_string())?;
+    if T::ORIGINAL && !visual::size_allowed(obj, limits.bytes) {
+        return Err("gateway_size_invalid".into());
+    }
     let mut reasons = Vec::new();
-    if let Some(img) = try_gateway_b64_fields(obj, limits, budget, &mut reasons) {
-        return Ok(img);
+    if let Some(img) = try_gateway_b64_fields::<T>(obj, limits, budget, &mut reasons) {
+        return img.declared(obj);
     }
     budget.check()?;
     if let Some(url) = obj.get("url").and_then(Value::as_str) {
-        match from_url_diagnosed(url, limits, budget) {
-            Ok(img) => return Ok(img),
+        match from_url_diagnosed::<T>(url, limits, budget) {
+            Ok(img) => return img.declared(obj),
             Err(reason) => reasons.push(format!("gateway_url:{reason}")),
         }
     }
@@ -469,19 +499,19 @@ fn from_gateway_diagnosed(
     }
     budget.check()?;
     match read_image_path_diagnosed(&path, limits.bytes, budget) {
-        Ok(bytes) => match accepted_diagnosed(bytes, limits, budget) {
-            Ok(img) => Ok(img),
+        Ok(bytes) => match T::accept(bytes, limits, budget) {
+            Ok(img) => img.declared(obj),
             Err(reason) => push_joined(reasons, &reason),
         },
         Err(reason) => push_joined(reasons, &reason),
     }
 }
 
-fn try_media_sources(
+fn try_media_sources<T>(
     sticker: bool,
-    urls: impl FnOnce() -> Result<(Normalized, usize), String>,
-    gateway: impl FnOnce() -> Result<(Normalized, usize), String>,
-) -> Result<(Normalized, usize), String> {
+    urls: impl FnOnce() -> Result<T, String>,
+    gateway: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     if sticker {
         match urls() {
             Ok(img) => Ok(img),
@@ -501,14 +531,14 @@ fn try_media_sources(
     }
 }
 
-fn fetch_image_diagnosed(
+fn fetch_image_diagnosed<T: Acquired>(
     context: &RuntimeContext,
     cfg: &Value,
     ob: Option<&OneBot>,
     media: &Value,
     limits: Limits,
     budget: &Budget<'_>,
-) -> Result<(Normalized, usize), String> {
+) -> Result<T, String> {
     let id = emoji_id(media);
     let sticker = media["kind"] == "sticker"
         || !id.is_empty()
@@ -528,7 +558,7 @@ fn fetch_image_diagnosed(
                 Err(reason) => errors.push(format!("url:{reason}")),
             }
         }
-        if (16..=64).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if !T::ORIGINAL && (16..=64).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_hexdigit()) {
             let candidate = format!(
                 "https://gxh.vip.qq.com/club/item/parcel/item/{}/{id}/raw300.gif",
                 &id[..2]
@@ -546,7 +576,7 @@ fn fetch_image_diagnosed(
             errors.join(";")
         })
     };
-    try_media_sources(sticker, urls, gateway)
+    try_media_sources::<T>(sticker, urls, gateway)?.declared(media)
 }
 
 pub fn image_values(n: &Normalized) -> Vec<Value> {
@@ -677,7 +707,7 @@ impl Item {
                 })
                 .unwrap_or("");
             let image = match face.as_ref().and_then(|f| f.get("url")?.as_str()) {
-                Some(url) => from_url_diagnosed(url, limits, budget),
+                Some(url) => from_url_diagnosed::<(Normalized, usize)>(url, limits, budget),
                 None => {
                     let reason = if face.is_some() {
                         "face_missing_url"
@@ -984,7 +1014,7 @@ mod tests {
         ));
         let ok_obj = json!({"data": "", "base64": "not-base64!", "file": png_b64});
         let (_, raw) =
-            try_gateway_b64_fields(&ok_obj, limits, &Budget::unlimited(), &mut reasons).unwrap();
+            try_gateway_b64_fields::<(Normalized, usize)>(&ok_obj, limits, &Budget::unlimited(), &mut reasons).unwrap();
         assert!(raw > 0);
         assert_eq!(reasons, vec!["gateway_b64:base64:decode_failed"]);
 
@@ -994,7 +1024,7 @@ mod tests {
         let bad_gif = STANDARD.encode(malformed_gif);
         let fail_obj = json!({"data": bad_gif, "base64": "", "file": "C:/not/a/file.gif"});
         assert!(
-            try_gateway_b64_fields(&fail_obj, limits, &Budget::unlimited(), &mut err_reasons)
+            try_gateway_b64_fields::<(Normalized, usize)>(&fail_obj, limits, &Budget::unlimited(), &mut err_reasons)
                 .is_none()
         );
         assert_eq!(
@@ -1025,7 +1055,7 @@ mod tests {
             bytes: 1024,
             pixels: 64_000_000,
         };
-        let url_err = from_url_diagnosed(
+        let url_err = from_url_diagnosed::<(Normalized, usize)>(
             "ftp://secret.example/private.png",
             limits,
             &Budget::unlimited(),
@@ -1034,7 +1064,7 @@ mod tests {
         assert_eq!(url_err, "fetch_invalid_url");
         assert!(!url_err.contains("secret"));
 
-        let sticker_err = try_media_sources(
+        let sticker_err = try_media_sources::<(Normalized, usize)>(
             true,
             || Err(format!("url:{url_err}")),
             || Err("gateway_unavailable".to_string()),
@@ -1045,7 +1075,7 @@ mod tests {
             "url:fetch_invalid_url;gateway:gateway_unavailable"
         );
 
-        let image_err = try_media_sources(
+        let image_err = try_media_sources::<(Normalized, usize)>(
             false,
             || Err("url:fetch_http_status".to_string()),
             || Err("gateway_reply_failed".to_string()),

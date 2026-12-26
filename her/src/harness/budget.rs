@@ -85,6 +85,8 @@ pub(super) fn input_capacity(window: u64, route: &RouteSpec, output: u32) -> u64
 /// A fitted request keeps its original visible facts for refusal attribution.
 pub(super) struct Request {
     pub kept: Vec<ChatMessage>,
+    pub user: Option<usize>,
+    pub wire_rounds: Vec<Range<usize>>,
     /// The finalized text at the owned current-user position. Image adaptation
     /// preserves this text but can insert other user messages later in the request.
     pub current_user_text: Option<String>,
@@ -151,11 +153,14 @@ impl Destination<'_> {
         let probe = |delivered: &[ChatMessage], drop: usize| {
             let end = if drop == 0 { start } else { rounds[drop - 1].end - offset };
             let messages = delivered[..start].iter().chain(&delivered[end..]).cloned().collect();
-            let chat = ChatRequest::new(model_messages(messages, self.limits.image_input)).with_tools(self.tools.to_vec());
+            let mut positions = Vec::new();
+            let chat = ChatRequest::new(super::indexed_model_messages(
+                messages, self.limits.image_input, |index| positions.push(index),
+            )).with_tools(self.tools.to_vec());
             let payload = wire::payload(self.route, &chat, self.output, true)?;
             let mut size = measure(&payload);
             size.omitted_rounds = drop;
-            Ok::<_, String>((end, chat, payload, size))
+            Ok::<_, String>((end, chat, payload, size, positions))
         };
         let fits = |size: Size| size.input <= self.capacity && self.rejected.is_none_or(|previous| {
             size.input < previous.input && size.bytes < previous.bytes
@@ -186,9 +191,16 @@ impl Destination<'_> {
                 }
             }
         }
-        let (end, chat, payload, size) = candidate;
+        let (end, chat, payload, size, positions) = candidate;
         kept.drain(start..end);
+        let user = current.checked_sub(end - start).and_then(|i| positions.get(i).copied());
+        let wire_rounds = rounds[size.omitted_rounds..].iter().filter_map(|round| {
+            let removed = offset + end - start;
+            Some(*positions.get(round.start - removed)?..*positions.get(round.end - removed)?)
+        }).collect();
         Ok(Request {
+            user,
+            wire_rounds,
             kept,
             current_user_text,
             chat,

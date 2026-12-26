@@ -192,7 +192,7 @@ pub(crate) enum TurnRoute {
     ExpiredBeforeAdmission,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ControlState {
     route: TurnRoute,
     admitted_token: Option<String>,
@@ -200,8 +200,10 @@ struct ControlState {
     cancel_reason: Option<String>,
     media_end: Option<std::time::Instant>,
     media_generation: Option<Option<String>>,
-    // Every completed or interrupted acquisition leaves at least one label per input.
-    prepared: Vec<Value>,
+    // A completed or interrupted visual attempt, even one with no surviving images,
+    // cannot be reacquired when admission is retried.
+    prepared: Option<Vec<Value>>,
+    visuals: Option<Arc<crate::media::visual::Batch>>,
 }
 
 /// Single turn control and cancellation handle shared between a mode hub and `TurnEngine`.
@@ -210,6 +212,7 @@ struct ControlState {
 /// (`locks/social-v2.lock`) and is NEVER held across `.await` or `turn_ledger` locks.
 #[derive(Clone)]
 pub(crate) struct TurnControl {
+    visual: Arc<crate::media::visual::Intake>,
     state: Arc<Mutex<ControlState>>,
     cancel_tx: watch::Sender<bool>,
     _keepalive_rx: watch::Receiver<bool>,
@@ -219,6 +222,7 @@ impl TurnControl {
     pub(crate) fn new(route: TurnRoute) -> Self {
         let (cancel_tx, keepalive_rx) = watch::channel(false);
         Self {
+            visual: Arc::default(),
             state: Arc::new(Mutex::new(ControlState {
                 route,
                 ..Default::default()
@@ -243,16 +247,22 @@ impl TurnControl {
                 token
             }
         };
-        Ok((end, generation, !state.prepared.is_empty()))
+        Ok((end, generation, state.prepared.is_some()))
     }
 
-    fn save_prepared(&self, parts: Vec<Value>) {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).prepared = parts;
+    pub(crate) fn with_visual(visual: crate::media::visual::Intake) -> Self {
+        Self { visual: Arc::new(visual), ..Self::default_harness() }
+    }
+
+    fn save_prepared(&self, parts: Vec<Value>, visuals: Option<Arc<crate::media::visual::Batch>>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.prepared = Some(parts);
+        state.visuals = visuals;
     }
 
     fn take_prepared(&self) -> Vec<Value> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        std::mem::take(&mut state.prepared)
+        state.prepared.take().unwrap_or_default()
     }
 
     pub(crate) fn default_harness() -> Self {
@@ -1254,16 +1264,19 @@ impl TurnEngine {
             let cutoff = async {
                 stale = Some(stale_during_preparation(before_turn.clone()).await);
             };
-            let prepare = crate::media::model_parts(
-                self.context.clone(),
-                cfg,
-                media,
-                end,
-                active.control.subscribe_cancel(),
-                cutoff,
-            );
-            match prepare.await {
-                Ok(parts) => active.control.save_prepared(parts),
+            let visual = &active.control.visual;
+            let stop = active.control.subscribe_cancel();
+            let prepared = if visual.legacy(&self.context, &active.key) {
+                crate::media::model_parts(self.context.clone(), cfg, media, end, stop, cutoff)
+                    .await.map(|parts| (parts, None))
+            } else if let Some(permission) = visual.grant(&active.key, &inbound, active.admission.as_ref()) {
+                Box::pin(crate::media::visual::prepare(self.context.clone(), cfg, media, permission, end, stop, cutoff))
+                    .await.map(|batch| (Vec::new(), Some(batch)))
+            } else {
+                Ok((Vec::new(), None))
+            };
+            match prepared {
+                Ok((parts, visuals)) => active.control.save_prepared(parts, visuals),
                 Err(_) => {
                     eprintln!("[media] preparation worker stopped");
                     return TurnOutcome::bridge_failure(
@@ -2474,6 +2487,8 @@ impl TurnEngine {
         let attempt = format!("harness:{}", recorder.id);
         let memory_store = crate::harness::TurnMemoryStore::new();
         let mut delivery = crate::harness::TurnDelivery {
+            withheld_visual: active.chat_deadline.is_some() && active.media_parts.is_empty(),
+            visuals: active.control.state.lock().unwrap_or_else(|p| p.into_inner()).visuals.take(),
             media_cancel: active.chat_deadline.map(|_| active.control.cancel_tx.clone()),
             recorder: Some(recorder.clone()),
             inbound_learning_revision: active.admission.as_ref().and_then(|a| a.learning_revision),
@@ -2779,6 +2794,14 @@ impl TurnEngine {
             Ok(None) => deadline,
             Err(reason) => return self.finish_media_stop(active, "harness", recorder.id, reason),
         };
+        // A legacy acquisition can race a scoped primary change. Never commit
+        // those normalized bytes if the live selection became a visual route.
+        if !active.media_parts.is_empty()
+            && (route.routes[0].spec.visual_model() || !active.control.visual.legacy(&self.context, &key))
+        {
+            active.media_parts.clear();
+            delivery.withheld_visual = true;
+        }
         let mut turn = match harness.admit_with_delivery(
             HarnessRequest {
                 id: recorder.id.clone(),
@@ -4728,7 +4751,7 @@ mod tests {
             assert!(deferred.is_deferred(), "{deferred:?}");
             {
                 let state = control.state.lock().unwrap();
-                let parts = &state.prepared;
+                let parts = state.prepared.as_ref().expect("preparation survives admission retry");
                 assert_eq!(parts.len(), 3, "{parts:?}");
                 assert!(parts[0]["text"].as_str().unwrap().starts_with("[图片1]"));
                 assert_eq!(parts[1]["type"], "image");

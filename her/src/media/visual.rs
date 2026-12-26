@@ -1,0 +1,436 @@
+//! A live image permission is a single-use receipt. Only the restriction survives replay.
+use super::{Acquired, Budget, Limits};
+use crate::runtime::RuntimeContext;
+use crate::settings::{visual_input, VisualPermission, VisualPolicy};
+use crate::social_state::ModeStamp;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Semaphore, SemaphorePermit};
+
+const MIB: usize = 1024 * 1024;
+pub(crate) const MAX_URI: usize = 50 * MIB;
+const POLICY_READ: Duration = Duration::from_millis(100);
+// Nonblocking reservation inside the acquisition permit. Held only by the
+// resulting turn-local image. Neither admission nor replay waits for space.
+static ENCODED: Semaphore = Semaphore::const_new(256 * MIB);
+
+pub(crate) fn body_limit(endpoint: &str) -> usize {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return 16 * MIB;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let workspace = host
+        .strip_suffix(".maas.aliyuncs.com")
+        .and_then(|s| s.split_once('.'))
+        .is_some_and(|(label, region)| {
+            matches!(
+                region,
+                "cn-beijing"
+                    | "ap-southeast-1"
+                    | "eu-central-1"
+                    | "ap-northeast-1"
+                    | "cn-hongkong"
+                    | "us-east-1"
+            ) && label.strip_prefix("llm-").is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()) && id != "trial"
+            })
+        });
+    if workspace && url.scheme() == "https" && url.port().is_none() {
+        128 * MIB
+    } else {
+        16 * MIB
+    }
+}
+
+fn visual(segment: &Value) -> bool {
+    matches!(
+        segment["type"].as_str(),
+        Some("image" | "mface" | "face" | "video")
+    )
+}
+
+pub(crate) fn present(message: &Value) -> bool {
+    message.as_array().is_some_and(|a| a.iter().any(visual))
+}
+
+#[derive(Default)]
+pub(crate) enum Intake {
+    #[default]
+    Legacy,
+    Other,
+    Restricted,
+    Live {
+        receipt: String,
+        mode: ModeStamp,
+        permission: Arc<VisualPermission>,
+    },
+}
+
+impl Intake {
+    pub(crate) fn capture(
+        context: &RuntimeContext,
+        cfg: &Value,
+        key: &str,
+        receipt: String,
+        mode: &ModeStamp,
+    ) -> Self {
+        match visual_input(context, key, Instant::now() + POLICY_READ) {
+            Ok(VisualPolicy::Other) => Self::Other,
+            Ok(VisualPolicy::Enabled(permission))
+                if mode.mode != crate::config::Mode::Mimic
+                    && crate::chat::allowed_in_mode(cfg, mode.mode, key) =>
+            {
+                Self::Live {
+                    receipt,
+                    mode: mode.clone(),
+                    permission: permission.into(),
+                }
+            }
+            _ => Self::Restricted,
+        }
+    }
+
+    pub(crate) fn restricted(&self) -> bool {
+        matches!(self, Self::Live { .. } | Self::Restricted)
+    }
+
+    pub(crate) fn replay(restricted: bool) -> Self {
+        if restricted {
+            Self::Restricted
+        } else {
+            Self::Other
+        }
+    }
+
+    pub(crate) fn sources(&self, message: &Value) -> Vec<Value> {
+        let segments = message.as_array().map(Vec::as_slice).unwrap_or_default();
+        if !self.restricted() {
+            return crate::forward_fmt::collect_segment_meta(segments).0;
+        }
+        if !matches!(self, Self::Live { .. }) {
+            return vec![Value::Null];
+        }
+        segments
+            .iter()
+            .filter(|s| visual(s))
+            .map(|segment| {
+                let Some(mut item) = crate::forward_fmt::segment_media(segment) else {
+                    return Value::Null;
+                };
+                let data = &segment["data"];
+                for key in ["size", "file_size", "fileSize"] {
+                    if let Some(value) = data.get(key) {
+                        item[key] = value.clone();
+                    }
+                }
+                item
+            })
+            .collect()
+    }
+
+    pub(crate) fn legacy(&self, context: &RuntimeContext, key: &str) -> bool {
+        matches!(self, Self::Legacy)
+            || (matches!(self, Self::Other)
+                && matches!(
+                    visual_input(context, key, Instant::now() + POLICY_READ),
+                    Ok(VisualPolicy::Other)
+                ))
+    }
+
+    pub(crate) fn grant(
+        &self,
+        key: &str,
+        inbound: &[String],
+        admission: Option<&crate::social_state::Admission>,
+    ) -> Option<Arc<VisualPermission>> {
+        let Self::Live {
+            receipt,
+            mode,
+            permission,
+        } = self
+        else {
+            return None;
+        };
+        (permission.conversation == key
+            && inbound == std::slice::from_ref(receipt)
+            && admission.is_some_and(|a| a.mode == *mode))
+        .then(|| permission.clone())
+    }
+}
+
+pub(super) fn require_original_url(raw: &str) -> Result<(), String> {
+    let url = url::Url::parse(raw).map_err(|_| "invalid_source")?;
+    if url
+        .host_str()
+        .is_some_and(|host| host.trim_end_matches('.') == "multimedia.nt.qq.com.cn")
+        && url
+            .query_pairs()
+            .any(|(name, value)| name == "spec" && value != "0")
+    {
+        return Err("thumbnail".into());
+    }
+    Ok(())
+}
+
+fn size(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+pub(super) fn size_allowed(data: &Value, max: usize) -> bool {
+    ["size", "file_size", "fileSize"]
+        .into_iter()
+        .filter_map(|k| data.get(k))
+        .all(|value| size(value).is_some_and(|n| n > 0 && n <= max as u64))
+}
+
+struct Original {
+    bytes: Vec<u8>,
+    info: super::still::Still,
+}
+
+impl Acquired for Original {
+    const ORIGINAL: bool = true;
+
+    fn declared(self, metadata: &Value) -> Result<Self, String> {
+        // QQ file_size names this file's bytes. The generic size hint is
+        // only an admission ceiling and need not describe the selected file.
+        if ["file_size", "fileSize"]
+            .iter()
+            .filter_map(|key| metadata.get(*key))
+            .any(|value| size(value) != Some(self.bytes.len() as u64))
+        {
+            return Err("original_size_mismatch".into());
+        }
+        Ok(self)
+    }
+
+    fn accept(bytes: Vec<u8>, limits: Limits, budget: &Budget<'_>) -> Result<Self, String> {
+        budget.check()?;
+        if bytes.len() > limits.bytes {
+            return Err("bytes_exceeded".into());
+        }
+        let info = super::still::inspect(&bytes, limits.pixels).ok_or("invalid_still")?;
+        Ok(Self { bytes, info })
+    }
+}
+
+pub(crate) struct Image {
+    pub(crate) index: usize,
+    pub(crate) uri: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    submitted: AtomicBool,
+    _space: SemaphorePermit<'static>,
+}
+
+pub(crate) struct Batch {
+    pub(crate) permission: Arc<VisualPermission>,
+    pub(crate) images: Vec<Image>,
+    pub(crate) total: usize,
+    revoked: AtomicBool,
+    #[cfg(test)]
+    fixture_endpoint: Option<&'static str>,
+}
+
+impl Batch {
+    pub(crate) fn body_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(endpoint) = self.fixture_endpoint {
+            return body_limit(endpoint);
+        }
+        body_limit(&self.permission.endpoint)
+    }
+
+    pub(crate) fn note_submission(&self, selected: &[usize]) {
+        for &index in selected {
+            self.images[index].submitted.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn submitted(&self) -> impl Iterator<Item = &str> {
+        self.images
+            .iter()
+            .filter(|image| image.submitted.load(Ordering::Relaxed))
+            .map(|image| image.uri.as_str())
+    }
+
+    pub(crate) fn current(&self, context: &RuntimeContext, deadline: Instant) -> bool {
+        if self.revoked.load(Ordering::Relaxed) {
+            return false;
+        }
+        let bound = &self.permission;
+        let until = deadline.min(Instant::now() + POLICY_READ);
+        let valid = matches!(visual_input(context, &bound.conversation, until),
+            Ok(VisualPolicy::Enabled(live)) if live.as_ref() == bound.as_ref());
+        if !valid {
+            self.revoked.store(true, Ordering::Relaxed);
+        }
+        valid
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(permission: Box<VisualPermission>, data_uri: String) -> Arc<Batch> {
+    fixture_batch(permission, vec![data_uri], None)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_batch(
+    permission: Box<VisualPermission>,
+    uris: Vec<String>,
+    fixture_endpoint: Option<&'static str>,
+) -> Arc<Batch> {
+    let images = uris
+        .into_iter()
+        .enumerate()
+        .map(|(index, uri)| {
+            let space = ENCODED.try_acquire_many(uri.len() as u32).unwrap();
+            Image {
+                index: index + 1,
+                uri,
+                width: 64,
+                height: 64,
+                submitted: AtomicBool::new(false),
+                _space: space,
+            }
+        })
+        .collect::<Vec<_>>();
+    Arc::new(Batch {
+        permission: permission.into(),
+        total: images.len(),
+        images,
+        fixture_endpoint,
+        revoked: AtomicBool::new(false),
+    })
+}
+
+pub(crate) async fn prepare(
+    context: RuntimeContext,
+    cfg: &Value,
+    media: Vec<Value>,
+    permission: Arc<VisualPermission>,
+    turn_end: Instant,
+    mut cancel: watch::Receiver<bool>,
+    cutoff: impl std::future::Future<Output = ()>,
+) -> Result<Arc<Batch>, tokio::task::JoinError> {
+    let deadline = (Instant::now() + Duration::from_secs(8)).min(
+        turn_end
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or(turn_end),
+    );
+    let mut batch = Batch {
+        permission,
+        total: media.len(),
+        images: Vec::new(),
+        revoked: AtomicBool::new(false),
+        #[cfg(test)]
+        fixture_endpoint: None,
+    };
+    let mut remaining = body_limit(&batch.permission.endpoint);
+    let mut raw_remaining = batch.permission.bytes.unwrap_or(usize::MAX);
+    let cfg = Arc::new(cfg.clone());
+    let gateway = Arc::new(crate::console::media_onebot(&context, &cfg).ok());
+    let (_owner, alive) = watch::channel(());
+    tokio::pin!(cutoff);
+    for (index, item) in media.into_iter().enumerate().rev() {
+        if batch.images.len() >= batch.permission.count
+            || Instant::now() >= deadline
+            || *cancel.borrow()
+        {
+            break;
+        }
+        if !item.is_object() {
+            continue;
+        }
+        let limits = Limits {
+            bytes: (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining),
+            pixels: batch.permission.pixels,
+            count: batch.permission.count,
+        };
+        if !size_allowed(&item, limits.bytes) {
+            continue;
+        }
+        if !batch.current(&context, deadline) {
+            batch.images.clear();
+            break;
+        }
+        let Some(permit) = super::admit_source() else {
+            break;
+        };
+        let (ctx, cfg, gateway) = (context.clone(), cfg.clone(), gateway.clone());
+        let (stop, alive) = (cancel.clone(), alive.clone());
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let budget = Budget {
+                deadline: Some(deadline),
+                cancelled: &|| *stop.borrow() || alive.has_changed().is_err(),
+                reduced: std::cell::Cell::new(false),
+            };
+            budget.check().ok()?;
+            let Original { bytes, info } = super::fetch_image_diagnosed::<Original>(
+                &ctx,
+                &cfg,
+                gateway.as_ref().as_ref(),
+                &item,
+                limits,
+                &budget,
+            )
+            .ok()?;
+            budget.check().ok()?;
+            let prefix = format!("data:{};base64,", info.mime);
+            let size = prefix.len() + bytes.len().div_ceil(3) * 4;
+            if size > MAX_URI.min(remaining) {
+                return None;
+            }
+            // Account for the retained source and its single wire copy. Fitting
+            // probes carry only lengths. Retries replace the prior wire copy.
+            let space = ENCODED.try_acquire_many(2 * size as u32).ok()?;
+            let mut uri = String::with_capacity(size);
+            uri.push_str(&prefix);
+            let charged = bytes.len();
+            STANDARD.encode_string(bytes, &mut uri);
+            budget.check().ok()?;
+            Some((
+                Image {
+                    index: index + 1,
+                    uri,
+                    width: info.width,
+                    height: info.height,
+                    submitted: AtomicBool::new(false),
+                    _space: space,
+                },
+                charged,
+            ))
+        });
+        let withdrawn = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if !batch.current(&context, deadline) {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = withdrawn => {
+                batch.images.clear();
+                break;
+            }
+            _ = cancel.wait_for(|v| *v) => break,
+            _ = &mut cutoff => break,
+            _ = tokio::time::sleep_until(deadline.into()) => break,
+            result = task => if let Some((image, charged)) = result? {
+                remaining -= image.uri.len();
+                raw_remaining -= charged;
+                batch.images.push(image);
+            }
+        }
+    }
+    batch.images.reverse();
+    Ok(Arc::new(batch))
+}
