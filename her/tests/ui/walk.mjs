@@ -1519,9 +1519,11 @@ export const walks = {
       await page.locator('#setup-console-token').fill(state.token);
       await page.locator('#setup-password').fill(initialPhrase);
       await page.locator('#setup-password-confirm').fill(initialPhrase);
-      // Both reads can outlive the first render and race the following logout.
+      // The overview and shell can render before these authenticated reads
+      // settle. Observe their successful responses before the next walk logs out.
       await Promise.all([
         observe(page, 'GET', '/api/tokens/series', async () => {}),
+        observe(page, 'GET', '/api/socialV2/states', async () => {}),
         observe(page, 'GET', '/api/qq/login', async () => {}),
         click(page, page.getByRole('button', { name: '完成设置并进入控制台' }), 'POST', '/api/auth/first-run'),
       ]);
