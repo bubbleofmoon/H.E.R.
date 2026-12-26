@@ -770,11 +770,17 @@ fn visual_policy(
 pub(crate) fn visual_input(
     context: &RuntimeContext, key: &str, deadline: std::time::Instant,
 ) -> Result<VisualPolicy, String> {
-    visual_input_for(context, key, deadline, false).map(|(policy, _)| policy)
+    visual_input_for(context, key, deadline, false, VisualRead::Immediate).map(|(policy, _)| policy)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VisualRead {
+    Preflight,
+    Immediate,
 }
 
 pub(crate) fn visual_input_for(
-    context: &RuntimeContext, key: &str, deadline: std::time::Instant, wake: bool,
+    context: &RuntimeContext, key: &str, deadline: std::time::Instant, wake: bool, phase: VisualRead,
 ) -> Result<(VisualPolicy, crate::media::visual::wake::Access), String> {
     let context = context.without_read_retries();
     let raw = super::raw_config(&context)?;
@@ -786,6 +792,8 @@ pub(crate) fn visual_input_for(
         let mut access = crate::media::visual::wake::Access::default();
         let mut selected = None;
         if let Some(tx) = db {
+            #[cfg(test)]
+            super::check_overlay_hook(tx)?;
             let stored = super::read_overlay(tx, Some(deadline), true)?;
             super::overlay_policy_checked(&mut document, &stored).map_err(InspectError::Fatal)?;
             if schema_version_checked(tx)? >= 2 {
@@ -824,7 +832,7 @@ pub(crate) fn visual_input_for(
         let service = super::resolve_model_endpoint_in_conn(db, Some(&raw), context.dependency_url("model"), disk.clone())?;
         Ok((visual_policy(key, revision, &raw, &document, Some(&service), &route, enabled), access))
     };
-    super::read_store_now(&context, deadline, |conn| match conn {
+    super::read_store_timed(&context, deadline, matches!(phase, VisualRead::Preflight), |conn| match conn {
         Some(conn) => super::read_snapshot_tx(conn, |tx| read(Some(tx))),
         None => read(None),
     })

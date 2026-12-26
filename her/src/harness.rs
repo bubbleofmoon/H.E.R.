@@ -3180,7 +3180,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         && batch.permission.conversation == self.request.conversation
                         && ctx.route.matches_visual(&batch.permission)
                         && readable(&cfg) && readable(&projection_view) && readable(&pending);
-                    batch.current(self.context, self.deadline.into_std(), allowed)
+                    batch.current(self.context, self.deadline.into_std(), allowed, crate::settings::VisualRead::Immediate)
                 });
                 let wire = if offer_visuals {
                     visuals::fit(
@@ -3267,7 +3267,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     }
                     // A text-only fit or capacity loss cannot hide a withdrawal.
                     let revoked = visuals.is_some_and(|batch| {
-                        !batch.current(self.context, view_deadline, readable(&fresh))
+                        !batch.current(self.context, view_deadline, readable(&fresh), crate::settings::VisualRead::Immediate)
                     });
                     let withdrawn = wire.is_some() && (revoked || destination.check(size, capacity).is_err());
                     let mut projected = projected;
