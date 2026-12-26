@@ -51,6 +51,15 @@ fn matroska_requires_a_local_track_with_proven_end_time() {
     reject(&mkv, 1686, &[100]); // NAL exceeds block
 }
 
+#[test]
+fn matroska_rejects_rgb_in_vp9_profile_zero() {
+    let mkv = original(
+        include_str!("../../../../tests/fixtures/visual/vp9.mkv.b64"),
+        "video/x-matroska",
+    );
+    reject(&mkv, 659, &[mkv[659] | 0xe0]); // keyframe color space
+}
+
 fn audio_end() -> Vec<u8> {
     STANDARD
         .decode(include_str!("../../../../tests/fixtures/visual/audio-end.mkv.b64").trim())
@@ -65,6 +74,30 @@ fn matroska_allows_continuous_audio_beyond_the_video() {
     assert_eq!((video.duration_ms, video.frames), (3514, 12));
     reject(&mkv, 6306, &[0xec]); // missing packet at 3200 ms
     reject(&mkv, 265, &3522_f64.to_be_bytes()); // past the last packet
+}
+
+#[test]
+fn matroska_counts_the_first_packet_of_a_continuous_audio_run() {
+    let mut mkv = audio_end();
+    // Void the packets at 2816 and 2880 ms. The run starting at 2944 ms
+    // spans the 3000 ms video end only if its first packet counts.
+    mkv[5785] = 0xec;
+    mkv[5871] = 0xec;
+    let video = inspect(&mkv, PIXELS, &|| false).expect("audio spans video end");
+    assert_eq!((video.duration_ms, video.frames), (3514, 12));
+    reject(&mkv, 5962, &[0xec]); // starting at 3008 ms leaves a gap
+}
+
+#[test]
+fn matroska_requires_the_first_audio_interval_to_match_its_duration() {
+    let mut mkv = audio_end();
+    // Void two packets and use five freed bytes to wrap the 2944 ms
+    // packet in a BlockGroup with an explicit 64 ms BlockDuration.
+    mkv[5785..5788].copy_from_slice(&[0xec, 0x40, 0xa9]);
+    mkv[5957..5963].copy_from_slice(&[0xa0, 0xd7, 0x9b, 0x81, 64, 0xa1]);
+    mkv[5967] = 0; // Block has no SimpleBlock keyframe flag
+    assert!(inspect(&mkv, PIXELS, &|| false).is_some());
+    reject(&mkv, 5961, &[32]); // ends at 2976 ms, next packet at 3008 ms
 }
 
 #[test]
