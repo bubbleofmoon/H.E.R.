@@ -1,5 +1,5 @@
 //! Bridge-owned one-Wake grants. The console offers rows, never download references.
-use super::{Intake, VisualPermission, ENCODED};
+use super::{Intake, VisualPermission};
 use crate::{model_view, social_state};
 use serde_json::Value;
 use std::{
@@ -13,6 +13,7 @@ use tokio::sync::SemaphorePermit;
 
 pub(crate) struct Grant {
     permission: Arc<VisualPermission>,
+    key: String,
     access: Access,
     epoch: Option<String>,
     sources: Vec<Value>,
@@ -34,6 +35,7 @@ impl Grant {
         let sources = intake.sources(&event.message);
         (!sources.is_empty()).then_some(Self {
             permission,
+            key: receipt.clone(),
             access: *access,
             epoch,
             sources,
@@ -74,8 +76,6 @@ impl Inbox {
             || row["time"] != now
             || row["inboundKey"] != key
             || row["textTruncated"] == true
-            || row["isSelf"] != false
-            || row["hasForward"] == true
             || grant
                 .epoch
                 .as_ref()
@@ -86,31 +86,8 @@ impl Inbox {
         if !token.is_empty() {
             grant.epoch = Some(social_state::generation(token));
         }
-        self.insert(grant, row, seq);
-    }
-
-    fn insert(&mut self, grant: Grant, row: &Value, seq: i64) {
-        let row = model_view::compact_model_message(row);
-        // Reserve for queued source descriptors as well as acquired originals.
-        // This never waits or holds the social gate.
-        let size = row.to_string().len()
-            + grant
-                .sources
-                .iter()
-                .map(|v| v.to_string().len())
-                .sum::<usize>();
-        let Ok(size) = u32::try_from(size) else {
-            return;
-        };
-        if let Ok(space) = ENCODED.try_acquire_many(size) {
-            self.0.insert(
-                seq,
-                Receipt {
-                    grant,
-                    row,
-                    _space: space,
-                },
-            );
+        if let Some(receipt) = Receipt::new(grant, row) {
+            self.0.insert(seq, receipt);
         }
     }
 
@@ -120,6 +97,25 @@ impl Inbox {
 }
 
 impl Receipt {
+    fn new(grant: Grant, row: &Value) -> Option<Self> {
+        if row["inboundKey"] != grant.key || row["isSelf"] != false || row["hasForward"] == true {
+            return None;
+        }
+        let row = model_view::compact_model_message(row);
+        // This reservation never waits, including during publication.
+        let size = row.to_string().len()
+            + grant
+                .sources
+                .iter()
+                .map(|v| v.to_string().len())
+                .sum::<usize>();
+        Some(Self {
+            grant,
+            row,
+            _space: super::reserve_encoded(size)?,
+        })
+    }
+
     pub(crate) fn sources(
         self,
         permission: &VisualPermission,
@@ -189,18 +185,18 @@ impl Channel {
         let Some(seq) = row["seq"].as_i64() else {
             return;
         };
-        if grant.epoch.as_deref() != Some(generation)
-            || seq <= 0
-            || row["isSelf"] != false
-            || row["hasForward"] == true
-        {
+        if grant.epoch.as_deref() != Some(generation) || seq <= 0 {
             return;
         }
+        let Some(receipt) = Receipt::new(grant, row) else {
+            return;
+        };
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .arrivals
-            .insert(grant, row, seq);
+            .0
+            .insert(seq, receipt);
     }
 
     pub(crate) fn opening(&self) -> Inbox {
@@ -277,15 +273,13 @@ impl Access {
         }
     }
 
-    pub(crate) fn capture<E>(
-        cfg: &Value,
-        mut revision: impl FnMut(&str) -> Result<i64, E>,
-    ) -> Result<Self, E> {
-        let mut access = Self::from_config(cfg);
-        for (i, flag) in FLAGS.iter().enumerate() {
-            access.revisions[i] = revision(flag)?;
+    pub(crate) fn set_revision(&mut self, key: &str, revision: i64) {
+        if let Some(index) = FLAGS
+            .iter()
+            .position(|&flag| Some(flag) == key.strip_prefix("socialV2.tools."))
+        {
+            self.revisions[index] = revision;
         }
-        Ok(access)
     }
 
     fn unchanged(self, other: Self) -> u16 {

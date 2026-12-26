@@ -28,6 +28,10 @@ pub(crate) fn fixture_load(mib: u32) -> SemaphorePermit<'static> {
     ENCODED.try_acquire_many(mib * MIB as u32).unwrap()
 }
 
+pub(crate) fn available_encoded() -> usize {
+    ENCODED.available_permits()
+}
+
 pub(crate) fn reserve_encoded(bytes: usize) -> Option<SemaphorePermit<'static>> {
     ENCODED.try_acquire_many(u32::try_from(bytes).ok()?).ok()
 }
@@ -347,7 +351,7 @@ pub(crate) struct Batch {
     pub(crate) items: Vec<Attachment>,
     pub(crate) total: usize,
     revoked: AtomicBool,
-    pub(crate) reads: Option<Arc<wake::Guard>>,
+    reads: Option<Arc<wake::Guard>>,
     elapsed: Duration,
     seen: std::collections::HashSet<(bool, String)>,
     charged: usize,
@@ -636,11 +640,16 @@ impl Batch {
             let (ctx, cfg, gateway) = (context.clone(), cfg.clone(), gateway.clone());
             let permission = batch.permission.clone();
             let (stop, alive) = (cancel.clone(), alive.clone());
+            let access = batch.reads.clone();
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let budget = Budget {
                     deadline: Some(deadline),
-                    cancelled: &|| *stop.borrow() || alive.has_changed().is_err(),
+                    cancelled: &|| {
+                        *stop.borrow()
+                            || alive.has_changed().is_err()
+                            || access.as_ref().is_some_and(|reads| !reads.allows(required))
+                    },
                     reduced: std::cell::Cell::new(false),
                 };
                 budget.check().ok()?;
@@ -703,22 +712,19 @@ impl Batch {
                     if !check_grant(&context, &batch.permission, batch.reads.clone(), turn_end)
                         .await?
                     {
-                        return Ok::<_, tokio::task::JoinError>(true);
+                        return Ok::<_, tokio::task::JoinError>(());
                     }
-                    if batch
-                        .reads
-                        .as_ref()
-                        .is_some_and(|reads| !reads.allows(required))
-                    {
-                        return Ok(false);
-                    }
+                    // Per-read withdrawal is observed by this source's
+                    // cancellation predicate. Wait for it to release its
+                    // permit before processing an independent sibling.
                 }
             };
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline.into()) => break,
                 revoked = withdrawn => {
-                    if revoked? {batch.revoke();}
+                    revoked?;
+                    batch.revoke();
                     break;
                 }
                 _ = cancel.wait_for(|v| *v) => break,

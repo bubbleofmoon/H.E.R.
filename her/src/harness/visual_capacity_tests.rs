@@ -850,6 +850,18 @@ enum GroupRead {
     Arrive,
     Correct,
     Pressure,
+    DisableInline,
+    LaterMask,
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_remains_independent_of_late_inline_wake_changes() {
+    group_read(GroupRead::DisableInline).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_rechecks_newly_masked_source_after_reservation() {
+    group_read(GroupRead::LaterMask).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1079,6 +1091,35 @@ async fn group_read(case: GroupRead) {
         if let Some(arrival) = arrival {
             arrival();
         }
+        if case == GroupRead::DisableInline {
+            let ctx = ctx.clone();
+            let mut cfg = rig.cfg.clone();
+            AFTER_ATTEMPT_RESERVED.set(Some(Box::new(move || {
+                cfg["socialV2"]["context"]["inlineWakeMessages"] = json!(false);
+                ctx.write_atomic(
+                    RuntimeArea::Config,
+                    "config.json",
+                    cfg.to_string().as_bytes(),
+                )
+                .unwrap();
+            })));
+        }
+        if case == GroupRead::LaterMask {
+            let ctx = ctx.clone();
+            AFTER_ATTEMPT_RESERVED.set(Some(Box::new(move || {
+                let mut state = ctx.read_social_state().unwrap();
+                state["conversations"]["private:8808"]["agentToken"] = json!("new picture");
+                ctx.write_atomic(
+                    RuntimeArea::Data,
+                    "social-v2.json",
+                    state.to_string().as_bytes(),
+                )
+                .unwrap();
+                assert!(crate::activity::known_session_tokens(&ctx)
+                    .iter()
+                    .any(|s| s == "new picture"));
+            })));
+        }
         if during_admission {
             let path = rig.root.clone();
             BEFORE_MODEL_SUBMISSION.set(Some(Box::new(move || {
@@ -1193,6 +1234,14 @@ async fn group_read(case: GroupRead) {
         .iter()
         .position(|m| m["tool_call_id"] == "read")
         .unwrap();
+    if case == GroupRead::LaterMask {
+        assert!(
+            !body.contains("new picture") && !body.contains("seq=3 ") && !body.contains(&new),
+            "late session masking failed to withdraw the source"
+        );
+        assert_eq!(messages.last().unwrap()["tool_call_id"], "lookup");
+        return;
+    }
     assert!(
         messages[read]["content"]
             .to_string()
@@ -1201,7 +1250,10 @@ async fn group_read(case: GroupRead) {
         messages[read]
     );
     assert_eq!(messages[read + 1]["tool_call_id"], "lookup");
-    assert_eq!(messages[read + 2]["role"], "user");
+    assert!(
+        messages.get(read + 2).is_some_and(|m| m["role"] == "user"),
+        "independent read lost its visual block"
+    );
     let media = &messages[read + 2]["content"];
     assert_eq!(media[0]["text"], "[seq=3 图片2]");
     assert!(
@@ -1217,4 +1269,38 @@ async fn group_read(case: GroupRead) {
         .as_str()
         .unwrap()
         .contains("seq=3 附件1重复"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_preserves_the_newest_fitting_wire_copy_under_shared_pressure() {
+    let rig = rig("visual-copy", json!({"model":"qwen4-max"}), None).await;
+    let crate::settings::VisualPolicy::Enabled(permission) = crate::settings::visual_input(
+        &rig.context,
+        "private:8808",
+        std::time::Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap() else {
+        panic!("eligible primary")
+    };
+    let uri = |ch: &str| format!("data:image/png;base64,{}", ch.repeat(600_000));
+    // Two retained originals leave space for one copy in the outgoing body.
+    let _busy = crate::media::visual::fixture_load(254);
+    let batch = crate::media::visual::fixture_batch(permission, vec![uri("A"), uri("B")], None);
+    let server = serve(rig.model.clone(), vec![text("ok")]);
+    ended(&mut admit_visual_delivery(
+        &rig,
+        TurnDelivery {
+            visuals: Some(batch),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let request = server.await.unwrap().pop().unwrap();
+    let body = request.to_string();
+    assert!(
+        body.contains(&uri("B")) && !body.contains(&uri("A")),
+        "a fitting image was lost under shared pressure"
+    );
+    assert!(body.contains("附件1重复"));
 }

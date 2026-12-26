@@ -783,10 +783,15 @@ pub(crate) fn visual_input_for(
                 [key], |row| row.get(0),
             ).map_err(InspectError::from_sqlite)?;
             if wake {
-                access = crate::media::visual::wake::Access::capture(&document, |flag| {
-                    tx.query_row("SELECT coalesce(max(id),0) FROM settings_audit WHERE key=?1",
-                        [format!("socialV2.tools.{flag}")], |row| row.get(0))
-                }).map_err(InspectError::from_sqlite)?;
+                access = crate::media::visual::wake::Access::from_config(&document);
+                let mut query = tx.prepare(
+                    "SELECT key,max(id) FROM settings_audit WHERE key GLOB 'socialV2.tools.*' GROUP BY key"
+                ).map_err(InspectError::from_sqlite)?;
+                let mut rows = query.query([]).map_err(InspectError::from_sqlite)?;
+                while let Some(row) = rows.next().map_err(InspectError::from_sqlite)? {
+                    let key = row.get::<_, String>(0).map_err(InspectError::from_sqlite)?;
+                    access.set_revision(&key, row.get(1).map_err(InspectError::from_sqlite)?);
+                }
             }
         } else if wake {
             access = crate::media::visual::wake::Access::from_config(&document);
