@@ -249,7 +249,7 @@ pub(super) fn inspect(mut bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Option<
         {
             return None;
         }
-        for entry in entries.chunks_exact(6) {
+        for entry in entries.as_chunks::<6>().0 {
             if cancelled() || u64::from(le32(entry, 0)?) + u64::from(le16(entry, 4)?) > packets {
                 return None;
             }

@@ -356,7 +356,7 @@ fn samples(
     }
     if let Some(sync) = table.optional(b"stss")? {
         let mut last = 0;
-        for (i, row) in rows(sync, 4, false)?.chunks_exact(4).enumerate() {
+        for (i, row) in rows(sync, 4, false)?.as_chunks::<4>().0.iter().enumerate() {
             let index = word(row, 0)? as usize;
             if index <= last || index > count || (i.is_multiple_of(1024) && cancelled()) {
                 return None;
@@ -370,7 +370,9 @@ fn samples(
         _ => return None,
     };
     let mut mapping = rows(table.one(b"stsc")?, 12, false)?
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .peekable();
     let mut per_chunk = 0;
     let mut used = 0;
@@ -378,7 +380,7 @@ fn samples(
         .chunks_exact(stride)
         .enumerate()
     {
-        if let Some(run) = mapping.next_if(|r| word(r, 0) == Some(chunk as u32 + 1)) {
+        if let Some(run) = mapping.next_if(|r| word(*r, 0) == Some(chunk as u32 + 1)) {
             per_chunk = word(run, 4)? as usize;
             if word(run, 8)? != 1 {
                 return None;
@@ -427,8 +429,11 @@ fn verify_timing(
 ) -> Option<()> {
     let composition = table.optional(b"ctts")?;
     let (mut offsets, signed) = match composition {
-        Some(body) => (rows(body, 8, true)?.chunks_exact(8), version(body)?),
-        None => ([].chunks_exact(8), false),
+        Some(body) => (
+            rows(body, 8, true)?.as_chunks::<8>().0.iter(),
+            version(body)?,
+        ),
+        None => ([].iter(), false),
     };
     let mut left = if composition.is_some() { 0 } else { count };
     let mut shift = 0i64;
@@ -436,7 +441,7 @@ fn verify_timing(
     let mut decode = 0i64;
     let mut next = i64::try_from(first).ok()?;
     let mut pending = BTreeMap::new();
-    for row in rows(table.one(b"stts")?, 8, false)?.chunks_exact(8) {
+    for row in rows(table.one(b"stts")?, 8, false)?.as_chunks::<8>().0 {
         let mut n = word(row, 0)? as usize;
         let delta = word(row, 4)? as i64;
         if n == 0 || delta == 0 {

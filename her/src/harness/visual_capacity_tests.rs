@@ -444,7 +444,7 @@ async fn visual_capacity_preserves_exact_body_and_context_for_both_video_routes(
             // FLV adds two. Mix prefixes for exact one-byte body boundaries.
             let extra = available % 4;
             let mut uris = vec![prefix.to_owned(); count];
-            if extra % 2 != 0 {
+            if !extra.is_multiple_of(2) {
                 uris[0] = "data:video/x-ms-wmv;base64,".into();
             }
             if extra >= 2 {

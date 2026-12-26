@@ -174,16 +174,10 @@ pub(super) fn inspect(mut bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Option<
             (Codec::Audio, b"wb") => (),
             (Codec::MotionJpeg, b"dc" | b"db")
                 if frame.starts_with(&[0xff, 0xd8])
-                    && crate::media::still::jpeg(frame)? == (width, height) =>
-            {
-                ()
-            }
+                    && crate::media::still::jpeg(frame)? == (width, height) => {}
             (Codec::Mpeg4, b"dc")
                 if frame.starts_with(&[0, 0, 1])
-                    && frame.windows(7).any(|part| part[..4] == [0, 0, 1, 0xb6]) =>
-            {
-                ()
-            }
+                    && frame.windows(7).any(|part| part[..4] == [0, 0, 1, 0xb6]) => {}
             _ => return None,
         }
         let len = frame.len() as u64;

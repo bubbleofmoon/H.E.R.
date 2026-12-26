@@ -35,7 +35,6 @@ fn header(mut data: &[u8], cancelled: &dyn Fn() -> bool) -> Option<()> {
         match element(&mut data, cancelled)? {
             (0x4282, b"matroska") if !matroska => matroska = true,
             (0x4286 | 0x42f7, [1]) | (0x42f2, [4]) | (0x42f3, [8]) | (0x4287 | 0x4285, [1..=4]) => {
-                ()
             }
             (0xbf | 0xec, _) => (),
             _ => return None,
