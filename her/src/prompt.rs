@@ -1145,7 +1145,7 @@ fn redacted_excerpt(text: &str, view: &Value, limit: usize) -> String {
     visible
 }
 
-fn current_group_speakers(conv: &Conversation, limit: usize) -> Vec<(String, String)> {
+fn current_group_speakers(conv: &Conversation) -> Vec<(String, String)> {
     let mut raw_msgs: Vec<(i64, i64, String, String)> = Vec::new();
     let push_msg = |out: &mut Vec<(i64, i64, String, String)>,
                     m: &crate::conversation_state::UnreadMessage| {
@@ -1189,7 +1189,7 @@ fn current_group_speakers(conv: &Conversation, limit: usize) -> Vec<(String, Str
     for (_, _, pid, name) in raw_msgs {
         if seen.insert(pid.clone()) {
             speakers.push((pid, name));
-            if speakers.len() >= limit {
+            if speakers.len() >= 12 {
                 break;
             }
         }
@@ -1212,6 +1212,19 @@ pub(crate) fn visible_card_lines(
         .collect()
 }
 
+/// Only the selected speaker identities and display inputs belong to the turn.
+/// The card contents, visibility and model policy are read again for submission.
+pub(crate) enum ImpressionSource<'a> {
+    Recent(&'a Conversation),
+    Selected(&'a [(String, String)]),
+}
+
+#[derive(Default)]
+pub(crate) struct Impressions {
+    pub groups: Vec<(String, Vec<String>)>,
+    pub speakers: Vec<(String, String)>,
+}
+
 /// Relationship layer: active visible impression cards from `memory.db` (owner's card in private
 /// chat, up to 3 newest visible speakers' cards in groups, strictly filtered by
 /// `MemoryStore::for_reader`), all redacted
@@ -1219,13 +1232,13 @@ pub(crate) fn visible_card_lines(
 pub(crate) fn impression_groups_with_store(
     cfg: &Value,
     store: Option<&crate::memory::MemoryStore>,
-    conv: &Conversation,
+    source: ImpressionSource<'_>,
     key: &str,
     view: &Value,
     now: i64,
     mask: impl Fn(&str) -> String,
-) -> Vec<(String, Vec<String>)> {
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+) -> Impressions {
+    let mut result = Impressions::default();
 
     if let Some(store) = store {
         let reader = store.for_reader(key);
@@ -1256,11 +1269,20 @@ pub(crate) fn impression_groups_with_store(
                             );
                         }
                     }
-                    groups.push(("【对管理员的印象】".to_string(), lines));
+                    result
+                        .groups
+                        .push(("【对管理员的印象】".to_string(), lines));
                 }
             }
         } else {
-            let speakers = current_group_speakers(conv, 12);
+            let recent;
+            let speakers = match source {
+                ImpressionSource::Recent(conv) => {
+                    recent = current_group_speakers(conv);
+                    &recent[..]
+                }
+                ImpressionSource::Selected(speakers) => speakers,
+            };
             let speaker_ids: Vec<&str> = speakers.iter().map(|(id, _)| id.as_str()).collect();
             let cards = reader
                 .visible_cards_for_people(&speaker_ids, None, 3)
@@ -1286,6 +1308,9 @@ pub(crate) fn impression_groups_with_store(
                 };
                 let parts = visible_card_lines(&vc.version.summary, view, &mask);
                 if !parts.is_empty() {
+                    result
+                        .speakers
+                        .push((vc.card.person_id.clone(), display.to_owned()));
                     card_lines.push(format!(
                         "- {clean_name}{affinity_suffix}：{}",
                         parts.join("；")
@@ -1293,11 +1318,13 @@ pub(crate) fn impression_groups_with_store(
                 }
             }
             if !card_lines.is_empty() {
-                groups.push(("【对群友的印象卡】".to_string(), card_lines));
+                result
+                    .groups
+                    .push(("【对群友的印象卡】".to_string(), card_lines));
             }
         }
     }
-    groups
+    result
 }
 
 pub(crate) const SHARED_HISTORY_LIMIT: usize = 8;
@@ -2447,13 +2474,13 @@ mod tests {
         let groups_g2 = impression_groups_with_store(
             &cfg,
             Some(&store),
-            &conv_g2,
+            ImpressionSource::Recent(&conv_g2),
             "group:2",
             &cfg,
             now_ms(),
             str::to_owned,
         );
-        let rendered_g2 = crate::briefing::render_groups(&groups_g2);
+        let rendered_g2 = crate::briefing::render_groups(&groups_g2.groups);
         assert!(rendered_g2.contains("喜欢打羽毛球"), "{rendered_g2}");
         assert!(
             rendered_g2.contains("50") && rendered_g2.contains("普通"),
@@ -2478,13 +2505,13 @@ mod tests {
         let groups_g2_updated = impression_groups_with_store(
             &cfg,
             Some(&store),
-            &conv_g2,
+            ImpressionSource::Recent(&conv_g2),
             "group:2",
             &cfg,
             now_ms(),
             str::to_owned,
         );
-        let rendered_g2_updated = crate::briefing::render_groups(&groups_g2_updated);
+        let rendered_g2_updated = crate::briefing::render_groups(&groups_g2_updated.groups);
         assert!(
             rendered_g2_updated.contains("25") && rendered_g2_updated.contains("冷淡"),
             "group:2 must reflect its own 25/冷淡 affinity: {rendered_g2_updated}"
@@ -2529,13 +2556,13 @@ mod tests {
         let groups_owner = impression_groups_with_store(
             &cfg,
             Some(&store),
-            &conv_owner,
+            ImpressionSource::Recent(&conv_owner),
             "private:8808",
             &cfg,
             now_ms(),
             str::to_owned,
         );
-        let rendered_owner = crate::briefing::render_groups(&groups_owner);
+        let rendered_owner = crate::briefing::render_groups(&groups_owner.groups);
         assert!(
             rendered_owner.contains("【对管理员的印象】"),
             "{rendered_owner}"

@@ -2172,10 +2172,16 @@ fn history_rows(text: &str) -> Vec<&str> {
 
 impl Rig {
     async fn model_wake(&self, key: &str) -> Vec<String> {
+        let server = serve(self.model.clone(), vec![answer("[SILENT]", 40)]);
+        let out = self.run_wake(key).await;
+        assert!(out.is_completed(), "{out:?}");
+        texts(&server.await.unwrap()[0])
+    }
+
+    async fn run_wake(&self, key: &str) -> crate::turn_engine::TurnOutcome {
         use crate::turn_engine::{TurnControl, TurnEngine, TurnPayload};
         let token = crate::social_state::ensure_or_rotate(&self.context, key, false).unwrap();
-        let server = serve(self.model.clone(), vec![answer("[SILENT]", 40)]);
-        let out = TurnEngine::new(&self.context, &self.cfg, true)
+        TurnEngine::new(&self.context, &self.cfg, true)
             .unwrap()
             .with_preview_wake_snapshot()
             .run(crate::turn_engine::TurnRequest {
@@ -2194,9 +2200,7 @@ impl Rig {
                     retries_remaining: Some(false),
                 },
             })
-            .await;
-        assert!(out.is_completed(), "{out:?}");
-        texts(&server.await.unwrap()[0])
+            .await
     }
 
     async fn deliver_projection(
@@ -4605,4 +4609,396 @@ fn responses_texts(wire: &Value) -> Vec<String> {
         .iter()
         .filter_map(|message| message["content"].as_str().map(str::to_owned))
         .collect()
+}
+
+#[derive(Clone, Copy)]
+enum GroupChange {
+    Reorder,
+    Rename,
+    Join,
+    Eviction,
+    Correction,
+    Revocation,
+    Rebuild,
+    RebuildCorrection,
+    MaskName,
+    AffinityScore,
+    AffinityPin,
+    PrivateEvidence,
+    SentThenCorrected,
+}
+
+const WAKE_GROUP: &str = "group:401";
+const CARD_SOURCE: &str = "group:402";
+
+impl GroupChange {
+    fn rebuilds(self) -> bool {
+        matches!(self, Self::Rebuild | Self::RebuildCorrection)
+    }
+
+    fn apply(
+        self,
+        root: &std::path::Path,
+        store: &crate::memory::MemoryStore,
+        incoming: impl Fn(u32, u32, &str),
+    ) {
+        match self {
+            Self::MaskName => {
+                std::fs::write(
+                    root.join("config/model-text-blacklist.json"),
+                    r#"{"strip":["Elm 42"]}"#,
+                )
+                .unwrap();
+            }
+            Self::AffinityScore | Self::AffinityPin => {
+                use crate::memory::AffinityAdminAction;
+                incoming(41, 3, "Elm");
+                let action = if matches!(self, Self::AffinityPin) {
+                    AffinityAdminAction::Pin(true)
+                } else {
+                    AffinityAdminAction::Set(75)
+                };
+                store
+                    .admin()
+                    .mutate_affinity("42", WAKE_GROUP, action, Some(0))
+                    .unwrap()
+                    .unwrap();
+            }
+            Self::PrivateEvidence => {
+                // Keep the summary identical. Its new evidence alone hides it from this group.
+                store
+                    .for_reader(CARD_SOURCE)
+                    .save_card_version(&crate::memory::DigestCardWrite {
+                        person_id: "42",
+                        scope: CARD_SOURCE,
+                        summary: "orchard 42",
+                        provenance: "inference",
+                        pending: false,
+                        source_run: None,
+                        evidence: &[crate::memory::CardEvidenceInput {
+                            conversation: OWNER.into(),
+                            scope: "private".into(),
+                            message_seq: Some(1),
+                            quote: "orchard 42".into(),
+                            owner_fact: false,
+                        }],
+                        superseded_evidence_ids: &[],
+                        clear_active: false,
+                    })
+                    .unwrap();
+            }
+            Self::Reorder => incoming(41, 3, "Elm"),
+            Self::Rename => incoming(42, 3, "Ash"),
+            Self::Join => {
+                incoming(43, 3, "Elm");
+                store
+                    .correct_card_line(
+                        "43",
+                        CARD_SOURCE,
+                        Some("orchard 43"),
+                        "new orchard",
+                        Some("owner:console"),
+                    )
+                    .unwrap();
+            }
+            Self::Eviction | Self::Correction | Self::Revocation => {
+                for seq in 3..=15 {
+                    incoming(seq + 40, seq, "Elm");
+                }
+                if matches!(self, Self::Revocation) {
+                    assert!(store
+                        .admin()
+                        .revoke("session", WAKE_GROUP, "session", CARD_SOURCE, "fixture")
+                        .unwrap());
+                }
+            }
+            Self::Rebuild | Self::RebuildCorrection => {
+                incoming(42, 3, "Ash");
+                incoming(41, 4, "Elm");
+            }
+            Self::SentThenCorrected => {
+                confirmed_group_batch(root);
+            }
+        }
+        if matches!(
+            self,
+            Self::Correction | Self::RebuildCorrection | Self::SentThenCorrected
+        ) {
+            store
+                .correct_card_line(
+                    "41",
+                    CARD_SOURCE,
+                    Some("orchard 41"),
+                    "corrected orchard",
+                    Some("owner:console"),
+                )
+                .unwrap();
+        }
+    }
+}
+
+fn confirmed_group_batch(root: &std::path::Path) -> Value {
+    let context = RuntimeContext::from_root(root).unwrap();
+    let (status, outbox) = crate::console::admin_request(
+        &context,
+        "GET",
+        "/api/socialV2/send-outbox?key=group:401",
+        None,
+    );
+    assert_eq!(status, 200);
+    let batches = outbox["batches"].as_array().unwrap();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(batch["total"], 1);
+    assert_eq!(batch["items"][0]["text"], "one reply");
+    assert_eq!(batch["items"][0]["state"], "confirmed");
+    batch["batchId"].clone()
+}
+
+async fn group_wake_after_tool(change: GroupChange) {
+    use crate::turn_engine::{FailureAttribution, TurnDisposition};
+    let mut rig = rig("group-wake-tool", window_40k(), |_| unreachable!()).await;
+    rig.mimic();
+    let console = matches!(change, GroupChange::SentThenCorrected).then(|| {
+        rig.cfg["socialV2"]["send"]["firstGapEnabled"] = json!(false);
+        std::fs::write(rig.root.join("config/config.json"), rig.cfg.to_string()).unwrap();
+        let (port, server) = crate::console::tests::start_bounded_http_fixture(rig.context.clone());
+        rig.context = rig.context.clone().with_console_port(port);
+        server
+    });
+    crate::social_state::ensure_or_rotate(&rig.context, WAKE_GROUP, false).unwrap();
+    let context = rig.context.clone();
+    let cfg = rig.cfg.clone();
+    let incoming = move |id: u32, seq: u32, name: &str| {
+        let message = json!({
+            "messageId": seq.to_string(), "userId": id.to_string(), "sender": format!("{name} {id}"),
+            "text": "tea", "time": seq, "isSelf": false,
+        });
+        crate::social_state::record_reserved2_incoming(
+            &context,
+            &cfg,
+            WAKE_GROUP,
+            &format!("in-{seq}"),
+            message,
+        )
+        .unwrap();
+    };
+    let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    store
+        .admin()
+        .grant(
+            "session",
+            WAKE_GROUP,
+            "session",
+            CARD_SOURCE,
+            "read",
+            "fixture",
+        )
+        .unwrap();
+    for id in 41..=43 {
+        store
+            .correct_card_line(
+                &id.to_string(),
+                CARD_SOURCE,
+                None,
+                &format!("orchard {id}"),
+                Some("owner:console"),
+            )
+            .unwrap();
+    }
+    incoming(41, 1, "Elm");
+    incoming(42, 2, "Elm");
+    let rebuild = change.rebuilds();
+    if rebuild {
+        // The next Wake can start as a delta. This round alone exceeds the
+        // smaller history budget that will apply after its tool call.
+        let seed = serve(rig.model.clone(), vec![answer(&"山".repeat(4_500), 40)]);
+        assert!(rig.run_wake(WAKE_GROUP).await.is_completed());
+        assert!(texts(&seed.await.unwrap()[0])
+            .last()
+            .unwrap()
+            .contains("【简报 revision="));
+    }
+    let assert_card_name = |body: &str, name: &str| {
+        let mut cards = body.lines().filter(|line| line.ends_with("：orchard 42"));
+        let card = cards.next().expect("speaker 42's card");
+        assert!(card.starts_with(&format!("- {name}（")), "{card}");
+        assert!(card.contains("50/100"), "{card}");
+        assert!(cards.next().is_none(), "duplicate card for speaker 42");
+    };
+    let mut followup = None;
+    let first = async {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(8), rig.model.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let messages = texts(&read_body(&mut socket).await);
+        let body = messages.join("\n");
+        assert!(body.find("orchard 42").unwrap() < body.find("orchard 41").unwrap());
+        assert!(!body.contains("orchard 43"));
+        if rebuild {
+            assert_card_name(&body, "Elm 42");
+            let delta = messages.last().unwrap();
+            assert!(delta.contains("【唤醒增量】") && !delta.contains("orchard"));
+            let mut cfg = rig.cfg.clone();
+            cfg["harness"]["historyShare"] = json!(0.1);
+            std::fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
+        } else {
+            assert_card_name(messages.last().unwrap(), "Elm 42");
+        }
+        let root = rig.root.clone();
+        let update = move || change.apply(&root, &store, incoming);
+        if rebuild || matches!(change, GroupChange::MaskName) {
+            // Apply before fitting so the follow-up uses the new budget or masking policy.
+            update();
+        } else {
+            BEFORE_MODEL_SUBMISSION.set(Some(Box::new(update)));
+        }
+        let (tool, call) = if console.is_some() {
+            (
+                "qq_send_message",
+                json!({"key":WAKE_GROUP,"token":"","messages":["one reply"]}),
+            )
+        } else {
+            (
+                "memory_search",
+                json!({"key":WAKE_GROUP,"token":"","query":"weather"}),
+            )
+        };
+        let response = sse(&[
+            json!({"id":"test-wake","object":CHUNK,"model":"fake","choices":[{"index":0,
+                "delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call-test","type":"function",
+                    "function":{"name":tool,"arguments":call.to_string()}}]},"finish_reason":null}]}),
+            json!({"id":"test-wake","object":CHUNK,"model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}),
+        ]);
+        socket.write_all(response.as_bytes()).await.unwrap();
+        followup = Some(serve(rig.model.clone(), vec![answer("[SILENT]", 40)]));
+    };
+    let (out, ()) = tokio::join!(rig.run_wake(WAKE_GROUP), first);
+    let server = followup.expect("first request received");
+    assert_eq!(rig.events("tool_result")[0]["state"], "completed");
+    assert_eq!(
+        rig.events("wake_briefing_confirmed").len(),
+        1 + usize::from(rebuild)
+    );
+    if rebuild {
+        let attempts = rig.events("model_attempt_started");
+        assert_eq!(attempts[1]["omittedRounds"], 0);
+        assert_eq!(attempts[2]["omittedRounds"], 1);
+    }
+    match change {
+        GroupChange::Reorder
+        | GroupChange::Rename
+        | GroupChange::Join
+        | GroupChange::Eviction
+        | GroupChange::Rebuild
+        | GroupChange::AffinityPin => {
+            if let TurnDisposition::Failed {
+                attribution: FailureAttribution::BridgeFailure { message },
+                ..
+            } = &out.disposition
+            {
+                panic!("{message}");
+            }
+            assert!(out.is_completed());
+            let requests = server.await.unwrap();
+            let request = &requests[0];
+            let current = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rposition(|message| message["role"] == "user")
+                .unwrap();
+            let messages = texts(request);
+            let sent = messages.join("\n");
+            assert!(sent.find("orchard 42").unwrap() < sent.find("orchard 41").unwrap());
+            assert_card_name(&messages[current], "Elm 42");
+            if rebuild {
+                assert!(messages[current].contains("【简报 revision="));
+                assert!(!sent.contains("【唤醒增量】"));
+            }
+            assert!(!sent.contains("orchard 43") && !sent.contains("new orchard"));
+            if matches!(change, GroupChange::Rename) {
+                assert_card_name(rig.model_wake(WAKE_GROUP).await.last().unwrap(), "Ash 42");
+            } else if matches!(change, GroupChange::Join) {
+                assert!(rig
+                    .model_wake(WAKE_GROUP)
+                    .await
+                    .join("\n")
+                    .contains("new orchard"));
+            }
+        }
+        GroupChange::Correction
+        | GroupChange::Revocation
+        | GroupChange::RebuildCorrection
+        | GroupChange::MaskName
+        | GroupChange::AffinityScore
+        | GroupChange::PrivateEvidence
+        | GroupChange::SentThenCorrected => {
+            assert!(
+                !server.is_finished(),
+                "a stale group card reached the model"
+            );
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert!(matches!(out.disposition, TurnDisposition::Failed {
+                attribution: FailureAttribution::BridgeFailure { message }, unsubmitted:false, ..
+            } if message.contains(crate::briefing::WAKE_BRIEFING_CHANGED)));
+            assert_eq!(rig.events("model_not_submitted").len(), 1);
+            if let Some(console) = console {
+                console.join().unwrap().unwrap();
+                assert_eq!(rig.events("tool_result").len(), 1);
+                let confirmed = confirmed_group_batch(&rig.root);
+                rig.model_wake(WAKE_GROUP).await;
+                assert_eq!(confirmed_group_batch(&rig.root), confirmed);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mimic_group_wake_continues_across_tool_steps() {
+    group_wake_after_tool(GroupChange::Reorder).await;
+    group_wake_after_tool(GroupChange::Join).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_adopts_a_speaker_rename_only_on_the_next_wake() {
+    group_wake_after_tool(GroupChange::Rename).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_rechecks_cards_even_after_speakers_leave_the_recent_window() {
+    group_wake_after_tool(GroupChange::Eviction).await;
+    group_wake_after_tool(GroupChange::Correction).await;
+    group_wake_after_tool(GroupChange::Revocation).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_rebuilds_a_clipped_delta_with_the_original_speakers_and_current_authority(
+) {
+    group_wake_after_tool(GroupChange::Rebuild).await;
+    group_wake_after_tool(GroupChange::RebuildCorrection).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_rechecks_the_pinned_name_under_current_masking() {
+    group_wake_after_tool(GroupChange::MaskName).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_rechecks_rendered_affinity_but_allows_pinning_the_same_score() {
+    group_wake_after_tool(GroupChange::AffinityPin).await;
+    group_wake_after_tool(GroupChange::AffinityScore).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_withholds_a_card_that_gained_private_evidence() {
+    group_wake_after_tool(GroupChange::PrivateEvidence).await;
+}
+
+#[tokio::test]
+async fn mimic_group_wake_preserves_a_confirmed_send_when_a_later_step_is_refused() {
+    group_wake_after_tool(GroupChange::SentThenCorrected).await;
 }

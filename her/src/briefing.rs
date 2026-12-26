@@ -564,6 +564,7 @@ pub(crate) struct AssembledWake {
     pub history_slot: crate::harness::history::index::Slot,
     pub instruction_spans: Vec<(usize, usize)>,
     pub relationships: Vec<crate::harness::RelationshipSpan>,
+    pub impression_speakers: Vec<(String, String)>,
     /// Exact UTF-8 byte span of the injected Material recall block inside `text`.
     pub material_span: Option<(usize, usize)>,
     pub recalled: Vec<i64>,
@@ -598,6 +599,7 @@ impl AssembledWake {
 }
 
 struct CoreAssembly {
+    impression_speakers: Vec<(String, String)>,
     current: crate::harness::RenderedProjection,
     full_prompt: Option<crate::harness::RenderedProjection>,
     has_snapshot: bool,
@@ -630,6 +632,7 @@ impl CoreAssembly {
             history_slot: self.history_slot,
             instruction_spans: self.current.instruction_spans,
             relationships: self.current.relationships,
+            impression_speakers: self.impression_speakers,
             material_span: self.current.material.span(),
             recalled: self.recall.recalled,
             recall_block: self.recall.recall_block,
@@ -865,7 +868,7 @@ struct WakeSparseSnapshot {
 }
 
 struct InitialWakeMemoryData {
-    impression_groups: Vec<(String, Vec<String>)>,
+    impression_groups: crate::prompt::Impressions,
     shared_history_groups: Vec<(String, Vec<String>)>,
     proactive_target: Option<String>,
     observed_incarnation: Option<String>,
@@ -1476,7 +1479,7 @@ pub(crate) fn build_chatonly_material(
 enum WakeSource<'a> {
     Live,
     MissingPlan(her_memory::RecallPath),
-    Audit(&'a str),
+    Audit(&'a str, Option<&'a [(String, String)]>),
     #[cfg(test)]
     Preview,
     /// The caller supplied a merged model view and needs the original selected rows.
@@ -1561,7 +1564,7 @@ fn assemble_core(
     // deadline still uses real monotonic time.
     let now = recall_cfg.reference_now_ms.unwrap_or_else(crate::prompt::now_ms);
     let top_k = crate::prompt::recall_top_k(cfg);
-    let want_dense = !matches!(source, WakeSource::Audit(_) | WakeSource::MissingPlan(_))
+    let want_dense = !matches!(source, WakeSource::Audit(..) | WakeSource::MissingPlan(_))
         && dense_enabled_for_wake(context, cfg, &recall_cfg).is_some();
 
     let history_view;
@@ -1577,7 +1580,7 @@ fn assemble_core(
         directory: history_collected,
         failure,
     } = match &source {
-        WakeSource::Audit(_) => WakeCues {
+        WakeSource::Audit(..) => WakeCues {
             credentials: Some(crate::harness::store::verbatim::Credentials::load_within(
                 context,
                 clock.history(),
@@ -1634,7 +1637,7 @@ fn assemble_core(
     let fallback_initial = |err: Option<her_memory::RecallPath>, held_now: Vec<i64>| {
         (
             InitialWakeMemoryData {
-                impression_groups: Vec::new(),
+                impression_groups: Default::default(),
                 shared_history_groups: Vec::new(),
                 proactive_target: (reason == "proactiveCheck")
                     .then(|| crate::wake_sm::proactive_target_label_with_store(conv, key, None))
@@ -1677,7 +1680,12 @@ fn assemble_core(
                         crate::prompt::impression_groups_with_store(
                             cfg,
                             Some(store),
-                            conv,
+                            match &source {
+                                WakeSource::Audit(_, Some(speakers)) => {
+                                    crate::prompt::ImpressionSource::Selected(speakers)
+                                }
+                                _ => crate::prompt::ImpressionSource::Recent(conv),
+                            },
                             key,
                             cfg,
                             now,
@@ -1695,7 +1703,7 @@ fn assemble_core(
                     })?;
                     (cards, events)
                 }
-                None => (Vec::new(), Vec::new()),
+                None => (Default::default(), Vec::new()),
             };
             let proactive_target = if reason == "proactiveCheck" {
                 run_bounded_sql(store.conn(), wake_deadline, || {
@@ -1742,7 +1750,7 @@ fn assemble_core(
             delivery.held.clone(),
         ),
     };
-    if initial_data.recall_error.is_some() && !matches!(source, WakeSource::Audit(_)) {
+    if initial_data.recall_error.is_some() && !matches!(source, WakeSource::Audit(..)) {
         if let Some(shadow) = &context.shadow {
             shadow.failed_read(stage);
         }
@@ -1770,7 +1778,7 @@ fn assemble_core(
             Section::groups(
                 "impressions",
                 Some(Layer::Relationship),
-                impression_groups,
+                impression_groups.groups,
             ),
             Section::groups(
                 "shared_history",
@@ -1902,7 +1910,7 @@ fn assemble_core(
     let current_header = header(full);
     let full_header = (!include_token && !full).then(|| header(true));
     // Fit both variants before fetching the mandatory snapshot.
-    let wake_recall = if let WakeSource::Audit(material) = &source {
+    let wake_recall = if let WakeSource::Audit(material, _) = &source {
         // Reconstruct the original owned slot. Delivery revalidates the original
         // selection against this capacity. No fresh query, telemetry or hit claim.
         WakeRecallOutcome {
@@ -1976,6 +1984,7 @@ fn assemble_core(
         .offered
         .saturating_sub(wake_recall.recalled.len());
     Ok(CoreAssembly {
+        impression_speakers: impression_groups.speakers,
         current,
         full_prompt,
         has_snapshot: false,
@@ -2548,6 +2557,7 @@ pub(crate) fn reassemble_full_for_audit(
     record: &mut Value,
     memory_store: Option<&crate::harness::TurnMemoryStore>,
     material: &str,
+    impression_speakers: Option<&[(String, String)]>,
 ) -> Result<AssembledWake, BriefingError> {
     let clock = WakeClock::new(Instant::now());
     let context = &context.without_read_retries();
@@ -2581,7 +2591,7 @@ pub(crate) fn reassemble_full_for_audit(
         false,
         true,
         memory_store,
-        WakeSource::Audit(material),
+        WakeSource::Audit(material, impression_speakers),
         clock,
     ) {
         Ok(out) => out,

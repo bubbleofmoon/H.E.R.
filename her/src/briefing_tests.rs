@@ -2163,6 +2163,7 @@ fn w2_audit_rebuild_never_starts_a_second_query() {
         &mut record,
         None,
         "",
+        Some(&first.impression_speakers),
     )
     .unwrap();
     assert_eq!(
