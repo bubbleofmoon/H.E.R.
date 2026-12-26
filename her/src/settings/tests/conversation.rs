@@ -79,6 +79,27 @@ fn automatic_visual_input_defaults_on_and_tracks_live_permissions() {
 }
 
 #[test]
+fn automatic_visual_input_excludes_subscription_hosts() {
+    let (root, _) = settings_fixture("visual subscription hosts");
+    std::fs::write(root.0.join("config/harness-api-key"), "local-fixture-credential").unwrap();
+    write_config(&root, |cfg| cfg["harness"] = json!({"model":"qwen4-max"}));
+    for (host, expected) in [
+        ("dashscope.aliyuncs.com", "enabled"),
+        ("token-plan.cn-beijing.maas.aliyuncs.com", "ineligibleRoute"),
+        ("tokenplan.example.test", "ineligibleRoute"),
+        ("coding-intl.dashscope.aliyuncs.com", "ineligibleRoute"),
+        ("llm-fixture.cn-beijing.maas.aliyuncs.com", "enabled"),
+    ] {
+        // The file credential is bound to the default endpoint.
+        let deps = json!({"model":format!("https://{host}/v1"),"onebot":"http://127.0.0.1:49103"});
+        std::fs::write(root.0.join("dependencies.json"), deps.to_string()).unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let row = conversation_entry(&context, OWNER_CHAT).unwrap();
+        assert_eq!(row["automaticVisualInputStatus"], expected, "{host}");
+    }
+}
+
+#[test]
 fn conversation_revision_two_editors_have_one_winner_and_one_audit() {
     let (root, context) = settings_fixture("two scoped editors");
     let setting = "conversation.voiceTts";

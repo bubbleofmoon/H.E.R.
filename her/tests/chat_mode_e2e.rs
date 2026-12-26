@@ -1288,7 +1288,11 @@ fn automatic_visual_input_refuses_gateway_thumbnails_even_with_inline_bytes() {
         ],
     ));
     let prompt = rig.wait_prompts(1).remove(0);
-    assert_eq!(prompt.images.len(), 1, "gateway thumbnail reached the model");
+    assert_eq!(
+        prompt.images.len(),
+        1,
+        "gateway thumbnail reached the model"
+    );
     assert_eq!(prompt.images[0], expected);
     assert!(prompt.text.contains("inspect full size") && prompt.text.contains("不可用"));
 }
