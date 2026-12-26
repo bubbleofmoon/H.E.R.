@@ -311,6 +311,19 @@ fn automatic_visual_input_does_not_spend_a_slot_on_an_impossible_source() {
     );
 }
 
+fn seed_mention_wake(rig: &Rig) {
+    fs::write(
+        rig.root.join("data/social-v2.json"),
+        json!({"conversations":{(GROUP_KEY):{
+            "agentToken":"wake-fixture-token","bootstrapSent":true,"lastUnreadSeq":0,
+            "unread":[],"recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,
+                "confirmedAt":1,"triggers":{"atMention":true,"question":false,"probability":0.0}}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn automatic_visual_wake_attaches_originals_to_exact_live_unread_rows() {
     let mut rig = Rig::new(
@@ -324,6 +337,8 @@ fn automatic_visual_wake_attaches_originals_to_exact_live_unread_rows() {
             ..Default::default()
         },
     );
+    // Only the video mention may wake the group. A bootstrap on the photo races the video.
+    seed_mention_wake(&rig);
     let fake = install_t249_fake_curl(&rig.root);
     let png = synthetic_still(image::ImageFormat::Png, 47);
     let bytes = png.clone();
@@ -332,20 +347,21 @@ fn automatic_visual_wake_attaches_originals_to_exact_live_unread_rows() {
             .then(|| json!({"status":"ok","retcode":0,"data":{"base64":bytes}}))
     }));
     start_t249_candidate(&mut rig, &fake);
-    let directed = || json!({"type":"at","data":{"qq":SELF_ID.to_string()}});
     let first = group_event(
         19533,
         1001,
         "tester",
         "",
         vec![
-            directed(),
             text_seg("inspect screen"),
             json!({"type":"image","data":{"file":"screen.png"}}),
         ],
     );
     rig.push(first.clone());
     rig.push(first);
+    assert!(wait_for(LONG, || hf129_decisions(&rig)
+        .first()
+        .is_some_and(|row| row["shouldWake"] == false)));
     let video = movie(3000);
     let mut other = group_event(
         19534,
@@ -353,7 +369,7 @@ fn automatic_visual_wake_attaches_originals_to_exact_live_unread_rows() {
         "tester",
         "",
         vec![
-            directed(),
+            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
             text_seg("inspect motion"),
             clip(&rig, 1, &video),
         ],
@@ -378,9 +394,12 @@ fn automatic_visual_wake_attaches_originals_to_exact_live_unread_rows() {
     let parts = requests[0]["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_array()
         .unwrap();
-    assert!(parts[1]["text"].as_str().unwrap().contains("seq=1"));
+    assert_eq!(parts.len(), 5);
+    assert_eq!(parts[1]["text"], "[seq=1 图片1]");
     assert_eq!(parts[2]["type"], "image_url");
-    assert!(parts[3]["text"].as_str().unwrap().contains("seq=2"));
+    assert_eq!(parts[2]["image_url"]["url"], prompt.images[0]);
+    assert_eq!(parts[3]["text"], "[seq=2 视频1]");
+    assert_eq!(parts[4]["type"], "video_url");
     assert!(
         parts[4]["video_url"]["url"] == format!("data:video/mp4;base64,{}", STANDARD.encode(video))
     );
@@ -405,16 +424,7 @@ fn automatic_visual_wake_scopes_receipts_to_one_live_filtered_read() {
             ..Default::default()
         },
     );
-    fs::write(
-        rig.root.join("data/social-v2.json"),
-        json!({"conversations":{(GROUP_KEY):{
-            "agentToken":"wake-fixture-token","bootstrapSent":true,"lastUnreadSeq":0,
-            "unread":[],"recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,
-                "confirmedAt":1,"triggers":{"atMention":true,"question":false,"probability":0.0}}
-        }}})
-        .to_string(),
-    )
-    .unwrap();
+    seed_mention_wake(&rig);
     let photo = |id, text: &str| {
         group_event(
             id,
