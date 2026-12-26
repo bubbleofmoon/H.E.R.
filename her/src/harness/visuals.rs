@@ -207,6 +207,40 @@ impl Wake {
         visible
     }
 
+    // Project the same oldest-first removals as trim. The previous URI must
+    // stay reserved until its echo proof has its own space.
+    fn can_release(
+        &self,
+        mut available: usize,
+        mut excess: usize,
+        wire: usize,
+        selected: &[usize],
+    ) -> bool {
+        let mut archive = self.retired.remaining(self.batch.body_limit());
+        let mut keep = selected.iter().rev().copied().peekable();
+        for (i, item) in self.batch.items.iter().enumerate() {
+            if excess == 0 && available >= wire {
+                return true;
+            }
+            if keep.next_if_eq(&i).is_some() {
+                continue;
+            }
+            if item.submitted() {
+                let Some(cost) = super::visual_echo::Retired::cost(&item.uri) else {
+                    continue;
+                };
+                if cost > archive || cost > available {
+                    continue;
+                }
+                archive -= cost;
+                available -= cost;
+            }
+            available += item.uri.len();
+            excess = excess.saturating_sub(item.uri.len());
+        }
+        excess == 0 && available >= wire
+    }
+
     /// The previous delivery and the new candidates can overlap only while
     /// preparing a step. Prefer the actual fitting items. If a submitted
     /// source cannot be archived, decline new data before losing echo proof.
@@ -218,32 +252,35 @@ impl Wake {
         preserve: bool,
     ) {
         let limit = self.batch.body_limit();
-        let mut excess = self
+        let retained = self
             .batch
             .items
             .iter()
             .map(|item| item.uri.len())
-            .sum::<usize>()
-            .saturating_sub(limit);
-        if excess == 0 {
+            .sum::<usize>();
+        let mut excess = retained.saturating_sub(limit);
+        if excess == 0 && retained <= crate::media::visual::available_encoded() {
             return;
         }
         let keep = draft(
             base,
             destination,
-            destination.capacity,
+            Stage::Trim { wake: self, excess },
             Some(&self.batch),
             view,
-            Some(self),
             preserve,
         )
         .map(|draft| draft.selected)
         .unwrap_or_default();
+        let wire = keep
+            .iter()
+            .map(|&i| self.batch.items[i].uri.len())
+            .sum::<usize>();
         let mut index = 0;
         self.batch.items.retain(|item| {
             let selected = keep.contains(&index);
             index += 1;
-            if excess == 0
+            if (excess == 0 && wire <= crate::media::visual::available_encoded())
                 || selected
                 || (item.submitted() && !self.retired.remember(&item.uri, limit))
             {
@@ -597,15 +634,30 @@ fn omitted(batch: &Batch, selected: &[usize]) -> String {
     format!("（附件{}{OMITTED_REASON}）", ranges.join("、"))
 }
 
+#[derive(Clone, Copy)]
+enum Stage<'a> {
+    Trim {
+        wake: &'a Wake,
+        excess: usize,
+    },
+    Submit {
+        wake: Option<&'a Wake>,
+        capacity: u64,
+    },
+}
+
 fn draft(
     base: &Request,
     destination: &Destination<'_>,
-    capacity: u64,
+    stage: Stage<'_>,
     batch: Option<&Batch>,
     view: &Value,
-    wake: Option<&Wake>,
     preserve_base: bool,
 ) -> Option<Draft> {
+    let (wake, capacity) = match stage {
+        Stage::Trim { wake, .. } => (Some(wake), destination.capacity),
+        Stage::Submit { wake, capacity } => (wake, capacity),
+    };
     let visible = if let Some(wake) = wake {
         batch?;
         let slots = wake.visible(base);
@@ -654,7 +706,8 @@ fn draft(
     let mut added = Cost::default();
     // The headroom is only a fitting hint. Hold a reservation for exactly
     // the selected wire copies before materializing any of them.
-    let mut available = crate::media::visual::available_encoded();
+    let available = crate::media::visual::available_encoded();
+    let mut wire = 0;
     let mut groups = BTreeSet::new();
     let mut selected = Vec::new();
     let mut parts = Vec::new();
@@ -675,9 +728,6 @@ fn draft(
     for (i, item) in items.iter().enumerate().rev() {
         if batch.is_some_and(|b| selected.len() >= b.permission.count) {
             break;
-        }
-        if item.uri.len() > available {
-            continue;
         }
         let mut next = added;
         let name = match item.kind {
@@ -719,10 +769,21 @@ fn draft(
             .kind
             .tokens(item.width, item.height, &destination.route.model);
         if fits(&cost, next) {
+            selected.push(i);
+            let bytes = wire + item.uri.len();
+            let fits_wire = match stage {
+                Stage::Trim { wake, excess } => {
+                    wake.can_release(available, excess, bytes, &selected)
+                }
+                Stage::Submit { .. } => bytes <= available,
+            };
+            if !fits_wire {
+                selected.pop();
+                continue;
+            }
             added = next;
             groups.insert(after);
-            available -= item.uri.len();
-            selected.push(i);
+            wire = bytes;
             parts.push((after, caption));
         }
     }
@@ -755,7 +816,10 @@ fn draft(
         let detail = if missing.is_empty() {
             batch.map(|b| label(&omitted(b, &selected)))
         } else {
-            Some(label(&format!("（{}{OMITTED_REASON}）", missing.join("、"))))
+            Some(label(&format!(
+                "（{}{OMITTED_REASON}）",
+                missing.join("、")
+            )))
         };
         for candidate in detail
             .into_iter()
@@ -803,10 +867,9 @@ pub(super) fn fit(
     } = draft(
         base,
         destination,
-        capacity,
+        Stage::Submit { wake, capacity },
         batch,
         view,
-        wake,
         preserve_base,
     )?;
     let items = batch.map_or(&[][..], |b| b.items.as_slice());

@@ -955,6 +955,8 @@ enum GroupRead {
     CancelUrgent,
     Correct,
     Pressure,
+    Reclaim,
+    TooLarge,
     DisableInline,
     LaterMask,
 }
@@ -979,13 +981,19 @@ async fn visual_read_displaces_an_earlier_original_but_rejects_its_wrapped_echo(
     group_read(GroupRead::Pressure).await;
 }
 
-fn large_screen(mut seed: u32) -> String {
+#[tokio::test(flavor = "current_thread")]
+async fn visual_read_reclaims_only_the_space_left_after_protecting_prior_echoes() {
+    group_read(GroupRead::TooLarge).await;
+    group_read(GroupRead::Reclaim).await;
+}
+
+fn large_screen(mut seed: u32, width: u32, height: u32) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use image::{
         codecs::png::{CompressionType, FilterType, PngEncoder},
         ImageEncoder,
     };
-    let mut pixels = vec![0u8; 1600 * 1400 * 3];
+    let mut pixels = vec![0u8; (width * height * 3) as usize];
     for bytes in pixels.as_chunks_mut::<4>().0 {
         seed ^= seed << 13;
         seed ^= seed >> 17;
@@ -994,25 +1002,43 @@ fn large_screen(mut seed: u32) -> String {
     }
     let mut png = Vec::new();
     PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
-        .write_image(&pixels, 1600, 1400, image::ExtendedColorType::Rgb8)
+        .write_image(&pixels, width, height, image::ExtendedColorType::Rgb8)
         .unwrap();
-    let uri = format!("data:image/png;base64,{}", STANDARD.encode(png));
-    assert!((8 * 1024 * 1024..9 * 1024 * 1024).contains(&uri.len()));
-    uri
+    format!("data:image/png;base64,{}", STANDARD.encode(png))
 }
 
 async fn group_read(case: GroupRead) {
     let during_admission = case == GroupRead::Correct;
-    let pressure = case == GroupRead::Pressure;
-    // The remaining memory admits a wire copy, an original and one newer
-    // candidate. A completed model request must release its own wire space.
-    let _concurrent = pressure.then(|| crate::media::visual::fixture_load(226));
-    let old = pressure.then(|| large_screen(42));
-    let new = if pressure {
-        large_screen(41)
-    } else {
-        visual_png()
+    const MIB: usize = 1024 * 1024;
+    let (load, old, new) = match case {
+        GroupRead::Pressure => {
+            let old = large_screen(42, 1600, 1400);
+            let new = large_screen(41, 1600, 1400);
+            assert!([&old, &new]
+                .iter()
+                .all(|s| (8 * MIB..9 * MIB).contains(&s.len())));
+            (226, Some(old), new)
+        }
+        GroupRead::Reclaim | GroupRead::TooLarge => {
+            let old = large_screen(42, 1024, 1024);
+            let new = large_screen(41, 1536, 2200);
+            // Both originals fit in memory but exceed the body limit. Two
+            // large copies fit in 26 MiB only without the old block hashes.
+            assert!(old.len() + new.len() > 16 * MIB);
+            assert!(old.len() + 2 * new.len() > 29 * MIB);
+            assert!(2 * new.len() < 26 * MIB);
+            let hashes = old.split_once(',').unwrap().1.len() / 64 * 8;
+            assert!(2 * new.len() + hashes > 26 * MIB);
+            (
+                if case == GroupRead::Reclaim { 227 } else { 230 },
+                Some(old),
+                new,
+            )
+        }
+        _ => (0, None, visual_png()),
     };
+    let pressure = old.is_some();
+    let _concurrent = pressure.then(|| crate::media::visual::fixture_load(load));
     let original = |name: &str| {
         if name == "first.png" {
             old.clone().unwrap()
@@ -1380,18 +1406,23 @@ async fn group_read(case: GroupRead) {
         );
         return;
     }
-    if pressure {
-        assert!(
-            request.as_ref().unwrap().to_string().contains(&new),
-            "lost newer original under retention pressure"
-        );
-        assert!(
-            !out.is_completed(),
-            "echo of displaced original was accepted"
-        );
+    if let Some(old) = &old {
+        let wire = request.as_ref().unwrap().to_string();
+        if case == GroupRead::TooLarge {
+            assert!(
+                wire.contains(old) && !wire.contains(&new),
+                "lost fitting older original"
+            );
+        } else {
+            assert!(
+                wire.contains(&new),
+                "lost newer original under retention pressure"
+            );
+        }
+        assert!(!out.is_completed(), "echo of earlier original was accepted");
         assert!(!json!(events)
             .to_string()
-            .contains(&old.as_ref().unwrap().split_once(',').unwrap().1[128..156]));
+            .contains(&old.split_once(',').unwrap().1[128..156]));
     } else {
         assert!(out.is_completed(), "{out:?}");
     }
@@ -1430,6 +1461,10 @@ async fn group_read(case: GroupRead) {
         "independent read lost its visual block"
     );
     let media = &messages[read + 2]["content"];
+    if case == GroupRead::TooLarge {
+        assert!(media[0]["text"].as_str().unwrap().contains("seq=3 附件2"));
+        return;
+    }
     assert_eq!(media[0]["text"], "[seq=3 图片2]");
     assert!(
         media[1]["image_url"]["url"] == new,
