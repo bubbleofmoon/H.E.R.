@@ -149,7 +149,7 @@ fn png(bytes: &[u8]) -> Option<(u32, u32)> {
 
 // Entropy-coded scan data escapes literal FF and may include restart markers.
 // Walk to the actual EOI so concatenated stills cannot pass as one photo.
-fn jpeg(mut bytes: &[u8]) -> Option<(u32, u32)> {
+pub(super) fn jpeg(mut bytes: &[u8]) -> Option<(u32, u32)> {
     take(&mut bytes, 2)?;
     let mut size = None;
     let mut scan = false;

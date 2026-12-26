@@ -8,6 +8,7 @@ use std::time::Instant;
 
 mod incoming;
 mod still;
+mod video;
 pub(crate) mod visual;
 pub(crate) use incoming::model_parts;
 

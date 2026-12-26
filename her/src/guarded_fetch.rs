@@ -1279,7 +1279,10 @@ pub(crate) fn fetch_bytes_with_clock(
             None => return Err(format_attempts_error(last_error, &host, attempts)),
         };
 
-        if !(200..300).contains(&status) {
+        // Public media requests never issue Range. A partial reply cannot prove a whole file.
+        if !(200..300).contains(&status)
+            || (status == 206 && options.policy == FetchPolicy::PublicHttpOrHttps)
+        {
             return Err(format!("抓取失败：HTTP {status}"));
         }
         if body.len() > options.max_bytes {
@@ -1608,6 +1611,23 @@ mod tests {
             pass_max_filesize: true,
             accept: None,
             allow_loopback_pin_for_test: false,
+        }
+    }
+
+    #[test]
+    fn guarded_fetch_refuses_unsolicited_partial_media() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let bytes = STANDARD.decode(include_str!("../tests/fixtures/visual/sample.mp4.b64").trim()).unwrap();
+        let opts = public_options(bytes.len(), 0, Duration::from_secs(5));
+        for status in [200, 206] {
+            let response = ScriptedTransfer {
+                status,
+                location: None,
+                body: bytes.clone(),
+                fail_timeout: false,
+            };
+            let got = fetch_bytes_with("https://public.test/video", &opts, &ScriptedResolver, &response);
+            assert_eq!(got.is_ok(), status == 200, "HTTP {status}");
         }
     }
 

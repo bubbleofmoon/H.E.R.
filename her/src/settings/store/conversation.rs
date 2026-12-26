@@ -671,6 +671,7 @@ pub(crate) struct VisualPermission {
     pub(crate) credential: [u8; 32],
     pub(crate) bytes: Option<usize>,
     pub(crate) pixels: u64,
+    pub(crate) input_capacity: u64,
     pub(crate) count: usize,
 }
 
@@ -734,7 +735,10 @@ fn visual_policy(
         credential: Sha256::digest(credential.as_bytes()).into(),
         bytes: explicit(&MEDIA_BYTES),
         pixels: MEDIA_PIXELS.integer(document) as u64,
-        count: explicit(&MEDIA_COUNT).unwrap_or(250),
+        input_capacity: crate::harness::budget::input_capacity(
+            crate::harness::budget::window(document, &primary.id), primary, primary.max_output_tokens,
+        ),
+        count: explicit(&MEDIA_COUNT).unwrap_or(crate::media::visual::MAX_IMAGES + crate::media::visual::MAX_VIDEOS),
     }))
 }
 

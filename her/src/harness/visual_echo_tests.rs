@@ -166,98 +166,107 @@ async fn visual_echo_refuses_the_whole_response_before_storage_send_or_failover(
 
 #[tokio::test(flavor = "current_thread")]
 async fn visual_echo_on_a_smaller_retry_stays_refused_without_replaying_the_send() {
-    let uri = visual_png();
-    let length = |code, param: &str| {
-        let body = json!({"error":{"code":"input_too_long","param":param,"message":"too long"}})
-            .to_string();
-        format!("HTTP/1.1 {code} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-    };
-    let rejected = status_with_code(400, "", Some("context_length_exceeded"));
-    for (case, failure, retry, expected) in [
-        (
-            "bare",
-            "HTTP/1.1 413 Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-            None,
-            "backend",
-        ),
-        ("output", length(413, "max_tokens"), None, "backend"),
-        (
-            "success",
-            length(413, "messages"),
-            Some(text("smaller")),
-            "success",
-        ),
-        ("repeat", rejected.clone(), Some(rejected), "input-length"),
-        ("echo", length(422, "input"), Some(text(&uri)), "refusal"),
-    ] {
-        let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
-        let rig = rig(
-            "visual-retry",
-            json!({"model":"qwen4-max"}),
-            Some(console.local_addr().unwrap().port()),
-        )
-        .await;
-        let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
-        let receiver = serve(console.clone(), vec![ok.into()]);
-        let server = serve(rig.model.clone(), vec![send_call("once"), failure]);
-        let mut turn = admit_visual(&rig, &uri);
-        let bodies = server.await.unwrap();
-        assert_eq!(receiver.await.unwrap()[0]["message"], "once");
-        assert!(turn.sent_tool_reply());
-        assert!(bodies.iter().all(|b| b.to_string().contains(&uri)));
-        let previous = &bodies[1];
-        let mut sizes = vec![bodies[0].to_string().len(), previous.to_string().len()];
-        if let Some(answer) = retry {
-            let mut socket = tokio::select! {
-                connection = rig.model.accept() => connection.unwrap().0,
-                _ = ended(&mut turn) => panic!("{case}: no smaller retry"),
+    for uri in [visual_png(), visual_video()] {
+        let length = |code, param: &str| {
+            let body =
+                json!({"error":{"code":"input_too_long","param":param,"message":"too long"}})
+                    .to_string();
+            format!("HTTP/1.1 {code} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        };
+        let rejected = status_with_code(400, "", Some("context_length_exceeded"));
+        for (case, failure, retry, expected) in [
+            (
+                "bare",
+                "HTTP/1.1 413 Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                None,
+                "backend",
+            ),
+            ("output", length(413, "max_tokens"), None, "backend"),
+            (
+                "success",
+                length(413, "messages"),
+                Some(text("smaller")),
+                "success",
+            ),
+            ("repeat", rejected.clone(), Some(rejected), "input-length"),
+            ("echo", length(422, "input"), Some(text(&uri)), "refusal"),
+        ] {
+            let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let rig = rig(
+                "visual-retry",
+                json!({"model":"qwen4-max"}),
+                Some(console.local_addr().unwrap().port()),
+            )
+            .await;
+            let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            let receiver = serve(console.clone(), vec![ok.into()]);
+            let server = serve(rig.model.clone(), vec![send_call("once"), failure]);
+            let mut turn = admit_visual(&rig, &uri);
+            let bodies = server.await.unwrap();
+            assert_eq!(receiver.await.unwrap()[0]["message"], "once");
+            assert!(turn.sent_tool_reply());
+            let field = if uri.starts_with("data:video/") {
+                "video_url"
+            } else {
+                "image_url"
+            };
+            assert!(bodies
+                .iter()
+                .all(|b| b.to_string().contains(&uri) && b.to_string().contains(field)));
+            let previous = &bodies[1];
+            let mut sizes = vec![bodies[0].to_string().len(), previous.to_string().len()];
+            if let Some(answer) = retry {
+                let mut socket = tokio::select! {
+                    connection = rig.model.accept() => connection.unwrap().0,
+                    _ = ended(&mut turn) => panic!("{case}: no smaller retry"),
+                    _ = console.accept() => panic!("{case}: repeated the send"),
+                };
+                let next = read_body(&mut socket).await;
+                let encoded = next.to_string();
+                sizes.push(encoded.len());
+                assert!(sizes[2] < sizes[1]);
+                assert!(!encoded.contains("data:image/") && !encoded.contains("data:video/"));
+                assert!(encoded.contains("describe this"));
+                assert_eq!(next["model"], "qwen4-max");
+                assert_eq!(next["tools"], previous["tools"]);
+                assert_eq!(next["max_tokens"], previous["max_tokens"]);
+                let messages = next["messages"].as_array().unwrap();
+                assert_eq!(messages.last().unwrap()["tool_call_id"], "once");
+                assert_eq!(messages[messages.len() - 2]["tool_calls"][0]["id"], "once");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            let result = tokio::select! {
+                result = ended(&mut turn) => result,
+                _ = rig.model.accept() => panic!("{case}: unexpected resubmission"),
                 _ = console.accept() => panic!("{case}: repeated the send"),
             };
-            let next = read_body(&mut socket).await;
-            let encoded = next.to_string();
-            sizes.push(encoded.len());
-            assert!(sizes[2] < sizes[1]);
-            assert!(!encoded.contains("data:image/"));
-            assert!(encoded.contains("describe this"));
-            assert_eq!(next["model"], "qwen4-max");
-            assert_eq!(next["tools"], previous["tools"]);
-            assert_eq!(next["max_tokens"], previous["max_tokens"]);
-            let messages = next["messages"].as_array().unwrap();
-            assert_eq!(messages.last().unwrap()["tool_call_id"], "once");
-            assert_eq!(messages[messages.len() - 2]["tool_calls"][0]["id"], "once");
-            socket.write_all(answer.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-        }
-        let result = tokio::select! {
-            result = ended(&mut turn) => result,
-            _ = rig.model.accept() => panic!("{case}: unexpected resubmission"),
-            _ = console.accept() => panic!("{case}: repeated the send"),
-        };
-        let events = visual_events(&rig);
-        let starts: Vec<_> = events
-            .iter()
-            .filter(|e| e["kind"] == "model_attempt_started")
-            .map(|e| &e["payload"])
-            .collect();
-        assert_eq!(starts.len(), sizes.len());
-        for (start, bytes) in starts.iter().zip(&sizes) {
-            assert_eq!(start["requestBytes"], *bytes);
-        }
-        if starts.len() == 3 {
-            assert!(
-                starts[2]["estimatedInputTokens"].as_u64().unwrap()
-                    < starts[1]["estimatedInputTokens"].as_u64().unwrap()
-            );
-        }
-        assert_eq!(events.last().unwrap()["payload"]["toolCalls"], 1);
-        if expected == "success" {
-            assert_eq!(result.unwrap(), "smaller");
-        } else {
-            assert!(
-                result.is_err(),
-                "{case}: untrusted visual response accepted"
-            );
-            assert_eq!(class(&result.unwrap_err()), expected, "{case}");
+            let events = visual_events(&rig);
+            let starts: Vec<_> = events
+                .iter()
+                .filter(|e| e["kind"] == "model_attempt_started")
+                .map(|e| &e["payload"])
+                .collect();
+            assert_eq!(starts.len(), sizes.len());
+            for (start, bytes) in starts.iter().zip(&sizes) {
+                assert_eq!(start["requestBytes"], *bytes);
+            }
+            if starts.len() == 3 {
+                assert!(
+                    starts[2]["estimatedInputTokens"].as_u64().unwrap()
+                        < starts[1]["estimatedInputTokens"].as_u64().unwrap()
+                );
+            }
+            assert_eq!(events.last().unwrap()["payload"]["toolCalls"], 1);
+            if expected == "success" {
+                assert_eq!(result.unwrap(), "smaller");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "{case}: untrusted visual response accepted"
+                );
+                assert_eq!(class(&result.unwrap_err()), expected, "{case}");
+            }
         }
     }
 }

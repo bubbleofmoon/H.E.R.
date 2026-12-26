@@ -1,6 +1,6 @@
-//! Fit originals on a separate delivery copy. No probe encodes or copies an image.
+//! Fit originals on a separate delivery copy. No probe encodes or copies an attachment.
 use super::budget::{Destination, Request, Size, IMAGE_TOKENS};
-use crate::media::visual::{Batch, Image, MAX_URI};
+use crate::media::visual::{Batch, Kind, MAX_IMAGES, MAX_URI, MAX_VIDEOS};
 use serde_json::{json, Value};
 
 pub(super) struct Wire {
@@ -18,6 +18,7 @@ struct Cost {
     other: usize,
     pixels: u64,
     images: usize,
+    videos: usize,
     oversized: usize,
 }
 
@@ -34,11 +35,18 @@ impl Cost {
 
     fn history(&mut self, message: &Value) {
         for part in message["content"].as_array().into_iter().flatten() {
-            if let Some(url) = part.pointer("/image_url/url").and_then(Value::as_str) {
+            if part["type"] != "image_url" {
+                continue;
+            }
+            if let Some((len, ascii, other)) = part
+                .pointer("/image_url/url")
+                .and_then(super::budget::url_counts)
+            {
                 self.images += 1;
                 self.pixels += IMAGE_TOKENS;
-                self.ascii -= url.len();
-                self.oversized += usize::from(url.len() > MAX_URI);
+                self.ascii -= ascii;
+                self.other -= other;
+                self.oversized += usize::from(len > MAX_URI);
             }
         }
     }
@@ -72,17 +80,34 @@ impl Cost {
     }
 }
 
-fn image_tokens(image: &Image, model: &str) -> u64 {
-    let (min, max) = if model == "qwen4-max" {
-        (65_536, 16_777_216)
-    } else {
-        (4_096, 2_621_440)
-    };
-    let (width, height) = (u64::from(image.width), u64::from(image.height));
-    let pixels = width * height;
-    let scale = (pixels.clamp(min, max) as f64 / pixels as f64).sqrt();
-    let tiles = |n: u64| (n as f64 * scale / 32.0).ceil() as u64;
-    tiles(width) * tiles(height) + 2
+fn media_part(kind: Kind, uri: &str) -> Value {
+    match kind {
+        Kind::Image => json!({"type":"image_url","image_url":{"url":uri}}),
+        Kind::Video { .. } => json!({"type":"video_url","video_url":{"url":uri},"fps":2}),
+    }
+}
+
+// Numbering matches the original message even when a run of siblings is
+// unavailable. Range compression bounds the notice by retained item count.
+fn omitted(batch: &Batch, selected: &[usize]) -> String {
+    let mut ranges = Vec::new();
+    let mut first = 1;
+    for index in selected
+        .iter()
+        .rev()
+        .map(|&i| batch.items[i].index)
+        .chain([batch.total + 1])
+    {
+        if first < index {
+            ranges.push(if first + 1 == index {
+                first.to_string()
+            } else {
+                format!("{first}-{}", index - 1)
+            });
+        }
+        first = index + 1;
+    }
+    format!("（附件{}不可用或超出请求限制）", ranges.join("、"))
 }
 
 pub(super) fn fit(
@@ -118,12 +143,12 @@ pub(super) fn fit(
     let fits = |base: &Cost, added: Cost| {
         let size = base.size(added, 0);
         base.oversized == 0
-            && base.images + added.images <= 250
+            && base.images + added.images <= MAX_IMAGES
+            && added.videos <= MAX_VIDEOS
             && size.bytes <= max_bytes
             && destination.check(size, capacity).is_ok()
     };
     let label = |text: &str| json!({"type":"text","text":crate::model_view::strip_from_model_text(text, view)});
-    let image_part = |uri: &str| json!({"type":"image_url","image_url":{"url":uri}});
     let input = &messages[user]["content"];
     let mut added = Cost::default();
     if input.is_string() {
@@ -135,40 +160,60 @@ pub(super) fn fit(
     }
     let mut selected = Vec::new();
     let mut parts = Vec::new();
-    let images = batch.map_or(&[][..], |batch| batch.images.as_slice());
-    for (i, image) in images.iter().enumerate().rev() {
-        if image.uri.len() > MAX_URI {
-            continue;
-        }
+    let items = batch.map_or(&[][..], |batch| batch.items.as_slice());
+    for (i, item) in items.iter().enumerate().rev() {
         let mut next = added;
-        let caption = label(&format!("[图片{}]", image.index));
+        let name = match item.kind {
+            Kind::Image if item.uri.len() <= MAX_URI => {
+                next.images += 1;
+                "图片"
+            }
+            Kind::Video { .. }
+                if item
+                    .uri
+                    .split_once(',')
+                    .is_some_and(|(_, data)| data.len() < 10_000_000) =>
+            {
+                next.videos += 1;
+                "视频"
+            }
+            _ => continue,
+        };
+        let caption = label(&format!("[{name}{}]", item.index));
         next.append(&caption);
-        next.append(&image_part(""));
-        next.bytes += image.uri.len();
-        next.pixels += image_tokens(image, &destination.route.model);
-        next.images += 1;
+        next.append(&media_part(item.kind, ""));
+        next.bytes += item.uri.len();
+        next.pixels += item
+            .kind
+            .tokens(item.width, item.height, &destination.route.model);
         if fits(&cost, next) {
             added = next;
             selected.push(i);
             parts.push(caption);
         }
     }
-    let omit = label("（部分图片或视频不可用）");
-    let mut notice = false;
+    let mut notice = None;
     let dropped = if selected.is_empty() {
         0
     } else {
         suffixes.iter().position(|s| fits(s, added))?
     };
     if batch.is_none_or(|batch| selected.len() < batch.total) {
-        let mut with_notice = added;
-        with_notice.append(&omit);
-        if fits(&suffixes[dropped], with_notice) {
-            added = with_notice;
-            notice = true;
+        let detail = batch.map(|b| label(&omitted(b, &selected)));
+        for candidate in detail
+            .into_iter()
+            .chain([label("（部分图片或视频不可用）")])
+        {
+            let mut with_notice = added;
+            with_notice.append(&candidate);
+            if fits(&suffixes[dropped], with_notice) {
+                added = with_notice;
+                notice = Some(candidate);
+                break;
+            }
         }
     }
-    if selected.is_empty() && !notice {
+    if selected.is_empty() && notice.is_none() {
         return None;
     }
     let size = suffixes[dropped].size(added, base.size.omitted_rounds + dropped);
@@ -181,9 +226,9 @@ pub(super) fn fit(
     let content = content.as_array_mut()?;
     for (&i, caption) in selected.iter().zip(parts).rev() {
         content.push(caption);
-        content.push(image_part(&images[i].uri));
+        content.push(media_part(items[i].kind, &items[i].uri));
     }
-    if notice {
+    if let Some(omit) = notice {
         content.push(omit)
     }
     if dropped > 0 {

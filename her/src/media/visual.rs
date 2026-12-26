@@ -1,10 +1,10 @@
-//! A live image permission is a single-use receipt. Only the restriction survives replay.
-use super::{Acquired, Budget, Limits};
+//! A live visual permission is a single-use receipt. Only the restriction survives replay.
+use super::{video, Acquired, Budget, Limits};
 use crate::runtime::RuntimeContext;
 use crate::settings::{visual_input, VisualPermission, VisualPolicy};
 use crate::social_state::ModeStamp;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore, SemaphorePermit};
 
 const MIB: usize = 1024 * 1024;
+pub(crate) const MAX_IMAGES: usize = 250;
+pub(crate) const MAX_VIDEOS: usize = 64;
 pub(crate) const MAX_URI: usize = 50 * MIB;
 const POLICY_READ: Duration = Duration::from_millis(100);
 // Nonblocking reservation inside the acquisition permit. Held only by the
-// resulting turn-local image. Neither admission nor replay waits for space.
+// resulting turn-local attachment. Neither admission nor replay waits for space.
 static ENCODED: Semaphore = Semaphore::const_new(256 * MIB);
 
 pub(crate) fn body_limit(endpoint: &str) -> usize {
@@ -127,10 +129,23 @@ impl Intake {
                 if !matches!(self, Self::Live { .. }) {
                     return Value::Null;
                 }
-                let Some(mut item) = crate::forward_fmt::segment_media(segment) else {
+                let data = &segment["data"];
+                let mut item = if segment["type"] == "video" {
+                    // Only the live QQ segment can supply a video address. A file
+                    // field, cached path, forward, or image tool never qualifies.
+                    let Some(url) = data["url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| data["src"].as_str())
+                    else {
+                        return Value::Null;
+                    };
+                    json!({"kind":"video","url":url})
+                } else if let Some(item) = crate::forward_fmt::segment_media(segment) {
+                    item
+                } else {
                     return Value::Null;
                 };
-                let data = &segment["data"];
                 for key in ["size", "file_size", "fileSize"] {
                     if let Some(value) = data.get(key) {
                         item[key] = value.clone();
@@ -196,9 +211,69 @@ pub(super) fn size_allowed(data: &Value, max: usize) -> bool {
         .all(|value| size(value).is_some_and(|n| n > 0 && n <= max as u64))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Image,
+    Video { duration_ms: u64, frames: u64 },
+}
+
+impl Kind {
+    pub(crate) fn tokens(self, width: u32, height: u32, model: &str) -> u64 {
+        let max = model == "qwen4-max";
+        let (ceiling, groups) = match self {
+            Kind::Image => (if max { 16_777_216 } else { 2_621_440 }, 1),
+            Kind::Video {
+                duration_ms,
+                frames,
+            } => {
+                // Two samples per second. The provider packs two frames per
+                // temporal patch and caps both frame area and the whole timeline.
+                let samples = duration_ms.div_ceil(500).clamp(4, 2_000).min(frames);
+                let total = if max { 268_435_456 } else { 819_200_000 };
+                (655_360.min(2 * total / samples), samples.div_ceil(2))
+            }
+        };
+        let (width, height) = (u64::from(width), u64::from(height));
+        let pixels = width * height;
+        let scale = (pixels.clamp(65_536, ceiling) as f64 / pixels as f64).sqrt();
+        let tiles = |n: u64| (n as f64 * scale / 32.0).ceil() as u64;
+        tiles(width) * tiles(height) * groups + 2
+    }
+}
+
 struct Original {
     bytes: Vec<u8>,
-    info: super::still::Still,
+    mime: &'static str,
+    width: u32,
+    height: u32,
+    kind: Kind,
+}
+
+fn fetch_video(item: &Value, limits: Limits, budget: &Budget<'_>) -> Option<Original> {
+    let url = item["url"].as_str()?;
+    require_original_url(url).ok()?;
+    let fetched = crate::safe_fetch::fetch_media_checked(
+        url,
+        limits.bytes,
+        budget.deadline,
+        budget.cancelled,
+        (video::signature, "invalid video signature"),
+    )
+    .ok()?;
+    require_original_url(&fetched.url).ok()?;
+    let info = video::inspect(&fetched.bytes, limits.pixels, &|| budget.check().is_err())?;
+    Original {
+        bytes: fetched.bytes,
+        mime: info.mime,
+        width: info.width,
+        height: info.height,
+        kind: Kind::Video {
+            duration_ms: info.duration_ms,
+            frames: info.frames,
+        },
+    }
+    .declared(item)
+    .ok()
 }
 
 impl Acquired for Original {
@@ -223,11 +298,18 @@ impl Acquired for Original {
             return Err("bytes_exceeded".into());
         }
         let info = super::still::inspect(&bytes, limits.pixels).ok_or("invalid_still")?;
-        Ok(Self { bytes, info })
+        Ok(Self {
+            bytes,
+            mime: info.mime,
+            width: info.width,
+            height: info.height,
+            kind: Kind::Image,
+        })
     }
 }
 
-pub(crate) struct Image {
+pub(crate) struct Attachment {
+    pub(crate) kind: Kind,
     pub(crate) index: usize,
     pub(crate) uri: String,
     pub(crate) width: u32,
@@ -238,7 +320,7 @@ pub(crate) struct Image {
 
 pub(crate) struct Batch {
     pub(crate) permission: Arc<VisualPermission>,
-    pub(crate) images: Vec<Image>,
+    pub(crate) items: Vec<Attachment>,
     pub(crate) total: usize,
     revoked: AtomicBool,
     #[cfg(test)]
@@ -256,12 +338,12 @@ impl Batch {
 
     pub(crate) fn note_submission(&self, selected: &[usize]) {
         for &index in selected {
-            self.images[index].submitted.store(true, Ordering::Relaxed);
+            self.items[index].submitted.store(true, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn submitted(&self) -> impl Iterator<Item = &str> {
-        self.images
+        self.items
             .iter()
             .filter(|image| image.submitted.load(Ordering::Relaxed))
             .map(|image| image.uri.as_str())
@@ -271,10 +353,11 @@ impl Batch {
         if self.revoked.load(Ordering::Relaxed) {
             return false;
         }
-        let bound = &self.permission;
-        let until = deadline.min(Instant::now() + POLICY_READ);
-        let valid = matches!(visual_input(context, &bound.conversation, until),
-            Ok(VisualPolicy::Enabled(live)) if live.as_ref() == bound.as_ref());
+        let valid = permitted(
+            context,
+            &self.permission,
+            deadline.min(Instant::now() + POLICY_READ),
+        );
         if !valid {
             self.revoked.store(true, Ordering::Relaxed);
         }
@@ -293,16 +376,28 @@ pub(crate) fn fixture_batch(
     uris: Vec<String>,
     fixture_endpoint: Option<&'static str>,
 ) -> Arc<Batch> {
-    let images = uris
+    let items = uris
         .into_iter()
         .enumerate()
         .map(|(index, uri)| {
             let space = ENCODED.try_acquire_many(uri.len() as u32).unwrap();
-            Image {
+            Attachment {
+                kind: if uri.starts_with("data:video/") {
+                    Kind::Video {
+                        duration_ms: 3000,
+                        frames: 12,
+                    }
+                } else {
+                    Kind::Image
+                },
                 index: index + 1,
-                uri,
                 width: 64,
-                height: 64,
+                height: if uri.starts_with("data:video/") {
+                    48
+                } else {
+                    64
+                },
+                uri,
                 submitted: AtomicBool::new(false),
                 _space: space,
             }
@@ -310,11 +405,31 @@ pub(crate) fn fixture_batch(
         .collect::<Vec<_>>();
     Arc::new(Batch {
         permission: permission.into(),
-        total: images.len(),
-        images,
+        total: items.len(),
+        items,
         fixture_endpoint,
         revoked: AtomicBool::new(false),
     })
+}
+
+fn permitted(context: &RuntimeContext, bound: &VisualPermission, until: Instant) -> bool {
+    matches!(visual_input(context, &bound.conversation, until),
+        Ok(VisualPolicy::Enabled(live)) if live.as_ref() == bound && Instant::now() < until)
+}
+
+// Settings reads can wait on a busy store. Bound queue time as well as the
+// read, and never block the asynchronous owner of cancellation and deadlines.
+async fn check_grant(
+    context: &RuntimeContext,
+    permission: &Arc<VisualPermission>,
+    end: Instant,
+) -> Result<bool, tokio::task::JoinError> {
+    let (context, permission) = (context.clone(), permission.clone());
+    let until = end.min(Instant::now() + POLICY_READ);
+    let read = tokio::task::spawn_blocking(move || permitted(&context, &permission, until));
+    tokio::time::timeout_at(until.into(), read)
+        .await
+        .unwrap_or(Ok(false))
 }
 
 pub(crate) async fn prepare(
@@ -334,7 +449,7 @@ pub(crate) async fn prepare(
     let mut batch = Batch {
         permission,
         total: media.len(),
-        images: Vec::new(),
+        items: Vec::new(),
         revoked: AtomicBool::new(false),
         #[cfg(test)]
         fixture_endpoint: None,
@@ -345,8 +460,10 @@ pub(crate) async fn prepare(
     let gateway = Arc::new(crate::console::media_onebot(&context, &cfg).ok());
     let (_owner, alive) = watch::channel(());
     tokio::pin!(cutoff);
+    let mut seen = std::collections::HashSet::new();
+    let (mut images, mut videos) = (0, 0);
     for (index, item) in media.into_iter().enumerate().rev() {
-        if batch.images.len() >= batch.permission.count
+        if batch.items.len() >= batch.permission.count
             || Instant::now() >= deadline
             || *cancel.borrow()
         {
@@ -355,27 +472,51 @@ pub(crate) async fn prepare(
         if !item.is_object() {
             continue;
         }
+        let is_video = item["kind"] == "video";
+        if (is_video && videos == MAX_VIDEOS) || (!is_video && images == MAX_IMAGES) {
+            continue;
+        }
+        let mut bytes = (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining);
+        if is_video {
+            bytes = bytes.min(video::MAX_BYTES);
+        }
         let limits = Limits {
-            bytes: (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining),
+            bytes,
             pixels: batch.permission.pixels,
             count: batch.permission.count,
         };
         if !size_allowed(&item, limits.bytes) {
             continue;
         }
-        // The download cutoff is not permission expiry. Bound policy reads by
-        // the turn itself, just as we do on the final check before submission.
-        if !batch.current(&context, turn_end) {
-            batch.images.clear();
+        if bytes == 0 {
             break;
         }
-        if Instant::now() >= deadline {
-            break;
+        if let Some(id) = item["url"]
+            .as_str()
+            .or_else(|| item["file"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if !seen.insert((is_video, id.to_owned())) {
+                continue;
+            }
+        }
+        // The download cutoff is not permission expiry. Bound policy reads by
+        // the turn itself, just as we do on the final check before submission.
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline.into()) => break,
+            _ = cancel.wait_for(|v| *v) => break,
+            _ = &mut cutoff => break,
+            allowed = check_grant(&context, &batch.permission, turn_end) => if !allowed? {
+                batch.items.clear();
+                break;
+            }
         }
         let Some(permit) = super::admit_source() else {
             break;
         };
         let (ctx, cfg, gateway) = (context.clone(), cfg.clone(), gateway.clone());
+        let permission = batch.permission.clone();
         let (stop, alive) = (cancel.clone(), alive.clone());
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -385,17 +526,34 @@ pub(crate) async fn prepare(
                 reduced: std::cell::Cell::new(false),
             };
             budget.check().ok()?;
-            let Original { bytes, info } = super::fetch_image_diagnosed::<Original>(
-                &ctx,
-                &cfg,
-                gateway.as_ref().as_ref(),
-                &item,
-                limits,
-                &budget,
-            )
-            .ok()?;
+            let Original {
+                bytes,
+                mime,
+                width,
+                height,
+                kind,
+            } = if is_video {
+                fetch_video(&item, limits, &budget)?
+            } else {
+                super::fetch_image_diagnosed::<Original>(
+                    &ctx,
+                    &cfg,
+                    gateway.as_ref().as_ref(),
+                    &item,
+                    limits,
+                    &budget,
+                )
+                .ok()?
+            };
             budget.check().ok()?;
-            let prefix = format!("data:{};base64,", info.mime);
+            // A source too costly even by itself must not consume a slot
+            // or the byte allowance of a fitting sibling. Full fitting still
+            // happens on the final filtered request before each submission.
+            let input = kind.tokens(width, height, &permission.model);
+            if input + input.div_ceil(20) > permission.input_capacity {
+                return None;
+            }
+            let prefix = format!("data:{mime};base64,");
             let size = prefix.len() + bytes.len().div_ceil(3) * 4;
             if size > MAX_URI.min(remaining) {
                 return None;
@@ -409,11 +567,12 @@ pub(crate) async fn prepare(
             STANDARD.encode_string(bytes, &mut uri);
             budget.check().ok()?;
             Some((
-                Image {
+                Attachment {
                     index: index + 1,
                     uri,
-                    width: info.width,
-                    height: info.height,
+                    width,
+                    height,
+                    kind,
                     submitted: AtomicBool::new(false),
                     _space: space,
                 },
@@ -423,27 +582,29 @@ pub(crate) async fn prepare(
         let withdrawn = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                if !batch.current(&context, turn_end) {
-                    break;
+                if !check_grant(&context, &batch.permission, turn_end).await? {
+                    return Ok::<_, tokio::task::JoinError>(());
                 }
             }
         };
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(deadline.into()) => break,
-            _ = withdrawn => {
-                batch.images.clear();
+            revoked = withdrawn => {
+                revoked?;
+                batch.items.clear();
                 break;
             }
             _ = cancel.wait_for(|v| *v) => break,
             _ = &mut cutoff => break,
-            result = task => if let Some((image, charged)) = result? {
-                remaining -= image.uri.len();
+            result = task => if let Some((attachment, charged)) = result? {
+                remaining -= attachment.uri.len();
                 raw_remaining -= charged;
-                batch.images.push(image);
+                if is_video { videos += 1 } else { images += 1 }
+                batch.items.push(attachment);
             }
         }
     }
-    batch.images.reverse();
+    batch.items.reverse();
     Ok(Arc::new(batch))
 }

@@ -252,6 +252,327 @@ async fn visual_capacity_preserves_the_last_text_token_and_reserves_the_model_mi
         if slack == 0 {
             assert_eq!(actual["messages"], baseline["messages"]);
         }
-        assert_eq!(actual.to_string().contains(&uri), model == "qwen3.8-flash");
+        assert!(
+            !actual.to_string().contains(&uri),
+            "{model} minimum image cost"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_capacity_excludes_the_entire_escaped_history_url() {
+    let mut estimates = Vec::new();
+    for data in ["YQ==", &"历史\"\\\n".repeat(128)] {
+        let rig = rig("visual-history", json!({"model":"qwen4-max"}), None).await;
+        let server = serve(rig.model.clone(), vec![text("ok"), text("ok")]);
+        let media = vec![json!({"type":"image","mediaType":"image/png","data":data})];
+        ended(&mut rig.admit_with_media("previous", media))
+            .await
+            .unwrap();
+        let uri = visual_png();
+        ended(&mut admit_visual(&rig, &uri)).await.unwrap();
+        let request = server.await.unwrap().pop().unwrap();
+        let wire = request.to_string();
+        assert!(wire.contains(&uri));
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| p["image_url"]["url"] == format!("data:image/png;base64,{data}"))));
+        let events = visual_events(&rig);
+        let start = &events
+            .iter()
+            .find(|e| e["kind"] == "model_attempt_started")
+            .unwrap()["payload"];
+        assert_eq!(start["requestBytes"], wire.len());
+        estimates.push(start["estimatedInputTokens"].as_u64().unwrap());
+    }
+    assert_eq!(estimates[0], estimates[1]);
+}
+
+fn visual_video() -> String {
+    format!(
+        "data:video/mp4;base64,{}",
+        include_str!("../../tests/fixtures/visual/sample.mp4.b64").trim()
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_capacity_mixes_independent_video_slots_and_original_order() {
+    let rig = rig("visual-video-count", json!({"model":"qwen4-max"}), None).await;
+    let crate::settings::VisualPolicy::Enabled(permission) = crate::settings::visual_input(
+        &rig.context,
+        "private:8808",
+        std::time::Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap() else {
+        panic!("eligible primary")
+    };
+    let video = visual_video();
+    let mut originals = vec![video.clone(); 65];
+    originals.insert(2, visual_png());
+    let batch = crate::media::visual::fixture_batch(permission, originals, None);
+    let server = serve(rig.model.clone(), vec![text("ok")]);
+    ended(&mut admit_visual_delivery(
+        &rig,
+        TurnDelivery {
+            visuals: Some(batch),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let request = server.await.unwrap().pop().unwrap();
+    let parts = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        parts.iter().filter(|p| p["type"] == "video_url").count(),
+        64
+    );
+    assert!(parts[1]["text"] == "[视频2]" && parts[2]["video_url"]["url"] == video);
+    assert!(parts[3]["text"] == "[图片3]" && parts[4]["type"] == "image_url");
+    assert!(parts[5]["text"] == "[视频4]" && parts[6]["video_url"]["url"] == video);
+    assert!(parts.last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .contains("1"));
+    let events = visual_events(&rig);
+    let start = &events
+        .iter()
+        .find(|e| e["kind"] == "model_attempt_started")
+        .unwrap()["payload"];
+    assert_eq!(start["requestBytes"], request.to_string().len());
+}
+
+async fn video_peer(cfg: Value, endpoint: &'static str, sources: Vec<String>) -> (Value, u64) {
+    let rig = rig("visual-video-edge", cfg, None).await;
+    let crate::settings::VisualPolicy::Enabled(permission) = crate::settings::visual_input(
+        &rig.context,
+        "private:8808",
+        std::time::Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap() else {
+        panic!("eligible primary")
+    };
+    let batch = crate::media::visual::fixture_batch(permission, sources, Some(endpoint));
+    let server = serve(rig.model.clone(), vec![text("ok")]);
+    let mut turn = admit_visual_delivery(
+        &rig,
+        TurnDelivery {
+            visuals: Some(batch),
+            ..Default::default()
+        },
+    );
+    let request = server.await.unwrap().pop().unwrap();
+    assert_eq!(turn.wait().await.unwrap(), "ok");
+    let events = visual_events(&rig);
+    let start = &events
+        .iter()
+        .find(|e| e["kind"] == "model_attempt_started")
+        .unwrap()["payload"];
+    assert_eq!(start["requestBytes"], request.to_string().len());
+    (request, start["estimatedInputTokens"].as_u64().unwrap())
+}
+
+fn video_parts(body: &Value) -> Vec<&Value> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .filter(|p| p["type"] == "video_url")
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_capacity_preserves_exact_body_and_context_for_both_video_routes() {
+    const MIB: usize = 1024 * 1024;
+    for (model, endpoint, bytes, count) in [
+        (
+            "qwen3.8-flash",
+            "https://dashscope.aliyuncs.com/v1/",
+            16 * MIB,
+            2,
+        ),
+        (
+            "qwen4-max",
+            "https://llm-test.cn-beijing.maas.aliyuncs.com/v1/",
+            128 * MIB,
+            14,
+        ),
+    ] {
+        let cfg = json!({"routes":[{"id":"a","model":model}]});
+        let (probe, tokens) = video_peer(cfg.clone(), endpoint, vec![visual_video(); count]).await;
+        assert_eq!(video_parts(&probe).len(), count);
+        let mut framing = probe.clone();
+        for msg in framing["messages"].as_array_mut().unwrap() {
+            for part in msg["content"].as_array_mut().into_iter().flatten() {
+                if part["type"] == "video_url" {
+                    part["video_url"]["url"] = json!("");
+                }
+            }
+        }
+        // A 64 × 48 three-second fixture gives three groups of 10 x 7 tiles.
+        let serialized = framing.to_string();
+        let ascii = serialized.bytes().filter(u8::is_ascii).count();
+        let estimate = (ascii.div_ceil(4)
+            + serialized.chars().filter(|c| !c.is_ascii()).count()
+            + count * 212) as u64;
+        assert_eq!(tokens, estimate + estimate.div_ceil(20));
+        for reserve in [0, 1] {
+            let mut capped = cfg.clone();
+            capped["routes"][0]["maxInputTokens"] = json!(tokens - reserve);
+            let (request, _) = video_peer(capped, endpoint, vec![visual_video(); count]).await;
+            assert_eq!(video_parts(&request).len(), count - reserve as usize);
+        }
+        for excess in [0, 1] {
+            let target = bytes + excess;
+            let prefix = "data:video/mp4;base64,";
+            let available = target - serialized.len() - count * prefix.len();
+            // The canonical ASF prefix is five characters longer than MP4.
+            // FLV adds two. Mix prefixes for exact one-byte body boundaries.
+            let extra = available % 4;
+            let mut uris = vec![prefix.to_owned(); count];
+            if extra % 2 != 0 {
+                uris[0] = "data:video/x-ms-wmv;base64,".into();
+            }
+            if extra >= 2 {
+                uris[1] = "data:video/x-flv;base64,".into();
+            }
+            let blocks =
+                (target - serialized.len() - uris.iter().map(String::len).sum::<usize>()) / 4;
+            for (i, uri) in uris.iter_mut().enumerate() {
+                let chars = 4 * (blocks / count + usize::from(i < blocks % count));
+                assert!(chars < 10_000_000);
+                uri.extend(std::iter::repeat_n('A', chars));
+            }
+            let (request, _) = video_peer(cfg.clone(), endpoint, uris).await;
+            assert_eq!(video_parts(&request).len(), count - excess);
+            if excess == 0 {
+                assert_eq!(request.to_string().len(), bytes);
+            } else {
+                let parts = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["role"] == "user")
+                    .unwrap()["content"]
+                    .as_array()
+                    .unwrap();
+                assert!(parts[1]["text"] == "[视频2]");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_capacity_bounds_provider_resizing_of_long_videos() {
+    // The 2000 sampled frames form 1000 temporal groups. In square video
+    // Flash's 640 Ki-pixel per-frame default gives 26 x 26 input tiles.
+    // Max's total of 256 Mi-pixels gives 17 x 17 per group.
+    for (model, tiles) in [("qwen3.8-flash", 26u64), ("qwen4-max", 17)] {
+        let rig = rig(
+            "visual-video-long",
+            json!({"routes":[{"id":"a","model":model}],"contextTokens":{"a":1_000_000}}),
+            None,
+        )
+        .await;
+        let crate::settings::VisualPolicy::Enabled(permission) = crate::settings::visual_input(
+            &rig.context,
+            "private:8808",
+            std::time::Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap() else {
+            panic!("eligible primary")
+        };
+        let mut batch = crate::media::visual::fixture(permission, visual_video());
+        let item = &mut Arc::get_mut(&mut batch).unwrap().items[0];
+        item.width = 1024;
+        item.height = 1024;
+        item.kind = crate::media::visual::Kind::Video {
+            duration_ms: 7_200_000,
+            frames: 14_400,
+        };
+        let server = serve(rig.model.clone(), vec![text("ok")]);
+        ended(&mut admit_visual_delivery(
+            &rig,
+            TurnDelivery {
+                visuals: Some(batch),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let mut body = server.await.unwrap().pop().unwrap();
+        assert_eq!(video_parts(&body).len(), 1);
+        for msg in body["messages"].as_array_mut().unwrap() {
+            for part in msg["content"].as_array_mut().into_iter().flatten() {
+                if part["type"] == "video_url" {
+                    part["video_url"]["url"] = json!("");
+                }
+            }
+        }
+        let framing = body.to_string();
+        let input = framing.bytes().filter(u8::is_ascii).count().div_ceil(4) as u64
+            + framing.chars().filter(|c| !c.is_ascii()).count() as u64
+            + 1000 * tiles * tiles
+            + 2;
+        let events = visual_events(&rig);
+        let tokens = &events
+            .iter()
+            .find(|e| e["kind"] == "model_attempt_started")
+            .unwrap()["payload"]["estimatedInputTokens"];
+        assert_eq!(*tokens, input + input.div_ceil(20), "{model}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_video_rechecks_cancellation_and_endpoint_before_length_retry() {
+    for cancel in [false, true] {
+        let mut rig = rig("visual-video-withdraw", json!({"model":"qwen4-max"}), None).await;
+        let uri = visual_video();
+        let mut turn = admit_visual(&rig, &uri);
+        let (mut socket, _) = rig.model.accept().await.unwrap();
+        let request = read_body(&mut socket).await;
+        assert!(video_parts(&request)
+            .iter()
+            .any(|p| p["video_url"]["url"] == uri));
+        if cancel {
+            turn.cancel.send_replace(true);
+        } else {
+            rig.cfg["harness"]["apiBaseUrl"] = json!(format!(
+                "http://{}/different/v1/",
+                rig.model.local_addr().unwrap()
+            ));
+            rig.context
+                .write_atomic(
+                    RuntimeArea::Config,
+                    "config.json",
+                    rig.cfg.to_string().as_bytes(),
+                )
+                .unwrap();
+            socket
+                .write_all(status_with_code(413, "", Some("context_length_exceeded")).as_bytes())
+                .await
+                .unwrap();
+        }
+        drop(socket);
+        tokio::select! {
+            result=ended(&mut turn)=> assert!(result.is_err()),
+            _ = rig.model.accept()=>panic!("withdrawn video request retried"),
+        }
+        let events = visual_events(&rig);
+        assert!(!json!(events).to_string().contains(&uri[32..112]));
     }
 }

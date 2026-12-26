@@ -1138,6 +1138,10 @@ fn synthetic_still(format: image::ImageFormat, width: u32) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
 }
 
+#[cfg(feature = "parity-clock")]
+#[path = "fixtures/visual.rs"]
+mod video_fixtures;
+
 #[test]
 fn automatic_visual_input_sends_only_original_stills_and_never_replays_them() {
     let bmp = synthetic_still(image::ImageFormat::Bmp, 48);
@@ -3588,7 +3592,7 @@ fn install_t249_fake_curl(root: &Path) -> PathBuf {
     fs::create_dir_all(&bin_dir).unwrap();
     fs::write(root.join("voice-fixture.silk"), t249_silk_bytes(20)).unwrap();
     let script = format!(
-        "#!/bin/sh\ncat >/dev/null\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\ncat \"{}\"\n",
+        "#!/bin/sh\nid=$(sed -n 's|.*fixture.invalid/clip-\\([0-9]*\\)?.*|\\1|p')\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\nif [ -n \"$id\" ]; then file=\"$(dirname \"$0\")/clip-$id\"; echo read >> \"$file.read\"; cat \"$file\"; else cat \"{}\"; fi\n",
         root.join("voice-fixture.silk").display()
     );
     let exe = bin_dir.join("curl");
@@ -3610,9 +3614,11 @@ fn install_t249_fake_curl(root: &Path) -> PathBuf {
         format!(
             r#"using System; using System.IO;
 class Curl {{ static int Main(string[] args) {{
-  Console.In.ReadToEnd();
+  var clip = System.Text.RegularExpressions.Regex.Match(Console.In.ReadToEnd(), @"fixture\.invalid/(clip-[0-9]+)\?");
   byte[] head = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n\r\n");
-  byte[] body = File.ReadAllBytes("{escaped_silk}");
+  string path = clip.Success ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, clip.Groups[1].Value) : "{escaped_silk}";
+  if (clip.Success) File.AppendAllText(path + ".read", "read\n");
+  byte[] body = File.ReadAllBytes(path);
   using (var stdout = Console.OpenStandardOutput()) {{
     stdout.Write(head, 0, head.Length);
     stdout.Write(body, 0, body.Length);
