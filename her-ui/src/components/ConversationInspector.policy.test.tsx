@@ -114,6 +114,7 @@ describe('ConversationInspector conversation policies', () => {
     expect(control).toHaveFocus();
     expect(control).toHaveDisplayValue('使用默认值（开启）');
     expect(control).toHaveAccessibleDescription(/已保存为开启（默认）.*当前生效.*首选路由/);
+    expect(control).toHaveAccessibleDescription(/普通聊天.*管理员代理.*原图和视频/);
     expect(control).toHaveAccessibleDescription(/完整原文件.*原声.*位置.*元数据.*模型只理解画面/);
     expect(control).toHaveAccessibleDescription(/图片工具.*语音转文字.*独立/);
   });
