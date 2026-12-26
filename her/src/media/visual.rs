@@ -1,4 +1,6 @@
 //! A live visual permission is a single-use receipt. Only the restriction survives replay.
+mod animation;
+
 use super::{video, Acquired, Budget, Limits};
 use crate::runtime::RuntimeContext;
 use crate::settings::{visual_input, VisualPermission, VisualPolicy};
@@ -242,6 +244,7 @@ impl Kind {
 }
 
 struct Original {
+    source_len: usize,
     bytes: Vec<u8>,
     mime: &'static str,
     width: u32,
@@ -261,19 +264,31 @@ fn fetch_video(item: &Value, limits: Limits, budget: &Budget<'_>) -> Option<Orig
     )
     .ok()?;
     require_original_url(&fetched.url).ok()?;
-    let info = video::inspect(&fetched.bytes, limits.pixels, &|| budget.check().is_err())?;
-    Original {
-        bytes: fetched.bytes,
-        mime: info.mime,
-        width: info.width,
-        height: info.height,
-        kind: Kind::Video {
-            duration_ms: info.duration_ms,
-            frames: info.frames,
-        },
+    Original::video(fetched.bytes.len(), fetched.bytes, limits, budget)?
+        .declared(item)
+        .ok()
+}
+
+impl Original {
+    fn video(
+        source_len: usize,
+        bytes: Vec<u8>,
+        limits: Limits,
+        budget: &Budget<'_>,
+    ) -> Option<Self> {
+        let info = video::inspect(&bytes, limits.pixels, &|| budget.check().is_err())?;
+        Some(Self {
+            source_len,
+            bytes,
+            mime: info.mime,
+            width: info.width,
+            height: info.height,
+            kind: Kind::Video {
+                duration_ms: info.duration_ms,
+                frames: info.frames,
+            },
+        })
     }
-    .declared(item)
-    .ok()
 }
 
 impl Acquired for Original {
@@ -285,7 +300,7 @@ impl Acquired for Original {
         if ["file_size", "fileSize"]
             .iter()
             .filter_map(|key| metadata.get(*key))
-            .any(|value| size(value) != Some(self.bytes.len() as u64))
+            .any(|value| size(value) != Some(self.source_len as u64))
         {
             return Err("original_size_mismatch".into());
         }
@@ -297,8 +312,12 @@ impl Acquired for Original {
         if bytes.len() > limits.bytes {
             return Err("bytes_exceeded".into());
         }
-        let info = super::still::inspect(&bytes, limits.pixels).ok_or("invalid_still")?;
+        let Some(info) = super::still::inspect(&bytes, limits.pixels) else {
+            return animation::prepare(&bytes, limits, budget)
+                .ok_or_else(|| "invalid_picture".into());
+        };
         Ok(Self {
+            source_len: bytes.len(),
             bytes,
             mime: info.mime,
             width: info.width,
@@ -478,7 +497,8 @@ pub(crate) async fn prepare(
             continue;
         }
         let is_video = item["kind"] == "video";
-        if (is_video && videos == MAX_VIDEOS) || (!is_video && images == MAX_IMAGES) {
+        // A picture may become a video. Count it only once the file is known.
+        if is_video && videos == MAX_VIDEOS {
             continue;
         }
         let mut bytes = (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining);
@@ -532,6 +552,7 @@ pub(crate) async fn prepare(
             };
             budget.check().ok()?;
             let Original {
+                source_len,
                 bytes,
                 mime,
                 width,
@@ -554,6 +575,11 @@ pub(crate) async fn prepare(
             // A source too costly even by itself must not consume a slot
             // or the byte allowance of a fitting sibling. Full fitting still
             // happens on the final filtered request before each submission.
+            match kind {
+                Kind::Image if images == MAX_IMAGES => return None,
+                Kind::Video { .. } if videos == MAX_VIDEOS => return None,
+                _ => (),
+            }
             let input = kind.tokens(width, height, &permission.model);
             if input + input.div_ceil(20) > permission.input_capacity {
                 return None;
@@ -568,7 +594,6 @@ pub(crate) async fn prepare(
             let space = ENCODED.try_acquire_many(2 * size as u32).ok()?;
             let mut uri = String::with_capacity(size);
             uri.push_str(&prefix);
-            let charged = bytes.len();
             STANDARD.encode_string(bytes, &mut uri);
             budget.check().ok()?;
             Some((
@@ -581,7 +606,7 @@ pub(crate) async fn prepare(
                     submitted: AtomicBool::new(false),
                     _space: space,
                 },
-                charged,
+                source_len,
             ))
         });
         let withdrawn = async {
@@ -605,7 +630,10 @@ pub(crate) async fn prepare(
             result = task => if let Some((attachment, charged)) = result? {
                 remaining -= attachment.uri.len();
                 raw_remaining -= charged;
-                if is_video { videos += 1 } else { images += 1 }
+                match attachment.kind {
+                    Kind::Image => images += 1,
+                    Kind::Video { .. } => videos += 1,
+                }
                 batch.items.push(attachment);
             }
         }

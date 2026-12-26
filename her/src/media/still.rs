@@ -76,17 +76,17 @@ pub(super) fn inspect(bytes: &[u8], max_pixels: u64) -> Option<Still> {
     })
 }
 
-fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+pub(super) fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     let (item, rest) = bytes.split_at_checked(len)?;
     *bytes = rest;
     Some(item)
 }
 
-fn be32(bytes: &[u8]) -> Option<u32> {
+pub(super) fn be32(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.first_chunk().copied()?))
 }
 
-fn le32(bytes: &[u8]) -> Option<u32> {
+pub(super) fn le32(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.first_chunk().copied()?))
 }
 
@@ -95,7 +95,7 @@ fn be16(bytes: &[u8]) -> Option<u16> {
 }
 
 // Check even ancillary chunks and IEND. A pixel decoder may stop at IDAT.
-fn crc32(bytes: &[u8]) -> u32 {
+pub(super) fn crc32(bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
         let mut i = 0;
@@ -116,18 +116,19 @@ fn crc32(bytes: &[u8]) -> u32 {
         .fold(u32::MAX, |v, b| (v >> 8) ^ TABLE[usize::from(v as u8 ^ b)])
 }
 
+pub(super) fn png_chunk<'a>(chunks: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let len = be32(take(chunks, 4)?)? as usize;
+    let chunk = take(chunks, len.checked_add(4)?)?;
+    (crc32(chunk) == be32(take(chunks, 4)?)?).then(|| chunk.split_at(4))
+}
+
 fn png(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut chunks = bytes.get(8..)?;
     let mut size = None;
     let mut compressed = 0u64;
     while !chunks.is_empty() {
-        let len = be32(take(&mut chunks, 4)?)? as usize;
-        let chunk = take(&mut chunks, len.checked_add(4)?)?;
-        if crc32(chunk) != be32(take(&mut chunks, 4)?)? {
-            return None;
-        }
-        let data = &chunk[4..];
-        match &chunk[..4] {
+        let (kind, data) = png_chunk(&mut chunks)?;
+        match kind {
             b"IHDR" if size.is_none() && data.len() == 13 => {
                 size = Some((be32(data)?, be32(&data[4..])?))
             }
@@ -208,7 +209,7 @@ pub(super) fn jpeg(mut bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-fn webp(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(super) fn webp(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.get(8..12) != Some(b"WEBP") || le32(&bytes[4..])? as usize != bytes.len() - 8 {
         return None;
     }

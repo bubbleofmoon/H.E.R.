@@ -1090,6 +1090,9 @@ fn status_reports_the_stored_role_and_role_mode() {
 #[path = "fixtures/media.rs"]
 mod media_fixtures;
 
+#[path = "fixtures/motion.rs"]
+mod motion;
+
 #[cfg(feature = "parity-clock")]
 #[path = "fixtures/media_window.rs"]
 mod media_window;

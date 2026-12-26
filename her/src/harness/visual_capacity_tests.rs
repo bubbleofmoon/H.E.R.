@@ -623,3 +623,98 @@ async fn visual_video_rechecks_cancellation_and_endpoint_before_length_retry() {
         assert!(!json!(events).to_string().contains(&uri[32..112]));
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_capacity_counts_animated_pictures_as_videos_and_charges_raw_source_bytes() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let gif = STANDARD.encode(crate::media_normalize::fixtures::gif(2, 16, 16));
+    let still = STANDARD.encode(crate::media_normalize::fixtures::still(
+        image::ImageFormat::Png,
+        16,
+        16,
+        false,
+    ));
+    for (images, animations) in [(250, 1), (1, 65)] {
+        let mut rig = rig("visual-motion-count", json!({"model":"qwen4-max"}), None).await;
+        rig.cfg["socialV2"]["media"]["maxBytes"] = json!(262_144);
+        rig.context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                rig.cfg.to_string().as_bytes(),
+            )
+            .unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let crate::settings::VisualPolicy::Enabled(permission) =
+            crate::settings::visual_input(&rig.context, "private:8808", end).unwrap()
+        else {
+            panic!("eligible primary")
+        };
+        let mut media: Vec<_> = (0..images)
+            .map(|i| json!({"kind":"image","file":format!("s-{i}")}))
+            .collect();
+        let mut motions: Vec<_> = (0..animations)
+            .map(|i| json!({"kind":"image","file":format!("m-{i}")}))
+            .collect();
+        if images == 250 {
+            motions.append(&mut media);
+            media = motions;
+        } else {
+            media.append(&mut motions);
+        }
+        let (_owner, cancel) = tokio::sync::watch::channel(false);
+        let prepare = crate::media::visual::prepare(
+            rig.context.clone(),
+            &rig.cfg,
+            media,
+            permission.into(),
+            end,
+            cancel,
+            std::future::pending(),
+        );
+        let gateway = async {
+            loop {
+                let (mut socket, _) = rig.model.accept().await.unwrap();
+                let req = read_body(&mut socket).await;
+                let data = if req["file"].as_str().unwrap().starts_with("m-") {
+                    &gif
+                } else {
+                    &still
+                };
+                let body = json!({"status":"ok","data":{"base64":data}}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        };
+        let batch = tokio::select! {batch=prepare=>batch.unwrap(), _=gateway=>unreachable!()};
+        let server = serve(rig.model.clone(), vec![text("ok")]);
+        ended(&mut admit_visual_delivery(
+            &rig,
+            TurnDelivery {
+                visuals: Some(batch),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let request = server.await.unwrap().pop().unwrap();
+        assert_eq!(
+            video_parts(&request).len(),
+            animations.min(64),
+            "motion has independent slots"
+        );
+        let wire = request.to_string();
+        assert_eq!(wire.matches("data:image/png;base64,").count(), images);
+        if animations > 64 {
+            assert!(
+                wire.contains("[图片1]") && !wire.contains("[视频2]") && wire.contains("[视频3]")
+            );
+        } else {
+            assert!(wire.contains("[视频1]"));
+        }
+    }
+}
