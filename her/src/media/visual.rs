@@ -112,13 +112,21 @@ impl Intake {
         if !self.restricted() {
             return crate::forward_fmt::collect_segment_meta(segments).0;
         }
-        if !matches!(self, Self::Live { .. }) {
-            return vec![Value::Null];
-        }
+        // A plain QQ face is already rendered as text. Keep its intake
+        // restricted so a replay cannot look up a new image for the face ID.
         segments
             .iter()
-            .filter(|s| visual(s))
+            .filter(|s| {
+                visual(s)
+                    && (s["type"] != "face"
+                        || s["data"]["url"]
+                            .as_str()
+                            .is_some_and(|url| !url.trim().is_empty()))
+            })
             .map(|segment| {
+                if !matches!(self, Self::Live { .. }) {
+                    return Value::Null;
+                }
                 let Some(mut item) = crate::forward_fmt::segment_media(segment) else {
                     return Value::Null;
                 };

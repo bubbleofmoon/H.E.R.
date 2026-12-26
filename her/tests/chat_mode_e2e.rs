@@ -1213,6 +1213,45 @@ fn automatic_visual_input_sends_only_original_stills_and_never_replays_them() {
 }
 
 #[test]
+fn automatic_visual_input_treats_plain_qq_faces_as_text() {
+    let mut rig = Rig::new(
+        "visual-smiley",
+        Seed {
+            config: json!({"harness":{"model":"qwen4-max"}}),
+            ..Default::default()
+        },
+    );
+    rig.start();
+    for (i, id) in [19203, 19204].into_iter().enumerate() {
+        if i == 1 {
+            let (status, response) = rig.console(
+                "POST",
+                "/api/settings/conversation/set",
+                Some(&json!({
+                    "conversation":GROUP_KEY,"setting":"conversation.automaticVisualInput","value":false
+                })),
+            );
+            assert_eq!(status, 200, "{response}");
+        }
+        rig.push(group_event(
+            id,
+            1001,
+            "tester",
+            "",
+            vec![
+                text_seg("a plain smiley"),
+                json!({"type":"face","data":{"id":"14"}}),
+            ],
+        ));
+        let prompt = rig.wait_prompts(i + 1).pop().unwrap();
+        assert!(prompt.text.contains("a plain smiley"));
+        assert!(prompt.images.is_empty());
+        assert!(!prompt.text.contains("部分图片或视频不可用"));
+    }
+    assert_eq!(rig.gateway_calls("fetch_face_entity"), 0);
+}
+
+#[test]
 fn automatic_visual_input_applies_explicit_limits_across_the_batch() {
     for (label, caps, expected) in [
         ("bytes", json!({"maxBytes":262_144}), vec![1900]),

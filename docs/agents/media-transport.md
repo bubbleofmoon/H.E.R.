@@ -12,7 +12,7 @@ Normal chat and the Admin agent can attach a current image to the primary Chat C
 
 Only self-contained, validated static BMP, JPEG, PNG, TIFF, WebP and HEIC files qualify. Each side must exceed ten pixels and the maximum ratio is 200 to 1. At a long side of 3840 or a short side of 2160, require JPEG or PNG through 7680 by 4320, in either orientation. Omit animations, damaged files and unverified formats. Preserve original bytes, including metadata. A declared `file_size` or `fileSize` on the event or gateway result must match the selected file. Treat a generic `size` as a preflight limit only. Skip smaller QQ variants. BMP accepts RGB or bitfields. TIFF uses one strip-based directory. HEIC requires one self-contained primary image or a checked local tile grid and may carry linked Exif. Unsupported layouts are unavailable. The automatic path shares the guarded readers, four source permits and decoder gate. Acquire serially for up to eight seconds with a one-second reserve for text. Apply explicitly configured byte, pixel and count limits before materializing legacy defaults. Reserve encoded storage before building the URI, with 256 MiB shared across turns.
 
-An acquisition timeout leaves completed originals available for the final permission check. Permission reads have their own short bound within the turn. A withdrawn or unreadable grant invalidates the batch.
+An acquisition timeout leaves completed originals available for the final permission check. Permission reads have their own short bound within the turn. A withdrawn or unreadable grant invalidates the batch. On these routes a QQ face without a URL remains text, including on replay.
 
 ## Legacy images, normalization and self-avatar
 
