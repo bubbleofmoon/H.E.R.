@@ -1554,6 +1554,132 @@ fn visual_access(context: &RuntimeContext) -> crate::media::visual::wake::Access
     access
 }
 
+fn visual_policy(context: &RuntimeContext) -> crate::settings::VisualPolicy {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    crate::settings::visual_input(context, OWNER_CHAT, end).unwrap()
+}
+
+fn visual_unavailable(context: &RuntimeContext) -> bool {
+    let row = conversation_entry(context, OWNER_CHAT).unwrap();
+    row["automaticVisualInputStatus"] == "unavailable"
+        && matches!(visual_policy(context), crate::settings::VisualPolicy::Denied("unavailable"))
+}
+
+#[test]
+fn automatic_visual_input_requires_readable_explicit_caps_before_and_after_seeding() {
+    use crate::settings::VisualPolicy::{Enabled, Other};
+    let (root, context) = visual_fixture();
+    let Enabled(uncapped) = visual_policy(&context) else { panic!("absent limits") };
+    assert_eq!((uncapped.bytes, uncapped.count, uncapped.pixels), (None, 314, 64_000_000));
+    let mut granted = Vec::new();
+    for (name, min, max) in [("maxBytes", 262_144, 20_971_520), ("maxCount", 1, 8), ("maxPixels", 1_000_000, 64_000_000)] {
+        for bad in [Value::Null, json!("2"), json!(false), json!(0), json!(-1), json!(min - 1), json!(max + 1)] {
+            write_config(&root, |cfg| cfg["socialV2"] = json!({"media":{(name):bad}}));
+            if !visual_unavailable(&context) {
+                granted.push(format!("{name}={bad}"));
+            }
+        }
+    }
+    let invalid = json!({"maxBytes":1,"maxCount":9,"maxPixels":3});
+    write_config(&root, |cfg| cfg["socialV2"]["media"] = invalid.clone());
+    context.migrate_settings_from_config_json().unwrap();
+    if !visual_unavailable(&context) || stored_config(&root)["socialV2"]["media"] != invalid {
+        granted.push("migration".into());
+    }
+    let set = |key, value| { crate::settings::apply(&context, key, &value, "owner", "console").unwrap(); };
+    set("socialV2.media.maxCount", json!(2));
+    if !visual_unavailable(&context) {
+        granted.push("partial repair".into());
+    }
+    set("socialV2.media.maxBytes", json!(262_144));
+    set("socialV2.media.maxPixels", json!(1_000_000));
+    let Enabled(capped) = visual_policy(&context) else { panic!("valid overrides") };
+    assert_eq!((capped.bytes, capped.count, capped.pixels), (Some(262_144), 2, 1_000_000));
+    for bad in [Value::Null, json!(false), json!({"media":null}), json!({"media":[]})] {
+        write_config(&root, |cfg| cfg["socialV2"] = bad.clone());
+        if !visual_unavailable(&context) {
+            granted.push(format!("parent {bad}"));
+        }
+    }
+    write_config(&root, |cfg| cfg["socialV2"] = json!({}));
+    let db = StoreProbe::at(&root.0);
+    for (key, valid) in [
+        ("socialV2.media.maxBytes", 262_144), ("socialV2.media.maxCount", 2), ("socialV2.media.maxPixels", 1_000_000)
+    ] {
+        db.set_value(key, "null");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        assert!(!matches!(crate::settings::visual_input(&context, OWNER_CHAT, end), Ok(Enabled(_))));
+        db.set_value(key, &valid.to_string());
+    }
+    set("harness.routes", json!([{"id":"a","model":"other"}]));
+    write_config(&root, |cfg| cfg["socialV2"] = json!({"media":null}));
+    assert!(matches!(visual_policy(&context), Other));
+    assert!(granted.is_empty(), "invalid visual caps accepted: {granted:?}");
+}
+
+#[test]
+fn automatic_visual_input_requires_an_explicit_endpoint_to_take_effect() {
+    use crate::settings::VisualPolicy::{Enabled, Other};
+    let (root, context) = visual_fixture();
+    let key = "harness.apiBaseUrl";
+    let baseline = json!(context.dependency_url("model").unwrap());
+    let file = |value| write_config(&root, |cfg| cfg["harness"]["apiBaseUrl"] = value);
+    for valid in [Value::Null, baseline.clone()] {
+        file(valid);
+        assert!(matches!(visual_policy(&context), Enabled(_)));
+    }
+    let mut granted = Vec::new();
+    for (name, bad) in [
+        ("empty", json!("")), ("type", json!(false)),
+        ("suppressed", json!("https://example.test/local-fixture-credential")),
+        ("unbound", json!("https://example.test/other")), ("url", json!("bad")),
+    ] {
+        file(bad);
+        if !visual_unavailable(&context) {
+            granted.push(name);
+        }
+    }
+    context.migrate_settings_from_config_json().unwrap();
+    if !visual_unavailable(&context) {
+        granted.push("migration");
+    }
+    crate::settings::apply(&context, key, &baseline, "owner", "console").unwrap();
+    assert!(matches!(visual_policy(&context), Enabled(_)), "valid managed override");
+    crate::settings::reset(&context, key, "owner").unwrap();
+    file(json!(false));
+    assert!(matches!(visual_policy(&context), Enabled(_)), "committed reset overrides file");
+    write_config(&root, |cfg| cfg["harness"] = Value::Null);
+    if !visual_unavailable(&context) {
+        granted.push("null parent with stored routes");
+    }
+    write_config(&root, |cfg| { cfg.as_object_mut().unwrap().remove("harness"); });
+    assert!(matches!(visual_policy(&context), Enabled(_)), "missing parent with stored routes");
+    crate::settings::apply(&context, "harness.routes", &json!([{"id":"a","model":"other"}]), "owner", "console").unwrap();
+    assert!(matches!(visual_policy(&context), Other));
+    assert!(granted.is_empty(), "invalid visual destination accepted: {granted:?}");
+}
+
+#[test]
+fn automatic_visual_input_retires_grants_after_a_context_window_is_restored() {
+    let (_root, context) = visual_fixture();
+    let set = |n| {
+        crate::settings::apply(&context, "harness.contextTokens", &json!({"a":n}), "owner", "console").unwrap();
+    };
+    let grant = || {
+        let crate::settings::VisualPolicy::Enabled(permission) = visual_policy(&context) else { panic!("grant") };
+        permission
+    };
+    set(32_000);
+    let before = grant();
+    assert!(before == grant(), "a read alone must keep the grant");
+    set(16_000);
+    assert!(grant().input_capacity < before.input_capacity);
+    set(32_000);
+    let restored = grant();
+    assert_eq!(restored.input_capacity, before.input_capacity);
+    assert!(before != restored, "restoring a window cannot revive the previous grant");
+}
+
 #[test]
 fn automatic_visual_input_distinguishes_missing_wake_switches_from_malformed_ones() {
     use crate::media::visual::wake::{Guard, INLINE, RECENT, UNREAD};
@@ -1566,7 +1692,6 @@ fn automatic_visual_input_distinguishes_missing_wake_switches_from_malformed_one
         (json!({"tools":[]}), INLINE),
         (json!({"context":{"inlineWakeMessages":1}}), UNREAD | RECENT),
         (json!({"context":null}), UNREAD | RECENT),
-        (json!(false), 0),
         (json!({"tools":{},"context":{}}), INLINE | UNREAD | RECENT),
     ] {
         write_config(&root, |cfg| cfg["socialV2"] = social.clone());
@@ -1575,6 +1700,8 @@ fn automatic_visual_input_distinguishes_missing_wake_switches_from_malformed_one
         guard.observe(access);
     }
     assert!(!guard.allows(UNREAD), "repair cannot renew a withdrawn read in this Wake");
+    write_config(&root, |cfg| cfg["socialV2"] = json!(false));
+    assert!(visual_unavailable(&context), "an unreadable socialV2 parent denies the whole grant");
 }
 
 #[test]

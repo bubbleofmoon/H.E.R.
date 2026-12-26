@@ -688,12 +688,13 @@ impl VisualPolicy {
 fn visual_policy(
     key: &str,
     revision: i64,
+    raw: &Value,
     document: &Value,
     endpoint: Option<&super::ModelEndpointSnapshot>,
     route: &Value,
     enabled: bool,
 ) -> VisualPolicy {
-    use crate::settings::{MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS};
+    use crate::settings::{HARNESS_API_BASE_URL, MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS};
     use sha2::{Digest, Sha256};
     use VisualPolicy::{Denied, Other};
     let first = &crate::settings::HARNESS_FIRST_ROUTE;
@@ -718,6 +719,13 @@ fn visual_policy(
     }
     let Some(service) = endpoint.filter(|e| !e.stored_url_suppressed) else { return Denied("unavailable") };
     let Some(base) = service.effective_endpoint.as_deref() else { return Denied("unavailable") };
+    // The resolver validates and screens explicit URLs. Only absence or a
+    // reset may use the dependency endpoint for automatic visual input.
+    if service.effective_source == Some(super::ModelEndpointSource::Dependencies)
+        && HARNESS_API_BASE_URL.found_in(document).is_some_and(|v| !v.is_null())
+    {
+        return Denied("unavailable");
+    }
     let Ok(url) = url::Url::parse(base) else { return Denied("unavailable") };
     let host = url.host_str().unwrap_or_default().trim_end_matches('.');
     if host.split('.').any(|label| label.starts_with("coding") || label.starts_with("token-plan") || label.starts_with("tokenplan")) {
@@ -725,15 +733,24 @@ fn visual_policy(
     }
     let Some(credential) = service.harness_api_key() else { return Denied("unavailable") };
     // The text budget drops invalid entries. Only a genuinely unlisted
-    // primary may inherit the default window for automatic attachments.
+    // primary may inherit the default window for automatic visual input.
     let window = crate::harness::budget::window(document, &primary.id);
     if crate::settings::HARNESS_CONTEXT_TOKENS.found_in(document).is_some_and(|limits| {
         !limits.is_object() || limits.get(&primary.id).is_some_and(|n| n.as_u64() != Some(window))
     }) {
         return Denied("unavailable");
     }
+    // A stored sibling can replace a null parent. Check the file's structure
+    // before trusting the effective settings, which may have valid overrides.
+    if ["/harness", "/socialV2", "/socialV2/media"].iter().any(|p| raw.pointer(p).is_some_and(|v| !v.is_object()))
+        || [MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS].iter().any(|setting| {
+            setting.found_in(document).is_some_and(|v| setting.storable(v).is_none())
+        })
+    {
+        return Denied("unavailable");
+    }
     let explicit = |setting: &crate::settings::Setting| setting.found_in(document)
-        .filter(|v| !v.is_null()).map(|_| setting.integer(document) as usize);
+        .map(|_| setting.integer(document) as usize);
     VisualPolicy::Enabled(Box::new(VisualPermission {
         conversation: key.to_owned(),
         revision,
@@ -783,7 +800,7 @@ pub(crate) fn visual_input_for(
                 "SELECT coalesce(max(id),0) FROM settings_audit
                  WHERE (scope=?1 AND key IN ('conversation.automaticVisualInput','conversation.route'))
                     OR key IN ('harness.firstRoute','harness.routes','harness.model','harness.apiBaseUrl',
-                               'harness.apiKey','socialV2.media.maxBytes','socialV2.media.maxCount',
+                               'harness.apiKey','harness.contextTokens','socialV2.media.maxBytes','socialV2.media.maxCount',
                                'socialV2.media.maxPixels','allow.private','allow.groups','deny.private',
                                'deny.groups','ownerQQ','rollout.rustGroups')",
                 [key], |row| row.get(0),
@@ -805,7 +822,7 @@ pub(crate) fn visual_input_for(
         let enabled = scoped_switch_override(db, key, AUTOMATIC_VISUAL_INPUT.key)?.unwrap_or(true);
         let route = selected.unwrap_or_else(|| crate::settings::HARNESS_FIRST_ROUTE.read(&document));
         let service = super::resolve_model_endpoint_in_conn(db, Some(&raw), context.dependency_url("model"), disk.clone())?;
-        Ok((visual_policy(key, revision, &document, Some(&service), &route, enabled), access))
+        Ok((visual_policy(key, revision, &raw, &document, Some(&service), &route, enabled), access))
     };
     super::read_store_now(&context, deadline, |conn| match conn {
         Some(conn) => super::read_snapshot_tx(conn, |tx| read(Some(tx))),
@@ -846,7 +863,7 @@ pub(crate) fn conversation_view(context: &RuntimeContext, admitted: &[String]) -
         if row["admitted"] == true && row["conversation"].as_str().is_some_and(|key| !invalid.contains(key)) {
             row["automaticVisualInputStatus"] = json!(visual_policy(
                 row["conversation"].as_str().unwrap_or_default(), 0,
-                &document, endpoint.as_ref(), &row["settings"][CONVERSATION_ROUTE.key]["value"],
+                &raw, &document, endpoint.as_ref(), &row["settings"][CONVERSATION_ROUTE.key]["value"],
                 row["settings"][AUTOMATIC_VISUAL_INPUT.key]["value"] == true,
             ).status());
         }

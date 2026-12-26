@@ -10,7 +10,11 @@ Media placeholders and confirmed text, forward, sticker and voice items take the
 
 Normal chat, the Admin agent and Mimic can attach current images and videos to the primary Chat Completions route for `qwen3.8-flash` or `qwen4-max`. `media::visual` binds the live receipt, conversation and mode to a checked route, complete effective endpoint, private credential digest and permission revision. Require a known non-self sender with consistent OneBot identity fields. Read this permission before QQ lookups and again before preparation and dispatch. The conversation grant and generation checks still apply. A denied or indeterminate receipt cannot be normalized as a substitute. Explicit image tools and local speech transcription retain their independent settings.
 
-An absent `harness.contextTokens` entry uses the route default. A malformed stored map or an unreadable file limit for the visual primary makes automatic input unavailable. Ordinary text budgeting and other models keep their existing rules.
+An absent `harness.contextTokens` entry uses the route default. A malformed stored map or an unreadable file limit for the visual primary makes automatic input unavailable. The grant includes the context setting's audit revision, so restoring a previous limit cannot revive a receipt. Ordinary text budgeting and other models keep their existing rules.
+
+For an eligible primary, check the raw `harness`, `socialV2` and `socialV2.media` parents before trusting the settings overlay. Each must be absent or an object. An explicit `harness.apiBaseUrl` must supply the effective endpoint. Only an unset URL or a reset may select the dependency default. A valid stored value takes precedence over the corresponding file value.
+
+Each explicit `socialV2.media` limit (`maxBytes`, `maxCount`, `maxPixels`) must satisfy the registry's integer bounds. Null and malformed limits deny automatic input. Migration leaves rejected limits in the file for correction. Absent byte and count limits use the inline request envelope. The local pixel ceiling still applies.
 
 For Mimic, a missing tool switch or `socialV2.context.inlineWakeMessages` keeps its default. A malformed parent, non-boolean switch or unreadable tool row denies the affected visual reads. Check the file parents before overlaying stored switches. Migration leaves invalid switches and context maps in the file for correction. Repair permits a new Wake but cannot restore a read already withdrawn from this Wake.
 

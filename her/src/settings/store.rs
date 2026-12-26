@@ -1162,10 +1162,10 @@ pub(super) fn read_stored_values_checked_within(
     read_overlay(conn, deadline, false)
 }
 
-// Legacy seed and read rules can turn malformed switches on or drop a
-// route limit. Preserve the distinction between invalid and absent values.
+// Legacy reads can enable malformed switches, drop a route limit or clamp
+// a media cap. Neither migration nor the visual snapshot may do that.
 fn requires_visual_validation(key: &str) -> bool {
-    key == super::HARNESS_CONTEXT_TOKENS.key || tool_index(key).is_some()
+    key == super::HARNESS_CONTEXT_TOKENS.key || key.starts_with("socialV2.media.") || tool_index(key).is_some()
 }
 
 fn read_overlay(
@@ -1188,13 +1188,12 @@ fn read_overlay(
         let Some(setting) = find(&key).filter(|setting| !setting.secret) else { continue };
         match serde_json::from_str::<Value>(&text).ok().and_then(|value| setting.storable(&value)) {
             Some(value) => values.push((setting, value)),
-            // Null is invalid for both kinds. Carry it only in the visual
+            // Null is invalid for these kinds. Carry it only in the visual
             // snapshot so the affected read or primary can decline the grant.
             None if strict_visual && requires_visual_validation(setting.key) => values.push((setting, Value::Null)),
             None if setting.confirmed() || (strict_visual && matches!(
                 setting.key,
                 "harness.model" | "harness.routes" | "harness.firstRoute" | "harness.apiBaseUrl"
-                    | "socialV2.media.maxCount" | "socialV2.media.maxBytes" | "socialV2.media.maxPixels"
             )) => return Err(InspectError::Fatal(STORAGE_ERROR.to_owned())),
             None if setting.kind.text_default().is_some() => {
                 report_refused_text(setting.key);
