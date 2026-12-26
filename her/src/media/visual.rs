@@ -1,4 +1,6 @@
 //! A live visual permission is a single-use receipt. Only the restriction survives replay.
+mod animation;
+
 use super::{video, Acquired, Budget, Limits};
 use crate::runtime::RuntimeContext;
 use crate::settings::{visual_input, visual_input_for, VisualPermission, VisualPolicy};
@@ -248,6 +250,7 @@ impl Kind {
 }
 
 struct Original {
+    source_len: usize,
     bytes: Vec<u8>,
     mime: &'static str,
     width: u32,
@@ -267,19 +270,31 @@ fn fetch_video(item: &Value, limits: Limits, budget: &Budget<'_>) -> Option<Orig
     )
     .ok()?;
     require_original_url(&fetched.url).ok()?;
-    let info = video::inspect(&fetched.bytes, limits.pixels, &|| budget.check().is_err())?;
-    Original {
-        bytes: fetched.bytes,
-        mime: info.mime,
-        width: info.width,
-        height: info.height,
-        kind: Kind::Video {
-            duration_ms: info.duration_ms,
-            frames: info.frames,
-        },
+    Original::video(fetched.bytes.len(), fetched.bytes, limits, budget)?
+        .declared(item)
+        .ok()
+}
+
+impl Original {
+    fn video(
+        source_len: usize,
+        bytes: Vec<u8>,
+        limits: Limits,
+        budget: &Budget<'_>,
+    ) -> Option<Self> {
+        let info = video::inspect(&bytes, limits.pixels, &|| budget.check().is_err())?;
+        Some(Self {
+            source_len,
+            bytes,
+            mime: info.mime,
+            width: info.width,
+            height: info.height,
+            kind: Kind::Video {
+                duration_ms: info.duration_ms,
+                frames: info.frames,
+            },
+        })
     }
-    .declared(item)
-    .ok()
 }
 
 impl Acquired for Original {
@@ -291,7 +306,7 @@ impl Acquired for Original {
         if ["file_size", "fileSize"]
             .iter()
             .filter_map(|key| metadata.get(*key))
-            .any(|value| size(value) != Some(self.bytes.len() as u64))
+            .any(|value| size(value) != Some(self.source_len as u64))
         {
             return Err("original_size_mismatch".into());
         }
@@ -303,8 +318,12 @@ impl Acquired for Original {
         if bytes.len() > limits.bytes {
             return Err("bytes_exceeded".into());
         }
-        let info = super::still::inspect(&bytes, limits.pixels).ok_or("invalid_still")?;
+        let Some(info) = super::still::inspect(&bytes, limits.pixels) else {
+            return animation::prepare(&bytes, limits, budget)
+                .ok_or_else(|| "invalid_picture".into());
+        };
         Ok(Self {
+            source_len: bytes.len(),
             bytes,
             mime: info.mime,
             width: info.width,
@@ -451,6 +470,28 @@ async fn check_grant(
         .unwrap_or(Ok(false))
 }
 
+#[derive(Clone, Copy, Default)]
+struct Slots {
+    images: usize,
+    videos: usize,
+}
+
+impl Slots {
+    fn can_fetch(self, is_video: bool) -> bool {
+        // A picture can become a video. Only a known video needs a video slot up front.
+        !is_video || self.videos < MAX_VIDEOS
+    }
+
+    fn admit(mut self, kind: Kind) -> Option<Self> {
+        match kind {
+            Kind::Image if self.images < MAX_IMAGES => self.images += 1,
+            Kind::Video { .. } if self.videos < MAX_VIDEOS => self.videos += 1,
+            _ => return None,
+        }
+        Some(self)
+    }
+}
+
 pub(crate) async fn prepare(
     context: RuntimeContext,
     cfg: &Value,
@@ -480,7 +521,7 @@ pub(crate) async fn prepare(
     let (_owner, alive) = watch::channel(());
     tokio::pin!(cutoff);
     let mut seen = std::collections::HashSet::new();
-    let (mut images, mut videos) = (0, 0);
+    let mut slots = Slots::default();
     for (index, item) in media.into_iter().enumerate().rev() {
         if batch.items.len() >= batch.permission.count
             || Instant::now() >= deadline
@@ -492,7 +533,7 @@ pub(crate) async fn prepare(
             continue;
         }
         let is_video = item["kind"] == "video";
-        if (is_video && videos == MAX_VIDEOS) || (!is_video && images == MAX_IMAGES) {
+        if !slots.can_fetch(is_video) {
             continue;
         }
         let mut bytes = (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining);
@@ -546,6 +587,7 @@ pub(crate) async fn prepare(
             };
             budget.check().ok()?;
             let Original {
+                source_len,
                 bytes,
                 mime,
                 width,
@@ -568,6 +610,7 @@ pub(crate) async fn prepare(
             // A source too costly even by itself must not consume a slot
             // or the byte allowance of a fitting sibling. Full fitting still
             // happens on the final filtered request before each submission.
+            let next = slots.admit(kind)?;
             let input = kind.tokens(width, height, &permission.model);
             if input + input.div_ceil(20) > permission.input_capacity {
                 return None;
@@ -582,7 +625,6 @@ pub(crate) async fn prepare(
             let space = ENCODED.try_acquire_many(2 * size as u32).ok()?;
             let mut uri = String::with_capacity(size);
             uri.push_str(&prefix);
-            let charged = bytes.len();
             STANDARD.encode_string(bytes, &mut uri);
             budget.check().ok()?;
             Some((
@@ -595,7 +637,8 @@ pub(crate) async fn prepare(
                     submitted: AtomicBool::new(false),
                     _space: space,
                 },
-                charged,
+                source_len,
+                next,
             ))
         });
         let withdrawn = async {
@@ -616,14 +659,43 @@ pub(crate) async fn prepare(
             }
             _ = cancel.wait_for(|v| *v) => break,
             _ = &mut cutoff => break,
-            result = task => if let Some((attachment, charged)) = result? {
+            result = task => if let Some((attachment, charged, next)) = result? {
                 remaining -= attachment.uri.len();
                 raw_remaining -= charged;
-                if is_video { videos += 1 } else { images += 1 }
+                slots = next;
                 batch.items.push(attachment);
             }
         }
     }
     batch.items.reverse();
     Ok(Arc::new(batch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, Slots};
+
+    #[test]
+    fn visual_capacity_classifies_pictures_before_charging_their_slot() {
+        let motion = Kind::Video {
+            duration_ms: 2000,
+            frames: 40,
+        };
+        let mut images = Slots::default();
+        for _ in 0..250 {
+            images = images.admit(Kind::Image).unwrap();
+        }
+        assert!(images.can_fetch(false));
+        assert!(images.admit(Kind::Image).is_none());
+        assert!(images.admit(motion).is_some());
+
+        let mut videos = Slots::default();
+        for _ in 0..64 {
+            videos = videos.admit(motion).unwrap();
+        }
+        assert!(!videos.can_fetch(true));
+        assert!(videos.can_fetch(false));
+        assert!(videos.admit(motion).is_none());
+        assert!(videos.admit(Kind::Image).is_some());
+    }
 }

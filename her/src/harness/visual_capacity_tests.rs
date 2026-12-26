@@ -830,3 +830,107 @@ async fn visual_wake_allows_for_duplicate_sources_in_omission_labels() {
         "omission reason excludes duplicates"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn visual_capacity_counts_animated_pictures_as_videos_and_charges_raw_source_bytes() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let gif = crate::media_normalize::fixtures::gif(2, 16, 16);
+    let still = crate::media_normalize::fixtures::still(image::ImageFormat::Png, 768, 512, false);
+    let exact = gif.len() + still.len();
+    assert!(exact > 262_144); // above the operator setting's minimum
+    for short in [1, 0] {
+        let mut rig = rig("visual-motion-count", json!({"model":"qwen4-max"}), None).await;
+        rig.cfg["socialV2"]["media"]["maxBytes"] = json!(exact - short);
+        rig.context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                rig.cfg.to_string().as_bytes(),
+            )
+            .unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let crate::settings::VisualPolicy::Enabled(permission) =
+            crate::settings::visual_input(&rig.context, "private:8808", end).unwrap()
+        else {
+            panic!("eligible primary")
+        };
+        // Acquire the GIF first. Only its original length should reduce the
+        // available download bytes for the older PNG.
+        let media = vec![
+            json!({"kind":"image","file":"still","file_size":still.len()}),
+            json!({"kind":"image","file":"motion","file_size":gif.len()}),
+        ];
+        let (_owner, cancel) = tokio::sync::watch::channel(false);
+        let prepare = crate::media::visual::prepare(
+            rig.context.clone(),
+            &rig.cfg,
+            media,
+            permission.into(),
+            end,
+            cancel,
+            std::future::pending(),
+        );
+        let mut fetched = Vec::new();
+        let gateway = async {
+            loop {
+                let (mut socket, _) = rig.model.accept().await.unwrap();
+                let req = read_body(&mut socket).await;
+                let file = req["file"].as_str().unwrap();
+                fetched.push(file.to_owned());
+                let data = match file {
+                    "motion" => STANDARD.encode(&gif),
+                    "still" => STANDARD.encode(&still),
+                    _ => panic!("unexpected image request"),
+                };
+                let body = json!({"status":"ok","data":{"base64":data}}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        };
+        let batch = tokio::select! {batch=prepare=>batch.unwrap(), _=gateway=>unreachable!()};
+        assert_eq!(fetched, &["motion", "still"][..2 - short]);
+        let server = serve(rig.model.clone(), vec![text("ok")]);
+        ended(&mut admit_visual_delivery(
+            &rig,
+            TurnDelivery {
+                visuals: Some(batch),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let request = server.await.unwrap().pop().unwrap();
+        let videos = video_parts(&request);
+        assert_eq!(videos.len(), 1, "motion has independent slots");
+        let avi = videos[0]["video_url"]["url"].as_str().unwrap();
+        assert!(avi.starts_with("data:video/x-msvideo;base64,"));
+        let wire = request.to_string();
+        assert_eq!(wire.matches("data:image/png;base64,").count(), 1 - short);
+        assert_eq!(wire.contains("不可用"), short == 1);
+        if short == 1 {
+            continue;
+        }
+        // Replay the captured conversion at the request boundary without
+        // racing hundreds of serial gateway calls against the turn deadline.
+        let cfg = json!({"model":"qwen4-max"});
+        let mut pictures = vec![visual_png(); 250];
+        pictures.insert(0, avi.to_owned());
+        let (request, _) = video_peer(cfg.clone(), "http://127.0.0.1/", pictures).await;
+        assert_eq!(video_parts(&request).len(), 1);
+        let wire = request.to_string();
+        assert_eq!(wire.matches("data:image/png;base64,").count(), 250);
+        assert!(wire.contains("[视频1]"));
+
+        let mut motions = vec![avi.to_owned(); 65];
+        motions.insert(0, visual_png());
+        let (request, _) = video_peer(cfg, "http://127.0.0.1/", motions).await;
+        assert_eq!(video_parts(&request).len(), 64);
+        let wire = request.to_string();
+        assert_eq!(wire.matches("data:image/png;base64,").count(), 1);
+        assert!(wire.contains("[图片1]") && !wire.contains("[视频2]") && wire.contains("[视频3]"));
+    }
+}

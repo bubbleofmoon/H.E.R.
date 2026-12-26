@@ -76,9 +76,9 @@ pub fn image_dimensions(b: &[u8]) -> Option<(u64, u64)> {
 }
 pub const MAX_OUTPUT_BYTES: usize = 96 * 1024;
 const PASS_BYTES: usize = 64 * 1024;
-const MAX_FRAMES: usize = 256;
-const MAX_FRAME_PIXELS: u64 = 128_000_000;
-const WORK_MEMORY: u64 = 192 * 1024 * 1024;
+pub(crate) const MAX_FRAMES: usize = 256;
+pub(crate) const MAX_FRAME_PIXELS: u64 = 128_000_000;
+pub(crate) const WORK_MEMORY: u64 = 192 * 1024 * 1024;
 // Serialize decoder/encoder working sets within a process, including concurrent HTTP calls.
 pub(crate) static DECODE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -273,7 +273,7 @@ fn normalize_inner(bytes: &[u8], max_pixels: u64) -> Result<Normalized, Normaliz
     }
     let frame_budget = MAX_FRAMES.min((MAX_FRAME_PIXELS / pixels) as usize).max(1);
     let plan = match format {
-        ImageFormat::Gif => gif_frame_count(bytes, w, h, frame_budget)?,
+        ImageFormat::Gif => gif_frame_count(bytes, w, h, frame_budget, false)?,
         ImageFormat::WebP => webp_frame_count(bytes, w, h, frame_budget)?,
         _ => FramePlan {
             count: 1,
@@ -469,11 +469,17 @@ fn skip_subblocks(bytes: &[u8], pos: &mut usize) -> Result<(), NormalizeError> {
     }
 }
 
+pub(crate) fn complete_gif_frames(bytes: &[u8], w: u64, h: u64, limit: usize) -> Option<usize> {
+    let plan = gif_frame_count(bytes, w, h, limit, true).ok()?;
+    (!plan.truncated).then_some(plan.count)
+}
+
 fn gif_frame_count(
     bytes: &[u8],
     w: u64,
     h: u64,
     frame_budget: usize,
+    strict: bool,
 ) -> Result<FramePlan, NormalizeError> {
     let packed = *bytes.get(10).ok_or(NormalizeError::GifMalformed)?;
     let mut pos = 13
@@ -486,6 +492,7 @@ fn gif_frame_count(
         return Err(NormalizeError::GifMalformed);
     }
     let mut count = 0;
+    let mut control = false;
     loop {
         let tag = *bytes.get(pos).ok_or(if count > 0 {
             NormalizeError::GifMissingTrailer
@@ -495,7 +502,7 @@ fn gif_frame_count(
         pos += 1;
         match tag {
             0x3b => {
-                return if count > 0 {
+                return if count > 0 && (!strict || (!control && pos == bytes.len())) {
                     Ok(FramePlan {
                         count,
                         truncated: false,
@@ -505,10 +512,22 @@ fn gif_frame_count(
                 };
             }
             0x21 => {
+                if strict {
+                    // The decoder defaults reserved disposal to Keep. Reject ambiguous
+                    // controls and unsupported graphic rendering blocks instead.
+                    match bytes.get(pos..) {
+                        Some([0xf9, 4, flags, _, _, _, 0, ..]) if !control && flags & 0xf2 == 0 => {
+                            control = true
+                        }
+                        Some([0xff | 0xfe, ..]) => (),
+                        _ => return Err(NormalizeError::GifMalformed),
+                    }
+                }
                 pos += 1;
                 skip_subblocks(bytes, &mut pos)?;
             }
             0x2c => {
+                control = false;
                 let desc = bytes
                     .get(pos..pos + 9)
                     .ok_or(NormalizeError::GifMalformed)?;
@@ -699,6 +718,11 @@ pub(crate) fn webp_decode_safe(bytes: &[u8], w: u64, h: u64) -> Option<bool> {
         Err(NormalizeError::WebpUnsupportedLossless) => Some(false),
         Err(_) => None,
     }
+}
+
+pub(crate) fn complete_webp_frames(bytes: &[u8], w: u64, h: u64, limit: usize) -> Option<usize> {
+    let plan = webp_frame_count(bytes, w, h, limit).ok()?;
+    (webp_is_animated(bytes) && !plan.truncated).then_some(plan.count)
 }
 
 fn webp_frame_count(
