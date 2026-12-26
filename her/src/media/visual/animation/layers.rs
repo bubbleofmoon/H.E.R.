@@ -36,7 +36,9 @@ impl Layer {
         }
         let mut reader = ImageReader::with_format(Cursor::new(data), format);
         let mut limits = image::Limits::default();
-        limits.max_alloc = Some(2 * 1024 * 1024);
+        // into_decoder leaves the output raster to DynamicImage::from_decoder.
+        // prepare budgets that raster by pixel count separately from codec scratch.
+        limits.max_alloc = Some(super::CODEC_SCRATCH);
         limits.max_image_width = Some(self.width);
         limits.max_image_height = Some(self.height);
         reader.limits(limits);
@@ -52,6 +54,7 @@ impl Layer {
         } else {
             imageops::replace(canvas, &layer, self.x.into(), self.y.into());
         }
+        drop(layer);
         output.push(canvas, self.delay)?;
         if let Some(restore) = previous {
             *canvas = restore;
@@ -132,7 +135,9 @@ pub(super) fn png_count(bytes: &[u8], limit: usize, budget: &Budget<'_>) -> Opti
                 let n = be32(data)? as usize;
                 return (1..=limit).contains(&n).then_some(n);
             }
-            b"acTL" | b"fcTL" | b"fdAT" | b"IDAT" | b"IEND" => return None,
+            // The default image's fcTL and acTL may appear in either order
+            // before IDAT. The playback pass checks every frame control.
+            b"acTL" | b"fdAT" | b"IDAT" | b"IEND" => return None,
             _ => (),
         }
     }
@@ -175,7 +180,7 @@ pub(super) fn png(
         let (tag, data) = png_chunk(&mut chunks)?;
         idat_ended |= idat && tag != b"IDAT";
         if matches!(tag, b"fcTL" | b"fdAT") {
-            if !active || be32(data)? != sequence {
+            if be32(data)? != sequence {
                 return None;
             }
             sequence += 1;

@@ -207,6 +207,23 @@ fn encoded(image: RgbaImage, format: ImageFormat) -> Vec<u8> {
 }
 
 fn webp() -> Vec<u8> {
+    webp_frames(
+        32,
+        24,
+        [
+            (0, 32, RED, 255, 0, 2),
+            (0, 16, BLUE, 255, 130, 3),
+            (16, 16, GREEN, 255, 260, 2),
+            (0, 32, BLUE, 128, 800, 0),
+        ],
+    )
+}
+
+fn webp_frames(
+    canvas: u32,
+    height: u32,
+    frames: impl IntoIterator<Item = (u32, u32, [u8; 3], u8, u32, u8)>,
+) -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
         out.extend(tag);
         out.extend((data.len() as u32).to_le_bytes());
@@ -216,17 +233,18 @@ fn webp() -> Vec<u8> {
         }
     }
     let mut data = b"RIFF    WEBP".to_vec();
-    chunk(&mut data, b"VP8X", &[18, 0, 0, 0, 31, 0, 0, 23, 0, 0]);
+    let mut header = vec![18, 0, 0, 0];
+    header.extend(&(canvas - 1).to_le_bytes()[..3]);
+    header.extend(&(height - 1).to_le_bytes()[..3]);
+    chunk(&mut data, b"VP8X", &header);
     chunk(&mut data, b"ANIM", &[0; 6]);
-    for (x, width, color, alpha, delay, flags) in [
-        (0, 32, RED, 255, 0u32, 2),
-        (0, 16, BLUE, 255, 130, 3),
-        (16, 16, GREEN, 255, 260, 2),
-        (0, 32, BLUE, 128, 800, 0),
-    ] {
-        let image = encoded(solid(width, color, alpha), ImageFormat::WebP);
-        let mut frame = vec![x / 2, 0, 0, 0, 0, 0, width as u8 - 1, 0, 0, 23, 0, 0];
-        frame.extend(&delay.to_le_bytes()[..3]);
+    for (x, width, [r, g, b], alpha, delay, flags) in frames {
+        let pixels = RgbaImage::from_pixel(width, height, Rgba([r, g, b, alpha]));
+        let image = encoded(pixels, ImageFormat::WebP);
+        let mut frame = vec![];
+        for field in [x / 2, 0, width - 1, height - 1, delay] {
+            frame.extend(&field.to_le_bytes()[..3]);
+        }
         frame.push(flags);
         frame.extend(&image[12..]);
         chunk(&mut data, b"ANMF", &frame);
@@ -281,8 +299,45 @@ fn apng() -> Vec<u8> {
     out
 }
 
-fn playback(data: &[u8], expected: &[(u32, [u8; 3], [u8; 3])]) {
-    let mut samples = read_avi(data, (32, 24)).into_iter();
+// The default image participates in playback.
+fn full_apng(width: u32, height: u32, count: u8) -> Vec<u8> {
+    let frame = |pixel| {
+        encoded(
+            RgbaImage::from_pixel(width, height, Rgba(pixel)),
+            ImageFormat::Png,
+        )
+    };
+    let first = frame([240, 0, 0, 128]);
+    let mut out = first[..33].to_vec();
+    png_chunk(&mut out, b"acTL", &[0, 0, 0, count, 0, 0, 0, 0]);
+    let mut control = 0u32.to_be_bytes().to_vec();
+    control.extend(&first[16..24]);
+    control.extend([0; 8]);
+    control.extend([0, 1, 0, 1, 0, 0]); // one second, replace canvas
+    png_chunk(&mut out, b"fcTL", &control);
+    if count == 1 {
+        out.extend(&first[33..]);
+        return out;
+    }
+    out.extend(&first[33..first.len() - 12]);
+    let second = frame([0, 240, 0, 128]);
+    control[3] = 1;
+    png_chunk(&mut out, b"fcTL", &control);
+    let mut chunks = &second[33..second.len() - 12];
+    let mut raw = 2u32.to_be_bytes().to_vec();
+    while !chunks.is_empty() {
+        let size = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+        assert_eq!(&chunks[4..8], b"IDAT");
+        raw.extend(&chunks[8..8 + size]);
+        chunks = &chunks[12 + size..];
+    }
+    png_chunk(&mut out, b"fdAT", &raw);
+    png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn playback(data: &[u8], size: (u32, u32), expected: &[(u32, [u8; 3], [u8; 3])]) {
+    let mut samples = read_avi(data, size).into_iter();
     for &(duration, left, right) in expected {
         let mut elapsed = 0;
         while elapsed < duration {
@@ -304,6 +359,138 @@ fn playback(data: &[u8], expected: &[(u32, [u8; 3], [u8; 3])]) {
 }
 
 #[test]
+fn automatic_visual_input_admin_plays_large_rgba_layers() {
+    let mut rig = Rig::new(
+        "admin-motion",
+        Seed {
+            mode: "closed-agent",
+            config: json!({"harness":{"model":"qwen4-max"}}),
+            ..Default::default()
+        },
+    );
+    let webp = webp_frames(
+        800,
+        800,
+        [(0, 800, BLUE, 128, 1000, 2), (0, 800, RED, 128, 1000, 2)],
+    );
+    let segments = pictures(&mut rig, vec![webp, full_apng(800, 800, 2)]);
+    rig.start();
+    rig.push(private_event(19608, OWNER, "owner", segments));
+    let prompt = rig.wait_prompts(1).remove(0);
+    let clips = videos(&lock(&rig.model.requests)[0]);
+    assert_eq!(
+        clips.len(),
+        2,
+        "Admin agent expected full WebP and APNG playback"
+    );
+    assert!(prompt.images.is_empty() && !prompt.text.contains("不可用"));
+    // Half-transparent channels over the white video matte.
+    let red = [247, 127, 127];
+    let green = [127, 247, 127];
+    let blue = [127, 127, 247];
+    media_fixtures::evidence("admin-webp.avi", &clips[0]);
+    media_fixtures::evidence("admin-apng.avi", &clips[1]);
+    playback(
+        &clips[0],
+        (800, 800),
+        &[(1000, blue, blue), (1000, red, red)],
+    );
+    playback(
+        &clips[1],
+        (800, 800),
+        &[(1000, red, red), (1000, green, green)],
+    );
+}
+
+#[test]
+fn automatic_visual_input_allows_first_frame_control_before_animation_control() {
+    let mut rig = motion_rig("qwen3.8-flash");
+    let mut valid = full_apng(32, 24, 2);
+    // After IHDR, move the 20-byte acTL past the 38-byte fcTL. Both precede IDAT.
+    valid[33..91].rotate_left(20);
+    let mut missing = valid.clone();
+    missing.drain(71..91);
+    let mut duplicate = valid.clone();
+    duplicate.splice(71..71, valid[71..91].iter().copied());
+    let mut duplicate_frame = valid.clone();
+    duplicate_frame.splice(71..71, valid[33..71].iter().copied());
+    let mut bad_sequence = valid.clone();
+    let mut control = valid[41..67].to_vec();
+    control[3] = 1;
+    let mut wrong = vec![];
+    png_chunk(&mut wrong, b"fcTL", &control);
+    bad_sequence.splice(33..71, wrong);
+    let segments = pictures(
+        &mut rig,
+        vec![valid, missing, duplicate, duplicate_frame, bad_sequence],
+    );
+    rig.start();
+    rig.push(group_event(19609, 1001, "tester", "", segments));
+    let prompt = rig.wait_prompts(1).remove(0);
+    let clips = videos(&lock(&rig.model.requests)[0]);
+    assert_eq!(clips.len(), 1, "only the reordered APNG should play");
+    assert!(prompt.images.is_empty() && prompt.text.contains("不可用"));
+    media_fixtures::evidence("early-fctl.avi", &clips[0]);
+    let red = [247, 127, 127];
+    let green = [127, 247, 127];
+    playback(
+        &clips[0],
+        (32, 24),
+        &[(1000, red, red), (1000, green, green)],
+    );
+}
+
+#[test]
+fn automatic_visual_input_single_frame_png_uses_only_still_workspace() {
+    let mut rig = motion_rig("qwen4-max");
+    // This canvas fits the still workspace. A second, taller canvas exceeds
+    // the decode limit even without allocating any video output.
+    let segments = pictures(
+        &mut rig,
+        vec![full_apng(2560, 2500, 1), full_apng(2560, 2700, 1)],
+    );
+    rig.start();
+    rig.push(group_event(19610, 1001, "tester", "", segments));
+    let prompt = rig.wait_prompts(1).remove(0);
+    assert_eq!(prompt.images.len(), 1, "expected one lossless still");
+    assert!(prompt.text.contains("不可用"));
+    assert!(videos(&lock(&rig.model.requests)[0]).is_empty());
+    let still = STANDARD
+        .decode(
+            prompt.images[0]
+                .strip_prefix("data:image/png;base64,")
+                .unwrap(),
+        )
+        .unwrap();
+    media_fixtures::evidence("single-apng.png", &still);
+    let pixels = image::load_from_memory(&still).unwrap().into_rgba8();
+    assert_eq!(pixels.dimensions(), (2560, 2500));
+    assert_eq!(pixels.get_pixel(1280, 1250).0, [240, 0, 0, 128]);
+}
+
+#[test]
+fn non_target_chat_samples_webp_as_stills() {
+    let mut rig = motion_rig("ticket12-model");
+    let segments = pictures(&mut rig, vec![media_fixtures::webp_animation(9)]);
+    rig.start();
+    rig.push(group_event(19611, 1001, "tester", "", segments));
+    let prompt = rig.wait_prompts(1).remove(0);
+    let requests = lock(&rig.model.requests);
+    assert_eq!(requests[0]["model"], "ticket12-model");
+    assert!(videos(&requests[0]).is_empty());
+    assert!(prompt.text.contains("动图，共 9 帧，已均匀抽取 8 帧"));
+    assert_eq!(prompt.images.len(), 8);
+    // Blue channel of the fixture at source frames 0 through 6 and 8.
+    for (uri, blue) in prompt.images.iter().zip([0, 13, 26, 39, 52, 65, 78, 104]) {
+        let jpeg = STANDARD
+            .decode(uri.strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        let rgb = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+        assert!(rgb.get_pixel(0, 0)[2].abs_diff(blue) <= 5);
+    }
+}
+
+#[test]
 fn automatic_visual_input_plays_composed_frames_in_order_and_keeps_a_single_frame_lossless() {
     let mut rig = motion_rig("qwen4-max");
     let segments = pictures(&mut rig, vec![gif(false), webp(), apng(), gif(true)]);
@@ -317,6 +504,7 @@ fn automatic_visual_input_plays_composed_frames_in_order_and_keeps_a_single_fram
     }
     playback(
         &clips[0],
+        (32, 24),
         &[
             (500, RED, RED),
             (500, BLUE, RED),
@@ -327,6 +515,7 @@ fn automatic_visual_input_plays_composed_frames_in_order_and_keeps_a_single_fram
     let blue_matte = [127, 127, 247];
     playback(
         &clips[1],
+        (32, 24),
         &[
             (10, RED, RED),
             (130, BLUE, RED),
@@ -338,6 +527,7 @@ fn automatic_visual_input_plays_composed_frames_in_order_and_keeps_a_single_fram
     // The poster is excluded. Background followed by Previous restores a clear left half.
     playback(
         &clips[2],
+        (32, 24),
         &[
             (330, RED, RED),
             (340, BLUE, RED),

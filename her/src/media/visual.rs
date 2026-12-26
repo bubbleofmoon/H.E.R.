@@ -456,6 +456,28 @@ async fn check_grant(
         .unwrap_or(Ok(false))
 }
 
+#[derive(Clone, Copy, Default)]
+struct Slots {
+    images: usize,
+    videos: usize,
+}
+
+impl Slots {
+    fn can_fetch(self, is_video: bool) -> bool {
+        // A picture can become a video. Only a known video needs a video slot up front.
+        !is_video || self.videos < MAX_VIDEOS
+    }
+
+    fn admit(mut self, kind: Kind) -> Option<Self> {
+        match kind {
+            Kind::Image if self.images < MAX_IMAGES => self.images += 1,
+            Kind::Video { .. } if self.videos < MAX_VIDEOS => self.videos += 1,
+            _ => return None,
+        }
+        Some(self)
+    }
+}
+
 pub(crate) async fn prepare(
     context: RuntimeContext,
     cfg: &Value,
@@ -485,7 +507,7 @@ pub(crate) async fn prepare(
     let (_owner, alive) = watch::channel(());
     tokio::pin!(cutoff);
     let mut seen = std::collections::HashSet::new();
-    let (mut images, mut videos) = (0, 0);
+    let mut slots = Slots::default();
     for (index, item) in media.into_iter().enumerate().rev() {
         if batch.items.len() >= batch.permission.count
             || Instant::now() >= deadline
@@ -497,8 +519,7 @@ pub(crate) async fn prepare(
             continue;
         }
         let is_video = item["kind"] == "video";
-        // A picture may become a video. Count it only once the file is known.
-        if is_video && videos == MAX_VIDEOS {
+        if !slots.can_fetch(is_video) {
             continue;
         }
         let mut bytes = (remaining.min(MAX_URI).saturating_sub(22) / 4 * 3).min(raw_remaining);
@@ -575,11 +596,7 @@ pub(crate) async fn prepare(
             // A source too costly even by itself must not consume a slot
             // or the byte allowance of a fitting sibling. Full fitting still
             // happens on the final filtered request before each submission.
-            match kind {
-                Kind::Image if images == MAX_IMAGES => return None,
-                Kind::Video { .. } if videos == MAX_VIDEOS => return None,
-                _ => (),
-            }
+            let next = slots.admit(kind)?;
             let input = kind.tokens(width, height, &permission.model);
             if input + input.div_ceil(20) > permission.input_capacity {
                 return None;
@@ -607,6 +624,7 @@ pub(crate) async fn prepare(
                     _space: space,
                 },
                 source_len,
+                next,
             ))
         });
         let withdrawn = async {
@@ -627,17 +645,43 @@ pub(crate) async fn prepare(
             }
             _ = cancel.wait_for(|v| *v) => break,
             _ = &mut cutoff => break,
-            result = task => if let Some((attachment, charged)) = result? {
+            result = task => if let Some((attachment, charged, next)) = result? {
                 remaining -= attachment.uri.len();
                 raw_remaining -= charged;
-                match attachment.kind {
-                    Kind::Image => images += 1,
-                    Kind::Video { .. } => videos += 1,
-                }
+                slots = next;
                 batch.items.push(attachment);
             }
         }
     }
     batch.items.reverse();
     Ok(Arc::new(batch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, Slots};
+
+    #[test]
+    fn visual_capacity_classifies_pictures_before_charging_their_slot() {
+        let motion = Kind::Video {
+            duration_ms: 2000,
+            frames: 40,
+        };
+        let mut images = Slots::default();
+        for _ in 0..250 {
+            images = images.admit(Kind::Image).unwrap();
+        }
+        assert!(images.can_fetch(false));
+        assert!(images.admit(Kind::Image).is_none());
+        assert!(images.admit(motion).is_some());
+
+        let mut videos = Slots::default();
+        for _ in 0..64 {
+            videos = videos.admit(motion).unwrap();
+        }
+        assert!(!videos.can_fetch(true));
+        assert!(videos.can_fetch(false));
+        assert!(videos.admit(motion).is_none());
+        assert!(videos.admit(Kind::Image).is_some());
+    }
 }

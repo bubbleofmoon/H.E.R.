@@ -7,6 +7,8 @@ use crate::media_normalize::{self, DECODE_GATE, MAX_FRAMES, MAX_FRAME_PIXELS, WO
 use image::{AnimationDecoder, ImageDecoder, ImageEncoder, ImageFormat, RgbaImage};
 use std::io::{self, Cursor, Write};
 
+const CODEC_SCRATCH: u64 = 2 * 1024 * 1024;
+
 struct Frame {
     range: std::ops::Range<usize>,
     delay: (u32, u32),
@@ -125,21 +127,21 @@ pub(super) fn prepare(bytes: &[u8], limits: Limits, budget: &Budget<'_>) -> Opti
         ImageFormat::Png => layers::png_count(bytes, limit, budget)?,
         _ => return None,
     };
-    let cap = if count == 1 {
+    let (cap, avi_cap) = if count == 1 {
         if w.min(h) <= 10 || w.max(h) > 7680 || w.min(h) > 4320 || w.max(h) > w.min(h) * 200 {
             return None;
         }
-        (super::MAX_URI - 22) / 4 * 3
+        ((super::MAX_URI - 22) / 4 * 3, 0)
     } else {
-        video::MAX_BYTES
+        (video::MAX_BYTES, video::MAX_BYTES)
     };
     // Canvas, disposal, decoded rectangle, color conversion and codec buffers.
     // Include the source, a rebuilt subimage, compressed frames and final AVI.
     let work = pixels * if format == ImageFormat::Png { 24 } else { 16 }
         + bytes.len() as u64 * 3
         + cap as u64
-        + video::MAX_BYTES as u64
-        + 2 * 1024 * 1024;
+        + avi_cap as u64
+        + CODEC_SCRATCH;
     if work > WORK_MEMORY {
         return None;
     }
