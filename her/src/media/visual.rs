@@ -355,8 +355,13 @@ pub(crate) async fn prepare(
         if !size_allowed(&item, limits.bytes) {
             continue;
         }
-        if !batch.current(&context, deadline) {
+        // The download cutoff is not permission expiry. Bound policy reads by
+        // the turn itself, just as we do on the final check before submission.
+        if !batch.current(&context, turn_end) {
             batch.images.clear();
+            break;
+        }
+        if Instant::now() >= deadline {
             break;
         }
         let Some(permit) = super::admit_source() else {
@@ -410,20 +415,20 @@ pub(crate) async fn prepare(
         let withdrawn = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                if !batch.current(&context, deadline) {
+                if !batch.current(&context, turn_end) {
                     break;
                 }
             }
         };
         tokio::select! {
             biased;
+            _ = tokio::time::sleep_until(deadline.into()) => break,
             _ = withdrawn => {
                 batch.images.clear();
                 break;
             }
             _ = cancel.wait_for(|v| *v) => break,
             _ = &mut cutoff => break,
-            _ = tokio::time::sleep_until(deadline.into()) => break,
             result = task => if let Some((image, charged)) = result? {
                 remaining -= image.uri.len();
                 raw_remaining -= charged;

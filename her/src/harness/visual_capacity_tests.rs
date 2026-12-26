@@ -1,3 +1,65 @@
+#[tokio::test(flavor = "current_thread")]
+async fn visual_capacity_keeps_completed_original_when_a_sibling_times_out() {
+    let rig = rig("visual-deadline", json!({"model":"qwen4-max"}), None).await;
+    let end = std::time::Instant::now() + Duration::from_secs(2);
+    let crate::settings::VisualPolicy::Enabled(permission) =
+        crate::settings::visual_input(&rig.context, "private:8808", end).unwrap()
+    else {
+        panic!("eligible primary")
+    };
+    let (_owner, cancel) = tokio::sync::watch::channel(false);
+    let media = ["blocked.png", "ready.png"].map(|file| json!({"kind":"image","file":file}));
+    let preparation = crate::media::visual::prepare(
+        rig.context.clone(),
+        &rig.cfg,
+        media.into(),
+        permission.into(),
+        end,
+        cancel,
+        std::future::pending(),
+    );
+    tokio::pin!(preparation);
+    let uri = visual_png();
+    let gateway = async {
+        let (mut fast, _) = rig.model.accept().await.unwrap();
+        assert_eq!(read_body(&mut fast).await["file"], "ready.png");
+        let body = json!({"status":"ok","data":{"base64":uri}}).to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        fast.write_all(reply.as_bytes()).await.unwrap();
+        fast.shutdown().await.unwrap();
+        let (mut slow, _) = rig.model.accept().await.unwrap();
+        assert_eq!(read_body(&mut slow).await["file"], "blocked.png");
+        slow
+    };
+    let mut blocked = tokio::select! {
+        slow = gateway => slow,
+        _ = &mut preparation => panic!("second gateway request never arrived"),
+    };
+    // Resume preparation only after the gateway sees the download time out.
+    // Its permission poll and deadline are both ready on the same turn.
+    let closed = tokio::time::timeout_at(end.into(), blocked.read(&mut [0]))
+        .await
+        .unwrap();
+    assert_eq!(closed.unwrap(), 0);
+    let batch = preparation.await.unwrap();
+    let server = serve(rig.model.clone(), vec![text("ok")]);
+    let mut turn = admit_visual_delivery(
+        &rig,
+        TurnDelivery {
+            visuals: Some(batch),
+            ..Default::default()
+        },
+    );
+    assert_eq!(ended(&mut turn).await.unwrap(), "ok");
+    let request = server.await.unwrap().pop().unwrap();
+    let wire = request.to_string();
+    assert!(wire.contains("describe this") && wire.contains("不可用"));
+    assert!(wire.contains(&uri), "completed original lost on timeout");
+}
+
 // Only the body class uses the fixture URL. The actual POST is always loopback.
 #[tokio::test(flavor = "current_thread")]
 async fn visual_capacity_applies_the_complete_inline_envelope() {
