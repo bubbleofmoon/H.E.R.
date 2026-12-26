@@ -5,22 +5,28 @@ use std::sync::mpsc::{channel, Receiver};
 type Requests = Receiver<(Value, TcpStream)>;
 
 fn fixture(label: &str, quiet: i64) -> (Rig, Requests) {
+    configured(label, quiet, |_| {})
+}
+
+fn configured(label: &str, quiet: i64, configure: impl FnOnce(&mut Value)) -> (Rig, Requests) {
+    let mut config = json!({
+        "allow":{"groups":[GROUP_ID,420043],"private":[OWNER,STRANGER]},
+        "harness":{"model":"qwen4-max"},
+        "socialV2":{
+            "proactive":{"enabled":false},
+            "wake":{"batchWindowMs":1000,"maxWakeConfigReminders":1,"preSleepWaitEnabled":false},
+            "wait":{"batchWindowMs":1,"batchMaxMs":20000},
+            "reply":{"wakeQuietMs":1,"quietMinMs":quiet,"quietMedianMs":quiet,"quietMaxMs":quiet,
+                "urgentQuietMinMs":1,"urgentQuietMedianMs":1,"urgentQuietMaxMs":1},
+            "send":{"firstGapEnabled":false}
+        }
+    });
+    configure(&mut config);
     let rig = Rig::new(
         label,
         Seed {
             mode: "mimic",
-            config: json!({
-                "allow":{"groups":[GROUP_ID,420043],"private":[OWNER,STRANGER]},
-                "harness":{"model":"qwen4-max"},
-                "socialV2":{
-                    "proactive":{"enabled":false},
-                    "wake":{"batchWindowMs":1000,"maxWakeConfigReminders":1,"preSleepWaitEnabled":false},
-                    "wait":{"batchWindowMs":1,"batchMaxMs":20000},
-                    "reply":{"wakeQuietMs":1,"quietMinMs":quiet,"quietMedianMs":quiet,"quietMaxMs":quiet,
-                        "urgentQuietMinMs":1,"urgentQuietMedianMs":1,"urgentQuietMaxMs":1},
-                    "send":{"firstGapEnabled":false}
-                }
-            }),
+            config,
             ..Seed::default()
         },
     );
@@ -91,11 +97,11 @@ fn recent() -> Call {
     )
 }
 
-fn unread(id: &str, key: &str) -> Call {
+fn unread(id: &str, key: &str, after: i64) -> Call {
     (
         id.into(),
         "qq_get_unread_messages".into(),
-        json!({"key":key,"token":"","afterSeq":1}),
+        json!({"key":key,"token":"","afterSeq":after}),
     )
 }
 
@@ -143,7 +149,7 @@ fn finish(rig: &Rig, mut stream: TcpStream) {
     );
 }
 
-fn packet(request: &Value, id: &str) -> Value {
+fn outcome(request: &Value, id: &str) -> Value {
     let result = request["messages"]
         .as_array()
         .unwrap()
@@ -152,6 +158,11 @@ fn packet(request: &Value, id: &str) -> Value {
         .expect("matching tool result");
     let outcome: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
     assert_ne!(outcome["isError"], true, "{outcome}");
+    outcome
+}
+
+fn packet(request: &Value, id: &str) -> Value {
+    let outcome = outcome(request, id);
     serde_json::from_str(outcome["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
@@ -392,7 +403,7 @@ fn automatic_visual_unread_binds_idless_rows_to_their_complete_tool_group() {
         "qq_social_state".into(),
         json!({"key":GROUP_KEY,"token":""}),
     );
-    calls(stream, vec![unread("read", GROUP_KEY), sibling]);
+    calls(stream, vec![unread("read", GROUP_KEY, 1), sibling]);
     let (first, stream) = rx.recv_timeout(LONG).expect("first unread result");
     assert_eq!(packet(&first, "read")["messages"][0]["seq"], 2);
     assert_eq!(packet(&first, "state")["unreadCount"], 2);
@@ -415,7 +426,7 @@ fn automatic_visual_unread_binds_idless_rows_to_their_complete_tool_group() {
     ));
     assert!(wait_for(LONG, || hf129_decisions(&rig).len() >= 3));
     // A read-only ID may be reused in another assistant group.
-    calls(stream, vec![unread("read", GROUP_KEY)]);
+    calls(stream, vec![unread("read", GROUP_KEY, 1)]);
     let (again, stream) = rx.recv_timeout(LONG).expect("second unread result");
     let rows = packet(&again, "read");
     assert_eq!(rows["messages"][0]["seq"], 2);
@@ -491,7 +502,7 @@ fn automatic_visual_cancel_discards_an_inflight_unread_download() {
         vec![text_seg("withdrawn update"), photo("ticket24-hold.gif")],
     ));
     assert!(wait_for(LONG, || hf129_decisions(&rig).len() >= 2));
-    calls(stream, vec![unread("read", GROUP_KEY)]);
+    calls(stream, vec![unread("read", GROUP_KEY, 1)]);
     assert!(wait_for(LONG, || rig.gateway_calls("get_image") > 0
         || lock(&rig.model.requests).len() > 1));
     let started = rig.gateway_calls("get_image");
@@ -553,9 +564,9 @@ fn automatic_visual_unread_separates_conversations_with_matching_ids_and_sequenc
     rig.push(event("first.png"));
     rig.push(other(event("second.png")));
     assert!(wait_for(LONG, || hf129_decisions(&rig).len() >= 4));
-    calls(first, vec![unread("read", GROUP_KEY)]);
+    calls(first, vec![unread("read", GROUP_KEY, 1)]);
     let (a, mut first) = rx.recv_timeout(LONG).expect("first group read");
-    calls(second, vec![unread("read", "group:420043")]);
+    calls(second, vec![unread("read", "group:420043", 1)]);
     let (b, mut second) = rx.recv_timeout(LONG).expect("other group read");
     write_sse_text(&mut first, "done");
     write_sse_text(&mut second, "done");
@@ -569,5 +580,255 @@ fn automatic_visual_unread_separates_conversations_with_matching_ids_and_sequenc
     originals(&b, "read", &[("[seq=2 图片1]", 52)]);
     assert_eq!(a.to_string().matches("data:image/").count(), 1);
     assert_eq!(b.to_string().matches("data:image/").count(), 1);
+    assert_eq!(rig.gateway_calls("get_image"), 2);
+}
+
+// Wait for admission before changing live settings or issuing a read.
+fn arrive(rig: &Rig, id: i64, seq: i64, segments: Vec<Value>) {
+    rig.push(group_event(id, 1001, "tester", "", segments));
+    assert!(wait_for(LONG, || rig.data_json("social-v2.json")
+        ["conversations"][GROUP_KEY]["lastUnreadSeq"]
+        == seq));
+}
+
+fn read_after(rx: &Requests, stream: TcpStream, id: &str, after: i64) -> (Value, TcpStream) {
+    calls(stream, vec![unread(id, GROUP_KEY, after)]);
+    rx.recv_timeout(LONG).expect("unread continuation")
+}
+
+fn without_visual(request: &Value) {
+    let wire = request.to_string();
+    assert!(
+        !wire.contains("data:image/")
+            && !wire.contains("[seq=")
+            && !wire.contains("部分图片或视频不可用")
+            && !wire.contains("不可用或超出请求限制")
+    );
+    assert_eq!(
+        request["messages"].as_array().unwrap().last().unwrap()["role"],
+        "tool"
+    );
+}
+
+#[test]
+fn automatic_visual_unread_reset_cannot_restore_earlier_receipts() {
+    let (mut rig, rx) = fixture("visual-read-reset", 1);
+    let stream = begin(&mut rig, &rx);
+    arrive(
+        &rig,
+        83521,
+        2,
+        vec![text_seg("earlier"), photo("first.png")],
+    );
+    let (first, stream) = read_after(&rx, stream, "before", 1);
+    assert_eq!(packet(&first, "before")["messages"][0]["seq"], 2);
+    let before = rig.gateway_calls("get_image");
+
+    arrive(
+        &rig,
+        83522,
+        3,
+        vec![text_seg("pending"), photo("second.png")],
+    );
+    for action in ["set", "reset"] {
+        let mut body =
+            json!({"conversation":GROUP_KEY,"setting":"conversation.automaticVisualInput"});
+        if action == "set" {
+            body["value"] = json!(false);
+        }
+        let (status, reply) = rig.console(
+            "POST",
+            &format!("/api/settings/conversation/{action}"),
+            Some(&body),
+        );
+        assert_eq!(status, 200, "{reply}");
+    }
+    let (after, stream) = read_after(&rx, stream, "after", 1);
+    let rows = packet(&after, "after");
+    assert_eq!(rows["messages"][0]["seq"], 2);
+    assert_eq!(rows["messages"][1]["seq"], 3);
+    assert_eq!(rig.gateway_calls("get_image"), before);
+    without_visual(&after);
+    finish(&rig, stream);
+    originals(&first, "before", &[("[seq=2 图片1]", 46)]);
+    assert_eq!(before, 1);
+}
+
+#[test]
+fn automatic_visual_unread_without_inline_wake_excludes_filtered_rows() {
+    let (mut rig, rx) = configured("visual-unread-inline-off", 1, |cfg| {
+        cfg["socialV2"]["context"] =
+            json!({"inlineWakeMessages":false,"stripFromModelText":["hidden-caption"]});
+    });
+    rig.start();
+    rig.push(group_event(
+        83523,
+        1001,
+        "tester",
+        "",
+        vec![directed(), text_seg("not inlined")],
+    ));
+    let (opening, stream) = rx.recv_timeout(LONG).expect("opening without rows");
+    assert!(!extract_user_prompt(&opening).text.contains("not inlined"));
+    arrive(
+        &rig,
+        83524,
+        2,
+        vec![text_seg("hidden-caption"), photo("first.png")],
+    );
+    arrive(
+        &rig,
+        83525,
+        3,
+        vec![text_seg("read this one"), photo("second.png")],
+    );
+    let (request, stream) = read_after(&rx, stream, "visible", 1);
+    let rows = packet(&request, "visible");
+    assert_eq!(rows["messages"][0]["seq"], 2);
+    assert_eq!(rows["messages"][1]["seq"], 3);
+    let wire = request.to_string();
+    assert!(wire.contains("read this one") && !wire.contains("hidden-caption"));
+    assert!(!wire.contains("seq=2") && !wire.contains("不可用或超出请求限制"));
+    finish(&rig, stream);
+    originals(&request, "visible", &[("[seq=3 图片1]", 52)]);
+    assert_eq!(rig.gateway_calls("get_image"), 1);
+}
+
+#[test]
+fn automatic_visual_unread_distinguishes_tool_clipping_from_a_complete_list_preview() {
+    let (mut rig, rx) = configured("visual-read-clipping", 1, |cfg| {
+        cfg["harness"]["toolResultChars"] = json!(1000)
+    });
+    let stream = begin(&mut rig, &rx);
+    arrive(&rig, 83526, 2, vec![text_seg(&"x".repeat(190))]);
+    let caption = format!("picture start {} picture end", "y".repeat(500));
+    arrive(&rig, 83527, 3, vec![photo("first.png"), text_seg(&caption)]);
+    let (clipped, stream) = read_after(&rx, stream, "clipped", 1);
+    let result = outcome(&clipped, "clipped");
+    let shown = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        shown.contains("picture start") && !shown.contains("picture end"),
+        "{shown}"
+    );
+    assert!(result["content"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Tool result too long"));
+    without_visual(&clipped);
+    assert_eq!(rig.gateway_calls("get_image"), 0);
+    let (whole, stream) = read_after(&rx, stream, "whole", 2);
+    let rows = packet(&whole, "whole");
+    let row = &rows["messages"][0];
+    assert_eq!(row["seq"], 3);
+    assert_eq!(row["textTruncated"], true);
+    assert!(row["text"]
+        .as_str()
+        .unwrap()
+        .contains("[图片]picture start"));
+    assert!(row["tail"].as_str().unwrap().ends_with("picture end"));
+    assert_eq!(row["media"][0]["kind"], "image");
+    finish(&rig, stream);
+    originals(&whole, "whole", &[("[seq=3 图片1]", 46)]);
+    assert_eq!(rig.gateway_calls("get_image"), 1);
+}
+
+#[test]
+fn automatic_visual_unread_revocation_preserves_an_independent_wait() {
+    let (mut rig, rx) = fixture("visual-read-revoked", 1);
+    let stream = begin(&mut rig, &rx);
+    arrive(
+        &rig,
+        83528,
+        2,
+        vec![text_seg("unread permission changed"), photo("first.png")],
+    );
+    for value in [false, true] {
+        set_wake_fixture_setting(&rig, "socialV2.tools.getUnread", json!(value));
+    }
+    let (unread, stream) = read_after(&rx, stream, "read", 1);
+    assert_eq!(packet(&unread, "read")["readThroughSeq"], 2);
+    without_visual(&unread);
+    assert_eq!(rig.gateway_calls("get_image"), 0);
+    pending_wait(&rig, stream);
+    arrive(
+        &rig,
+        83529,
+        3,
+        vec![
+            directed(),
+            text_seg("new wait arrival"),
+            photo("second.png"),
+        ],
+    );
+    let (wait, stream) = rx.recv_timeout(LONG).expect("independent wait");
+    let result = packet(&wait, "observe");
+    assert_eq!(result["newMessages"].as_array().unwrap().len(), 1);
+    assert_eq!(result["newMessages"][0]["seq"], 3);
+    finish(&rig, stream);
+    originals(&wait, "observe", &[("[seq=3 图片1]", 52)]);
+    assert_eq!(rig.gateway_calls("get_image"), 1);
+}
+
+#[test]
+fn automatic_visual_unread_refits_newest_with_one_slot_and_a_shared_byte_limit() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (mut rig, rx) = configured("visual-read-limits", 1, |cfg| {
+        cfg["socialV2"]["media"] = json!({"maxCount":1,"maxBytes":262_144})
+    });
+    let bmp = synthetic_still(image::ImageFormat::Bmp, 1500);
+    let later = synthetic_still(image::ImageFormat::Bmp, 1800);
+    let bytes = STANDARD.decode(&later).unwrap().len();
+    assert!(bytes < 262_144 && bytes + STANDARD.decode(&bmp).unwrap().len() > 262_144);
+    let old = bmp.clone();
+    let replacement = synthetic_still(image::ImageFormat::Png, 52);
+    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
+        if action != "get_image" {
+            return None;
+        }
+        let data = match body["file"].as_str()? {
+            "first.bmp" => &old,
+            "second.png" => &replacement,
+            "last.bmp" => &later,
+            _ => return None,
+        };
+        Some(json!({"status":"ok","retcode":0,"data":{"base64":data}}))
+    }));
+    let stream = begin(&mut rig, &rx);
+    arrive(
+        &rig,
+        83530,
+        2,
+        vec![text_seg("initial"), photo("first.bmp")],
+    );
+    let (first, stream) = read_after(&rx, stream, "initial", 1);
+    assert_eq!(packet(&first, "initial")["messages"][0]["seq"], 2);
+    arrive(
+        &rig,
+        83531,
+        3,
+        vec![text_seg("replacement"), photo("second.png")],
+    );
+    let (second, stream) = read_after(&rx, stream, "newer", 2);
+    assert_eq!(packet(&second, "newer")["messages"][0]["seq"], 3);
+    let mut last = photo("last.bmp");
+    last["data"]["file_size"] = json!(bytes);
+    arrive(&rig, 83532, 4, vec![text_seg("over remaining limit"), last]);
+    let (third, stream) = read_after(&rx, stream, "oversized", 3);
+    assert_eq!(packet(&third, "oversized")["messages"][0]["seq"], 4);
+    finish(&rig, stream);
+    let parts = visual_parts(&first, "initial");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["text"], "[seq=2 图片1]");
+    assert!(parts[1]["image_url"]["url"] == format!("data:image/bmp;base64,{bmp}"));
+    for request in [&second, &third] {
+        let wire = request.to_string();
+        assert_eq!(wire.matches("data:image/").count(), 1);
+        assert!(!wire.contains(&bmp) && !wire.contains("first.bmp") && !wire.contains("last.bmp"));
+        originals(request, "newer", &[("[seq=3 图片1]", 52)]);
+    }
+    let omitted = visual_parts(&third, "oversized");
+    assert_eq!(omitted.len(), 1);
+    let notice = omitted[0]["text"].as_str().unwrap();
+    assert!(notice.contains("seq=4 附件1") || notice.contains("部分图片或视频不可用"));
     assert_eq!(rig.gateway_calls("get_image"), 2);
 }
