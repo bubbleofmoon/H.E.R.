@@ -13306,7 +13306,7 @@ pub(super) mod tests {
         (status, value)
     }
 
-    fn start_bounded_http_fixture(
+    pub(crate) fn start_bounded_http_fixture(
         context: RuntimeContext,
     ) -> (u16, std::thread::JoinHandle<Result<(), String>>) {
         use std::time::{Duration, Instant};
