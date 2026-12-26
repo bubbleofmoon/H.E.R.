@@ -919,15 +919,26 @@ async fn visual_wake_withdrawal_survives_restored_configuration() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn visual_wake_without_snapshot_releases_only_the_opening_receipts() {
-    unused_opening_receipts(false).await;
+    unused_opening_receipts(UnusedOpening::Reminder).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn visual_wake_disabled_before_binding_releases_the_opening_receipts() {
-    unused_opening_receipts(true).await;
+    unused_opening_receipts(UnusedOpening::DisabledBeforeBinding).await;
 }
 
-async fn unused_opening_receipts(disable: bool) {
+#[tokio::test(flavor = "current_thread")]
+async fn visual_wake_disabled_after_binding_releases_the_opening_receipts() {
+    unused_opening_receipts(UnusedOpening::DisabledAfterBinding).await;
+}
+
+enum UnusedOpening {
+    Reminder,
+    DisabledBeforeBinding,
+    DisabledAfterBinding,
+}
+
+async fn unused_opening_receipts(case: UnusedOpening) {
     use crate::media::visual::{available_encoded, wake, Intake};
     let rig = rig("wake-reminder", json!({"model":"qwen4-max"}), None).await;
     let free = available_encoded();
@@ -962,16 +973,22 @@ async fn unused_opening_receipts(disable: bool) {
     .unwrap()
     .unwrap();
     assert!(available_encoded() < opening);
-    if disable {
-        request.cfg["harness"]["imageInput"] = json!(false);
-        ctx.write_atomic(
-            RuntimeArea::Config,
-            "config.json",
-            request.cfg.to_string().as_bytes(),
-        )
-        .unwrap();
-    } else {
-        request.reason = "wakeReminder".into();
+    let mut disabled = request.cfg.clone();
+    disabled["harness"]["imageInput"] = json!(false);
+    let config = disabled.to_string();
+    let context = ctx.clone();
+    let disable = move || {
+        context
+            .write_atomic(RuntimeArea::Config, "config.json", config.as_bytes())
+            .unwrap();
+    };
+    match case {
+        UnusedOpening::Reminder => request.reason = "wakeReminder".into(),
+        UnusedOpening::DisabledBeforeBinding => {
+            request.cfg = disabled;
+            disable();
+        }
+        UnusedOpening::DisabledAfterBinding => AFTER_STORE_ADMIT.set(Some(Box::new(disable))),
     }
     let peer = async {
         let mut files = Vec::new();

@@ -2989,12 +2989,11 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 wake.check(&projection_view);
                 let primary = limits.image_input && ctx.route_idx == 0
                     && ctx.route.matches_visual(&wake.batch.permission);
-                let prepared = wake.batch.current(self.context, self.deadline.into_std(), primary)
-                    && match wake.prepare(self.request, self.delivery, &fitted, self.context,
-                        &projection_view, self.deadline.into_std(), self.cancelled).await {
-                        Ok(prepared) => prepared,
-                        Err(failure) => return abort(failure),
-                    };
+                let prepared = match wake.prepare(self.request, self.delivery, &fitted, self.context,
+                    &projection_view, primary, self.deadline.into_std(), self.cancelled).await {
+                    Ok(prepared) => prepared,
+                    Err(failure) => return abort(failure),
+                };
                 if prepared {
                     if let Err(failure) = check_bound(self.request, self.cancelled, self.deadline) {
                         return abort(failure);

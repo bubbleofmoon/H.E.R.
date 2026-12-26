@@ -317,13 +317,18 @@ impl Wake {
         base: &Request,
         context: &RuntimeContext,
         cfg: &Value,
+        primary: bool,
         deadline: Instant,
         cancelled: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool, Failure> {
+        // Only the first preparation can use opening receipts, even if denied.
+        let mut opening = self.opening.take();
+        if !self.batch.current(context, deadline, primary) {
+            return Ok(false);
+        }
         let Some(view) = View::new(base) else {
             return Ok(false);
         };
-        let mut opening = self.opening.take();
         if opening.is_some() {
             for shown in &view.opening {
                 let Some(seq) = shown["seq"].as_i64() else {
@@ -366,6 +371,7 @@ impl Wake {
             row.count = sources.len();
             pending.push(Pending { row, sources });
         }
+        drop(opening);
         if pending.is_empty() {
             return Ok(false);
         }
