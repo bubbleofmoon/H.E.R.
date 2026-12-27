@@ -408,9 +408,12 @@ impl Root {
     fn path(&self) -> &Path {
         self.0.path()
     }
+    fn read_state(&self) -> std::io::Result<Value> {
+        let bytes = fs::read(self.0.join("data/social-v2.json"))?;
+        Ok(serde_json::from_slice(&bytes).expect("state json"))
+    }
     fn state(&self) -> Value {
-        serde_json::from_slice(&fs::read(self.0.join("data/social-v2.json")).expect("read state"))
-            .expect("state json")
+        self.read_state().expect("read state")
     }
     fn write_state(&self, state: &Value) {
         fs::write(
@@ -2481,6 +2484,91 @@ fn hf94_wait_cap_survives_console_and_mcp_restart() {
     );
 }
 
+fn wait_reservation(
+    state: std::io::Result<Value>,
+    last_transient_os_error: &mut Option<i32>,
+) -> std::io::Result<bool> {
+    match state {
+        Ok(state) => {
+            *last_transient_os_error = None;
+            Ok(state["conversations"][GROUP_KEY]["waitBudget"]["used"] == 1)
+        }
+        Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 303)) => {
+            *last_transient_os_error = error.raw_os_error();
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn wait_reservation_recovers_from_a_sharing_conflict() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = make_root("reservation-share", 0, 0, json!({}));
+    let mut state = root.state();
+    state["conversations"][GROUP_KEY]["waitBudget"] = json!({"used": 1});
+    root.write_state(&state);
+    let mut last = None;
+    let guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(root.path().join("data/social-v2.json"))
+        .expect("hold state");
+    let blocked = root.read_state();
+    assert_eq!(
+        blocked.as_ref().err().and_then(|e| e.raw_os_error()),
+        Some(32)
+    );
+    assert!(!wait_reservation(blocked, &mut last).expect("read state"));
+    assert_eq!(last, Some(32));
+    drop(guard);
+    assert!(wait_reservation(root.read_state(), &mut last).expect("read state"));
+    assert_eq!(last, None);
+}
+
+#[test]
+fn wait_reservation_requires_one_and_a_readable_file() {
+    let root = make_root("reservation-state", 0, 0, json!({}));
+    let mut state = root.state();
+    for used in [0, 1, 2] {
+        state["conversations"][GROUP_KEY]["waitBudget"] = json!({"used": used});
+        root.write_state(&state);
+        let mut last = Some(32);
+        assert_eq!(
+            wait_reservation(root.read_state(), &mut last).unwrap(),
+            used == 1
+        );
+        assert_eq!(last, None);
+    }
+    fs::remove_file(root.path().join("data/social-v2.json")).unwrap();
+    let error = wait_reservation(root.read_state(), &mut None).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+#[should_panic(expected = "state json")]
+fn wait_reservation_rejects_malformed_json() {
+    let root = make_root("reservation-json", 0, 0, json!({}));
+    fs::write(root.path().join("data/social-v2.json"), b"{").unwrap();
+    let _ = wait_reservation(root.read_state(), &mut None);
+}
+
+#[test]
+fn wait_reservation_classifies_windows_errors_only_on_windows() {
+    for code in [2, 5, 32, 33, 303, 123] {
+        let mut last = None;
+        let sample = wait_reservation(Err(std::io::Error::from_raw_os_error(code)), &mut last);
+        if cfg!(windows) && [5, 32, 33, 303].contains(&code) {
+            assert!(!sample.expect("transient observation"));
+            assert_eq!(last, Some(code));
+        } else {
+            assert_eq!(sample.unwrap_err().raw_os_error(), Some(code));
+        }
+    }
+}
+
 #[test]
 fn a_long_wait_does_not_hold_up_other_tool_calls_and_a_second_wait_supersedes_it() {
     let f = fixture("wait", json!({}));
@@ -2498,10 +2586,20 @@ fn a_long_wait_does_not_hold_up_other_tool_calls_and_a_second_wait_supersedes_it
         group(json!({"timeoutMs": 2500, "quietMs": 0})),
     );
     let pending = || !lock(&f.mcp.answers.0).iter().any(|v| v["id"] == waiting);
-    assert!(wait_for(Duration::from_secs(4), || {
-        !pending() || persisted()["waitBudget"]["used"] == 1
-    }));
-    assert!(pending(), "first wait completed before the challenge");
+    let mut last_transient_os_error = None;
+    let observed = wait_for(Duration::from_secs(4), || {
+        !pending()
+            || wait_reservation(f.root.read_state(), &mut last_transient_os_error)
+                .expect("read state")
+    });
+    assert!(
+        observed,
+        "reservation timeout: last_transient_os_error={last_transient_os_error:?}"
+    );
+    assert!(
+        pending(),
+        "first wait completed before the challenge: last_transient_os_error={last_transient_os_error:?}"
+    );
     // Slot reservation precedes lease acquisition. Only an agent can displace
     // this non-agent wait or block it with the agent-precedence refusal.
     let (status, probe) = http(

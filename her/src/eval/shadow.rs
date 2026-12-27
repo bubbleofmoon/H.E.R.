@@ -1848,7 +1848,9 @@ fn run_arm_in_root(
             #[cfg(test)]
             if let Some(p) = &probe {
                 assert!(
-                    !ctx.shadow.as_ref().unwrap().expire_sparse.load(Ordering::Relaxed),
+                    ctx.shadow
+                        .as_ref()
+                        .is_some_and(|capture| !capture.expire_sparse.load(Ordering::Relaxed)),
                     "the scheduled sparse query never reached SQL"
                 );
                 p.observe(&captured);
