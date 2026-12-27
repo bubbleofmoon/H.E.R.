@@ -3537,14 +3537,11 @@ pub(crate) fn check_expected_timing(
 
 fn normalize_expected_timing(expected: &Value) -> Result<serde_json::Map<String, Value>, (u16, String)> {
     let keys = [&super::DIGEST_TIME, &super::BACKUP_TIME, &super::DIGEST_CHECK_MINUTE];
-    if expected.as_object().map(|values| values.len()) != Some(keys.len()) {
-        return Err((400, "expectedTiming must contain all three valid schedule times".to_string()));
-    }
+    let invalid = || (400, "expectedTiming must contain all three valid schedule times".to_string());
+    let values = expected.as_object().filter(|values| values.len() == keys.len()).ok_or_else(invalid)?;
     let mut normalized = serde_json::Map::with_capacity(keys.len());
     for key in keys {
-        let value = key
-            .normalize(&expected[key.key])
-            .ok_or_else(|| (400, "expectedTiming must contain all three valid schedule times".to_string()))?;
+        let value = values.get(key.key).and_then(|raw| key.normalize(raw)).ok_or_else(invalid)?;
         normalized.insert(key.key.to_string(), value);
     }
     Ok(normalized)

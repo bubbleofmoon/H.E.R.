@@ -115,6 +115,15 @@ export const SchedulePage: React.FC = () => {
     };
   }, [setDirtyEntry]);
 
+  // A confirmed removal also changes the proposal captured by an open dialog.
+  const previousDrafts = useRef(dirtyDrafts);
+  useLayoutEffect(() => {
+    if (Object.keys(previousDrafts.current).some(key => isTimingKey(key) && !(key in dirtyDrafts))) {
+      editVersion.current += 1;
+    }
+    previousDrafts.current = dirtyDrafts;
+  }, [dirtyDrafts]);
+
   // A delayed trusted read can be the first confirmation of an interrupted timing save.
   const reconcileTimingRead = useCallback((rows: SettingItemView[] | null, writing: boolean) => {
     if (writing || !rows) return;
@@ -561,6 +570,7 @@ export const SchedulePage: React.FC = () => {
       pushToast('请刷新并核对最新的三个日程时间', 'warn');
       return;
     }
+    const session = getSessionRevision();
     const version = editVersion.current;
     const readGen = getSettingsWriteGen();
     openConfirm({
@@ -568,6 +578,7 @@ export const SchedulePage: React.FC = () => {
       description: review,
       confirmLabel: '确认并保存',
       onConfirm: () => {
+        if (session !== getSessionRevision()) return;
         if (!mountedRef.current || readGen !== getSettingsWriteGen() || version !== editVersion.current ||
             getSharedScheduleState().stale) {
           pushToast('草稿或日程已变化，请重新核对', 'warn');
