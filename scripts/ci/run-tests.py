@@ -8,7 +8,6 @@ On Linux without a slot, a last target `scripts` runs scripts/ci/run-script-test
 invocations with other features rebuild target/debug/her.
 """
 import argparse
-import json
 import os
 from pathlib import Path
 import re
@@ -17,6 +16,7 @@ import subprocess
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I drops the script folder from sys.path
 import ci_suite  # noqa: E402
+import suite_receipt  # noqa: E402
 
 # Failure logs can contain Unicode even when the Windows console uses an ANSI code page.
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -33,6 +33,17 @@ ap.add_argument('--shard', help='K/N: the build plus the K-th of N balanced part
 ap.add_argument('--only', help='comma-separated target names to run, plus build')
 ap.add_argument('--filter', help='libtest name filter for the cargo test targets')
 args = ap.parse_args()
+if args.slot_ticket is not None and not args.slot_ticket.strip():
+    ap.error('--slot-ticket must be nonempty')
+if args.slot_ticket and os.name != 'nt':
+    ap.error('--slot-ticket requires Windows')
+source_root = (args.slot_worktree or root).resolve()
+if not source_root.is_dir():
+    ap.error('--slot-worktree must be a directory')
+if args.slot_ticket:
+    args.slot_script = (args.slot_script or root / 'scripts/cargo-slot.ps1').resolve()
+    if not args.slot_script.is_file():
+        ap.error('--slot-script must be a file')
 if (args.slot_script or args.slot_worktree) and not args.slot_ticket:
     ap.error('--slot-script and --slot-worktree require --slot-ticket')
 try:
@@ -54,6 +65,8 @@ if args.known_red:
     print(f'KNOWN-RED LIST ({host_os}, {len(known_entries)} entries):', flush=True)
     for entry in known_entries:
         print(f'  {entry["target"]}::{entry["test"]} {entry["ticket"]}', flush=True)
+if os.path.lexists(args.evidence) and suite_receipt.is_link(args.evidence):
+    ap.error('evidence directory cannot be a link')
 ev = args.evidence.resolve()
 ev.mkdir(parents=True, exist_ok=True)
 actual_username = None
@@ -61,21 +74,10 @@ if os.name == 'nt':
     actual_username = subprocess.check_output(['whoami'], text=True).strip().split('\\')[-1]
     print(f'USERNAME inherited={os.environ.get("USERNAME")} actual={actual_username}', flush=True)
 env, slot_env = ci_suite.run_tests_environment(
-    os.environ, evidence=ev, repo=root, actual_username=actual_username,
+    os.environ, evidence=ev, repo=source_root, actual_username=actual_username,
 )
-commands = [
-    ('build', 'build --locked --features parity-clock --bins'),
-    ('unit', 'test --locked --features parity-clock --bin her -- --test-threads=1'),
-    ('herupdate', 'test --locked --features parity-clock --bin herupdate -- --test-threads=1'),
-    ('control_stop', 'test --locked --features parity-clock --example control_stop -- --test-threads=1'),
-    ('memory_library', 'test --locked --lib --bins -- --test-threads=1'),
-    ('voice_helper', 'test --locked --all-targets -- --test-threads=1'),
-]
-for path in sorted((root / 'her/tests').glob('*.rs')):
-    # Cargo skips a test target whose required-features are absent, and a skip is not a pass:
-    # release_install needs both features so the signed fake update feed compiles and runs.
-    feature = ' --features parity-clock,release-test-keys' if path.stem == 'release_install' else ' --features parity-clock'
-    commands.append((path.stem, f'test --locked{feature} --test {path.stem} -- --test-threads=1'))
+commands = suite_receipt.commands([*suite_receipt.BASE_COMMANDS,
+                                   *(p.stem for p in (source_root / 'her/tests').glob('*.rs'))])
 run_scripts = sys.platform == 'linux' and not args.slot_ticket
 if run_scripts:
     commands.append(('scripts', 'scripts/ci/run-script-tests.py'))
@@ -94,40 +96,34 @@ if args.filter is not None:
 script_bins = ev / 'script-bins'
 # Only binaries copied by this invocation's build count; an earlier run's copy must never be used.
 snapshot_ok = False
-if run_scripts:
-    shutil.rmtree(script_bins, ignore_errors=True)
 if shard:
     commands = ci_suite.shard_commands(commands, *shard, filtered=args.filter is not None)
     print(f'SHARD {shard[0]}/{shard[1]}: ' + ', '.join(c[0] for c in commands), flush=True)
 scripts_selected = any(name == 'scripts' for name, _ in commands)
+try:
+    record = suite_receipt.start(ev, source_root, [name for name, _ in commands], args)
+except FileExistsError:
+    ap.error('suite evidence already exists, choose a fresh directory')
 results = []
 passed_by_target = {}
 for name, command in commands:
     python_target = name == 'scripts'
     print(f'RUN {name}: ' + ('python ' if python_target else 'cargo ') + command, flush=True)
-    crate = 'her-memory' if name == 'memory_library' else ('her-voice' if name == 'voice_helper' else 'her')
+    if python_target:
+        cmd = [sys.executable, '-I', str(root / command), '--exe', str(script_bins / 'her'), '--evidence', str(ev)]
+    else:
+        cmd = suite_receipt.invocation(record, name, command)
+    logs = [ev / (name + '.stdout.log'), ev / (name + '.stderr.log')]
     if args.slot_ticket:
-        slot_command = command
-        if args.slot_worktree or crate != 'her':
-            subcommand, rest = command.split(' ', 1)
-            slot_command = subcommand + ' --manifest-path "' + str((args.slot_worktree or root) / crate / 'Cargo.toml') + '" ' + rest
-        cmd = ['powershell.exe', '-NoProfile', '-File', str(args.slot_script or root / 'scripts/cargo-slot.ps1'),
-               '-Ticket', args.slot_ticket, '-WorkTree', str(args.slot_worktree or root), '-EvidenceDir', str(ev),
-               '-RunName', name, '-Cargo', slot_command]
         result = subprocess.run(cmd, env=slot_env, creationflags=subprocess.CREATE_NO_WINDOW)
         code = result.returncode
-        logs = [ev / (name + '.stdout.log'), ev / (name + '.stderr.log')]
     else:
-        logs = [ev / (name + '.stdout.log'), ev / (name + '.stderr.log')]
-        cmd = ['cargo', *command.split()]
-        if name == 'scripts':
-            cmd = [sys.executable, '-I', str(root / command), '--exe', str(script_bins / 'her'), '--evidence', str(ev)]
         with logs[0].open('wb') as out, logs[1].open('wb') as err:
             if name == 'scripts' and not snapshot_ok:
                 err.write(b'scripts: unavailable: no snapshot from this run\n')
                 code = 1
             else:
-                code = subprocess.run(cmd, cwd=root / crate, env=env, stdout=out, stderr=err,
+                code = subprocess.run(cmd, cwd=source_root / suite_receipt.crate(name), env=env, stdout=out, stderr=err,
                                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0).returncode
         (ev / (name + '.exit.txt')).write_text(str(code) + '\n')
         if name == 'build' and not code and scripts_selected:
@@ -150,11 +146,10 @@ for name, command in commands:
                 print('EXIT scripts-snapshot: 1', flush=True)
     failure_lines = []
     fallback_lines = []
-    all_lines = []
-    for log in logs:
-        if log.exists():
-            lines = log.read_text(encoding='utf-8', errors='replace').splitlines()
-            all_lines.extend(lines)
+    stdout, stderr = [log.read_text(encoding='utf-8', errors='replace').splitlines() if log.exists() else []
+                      for log in logs]
+    for log, lines in zip(logs, (stdout, stderr)):
+        if lines:
             for line in lines:
                 if (line.startswith('test result:')
                         or (name == 'scripts' and line.startswith(('PASS ', 'FAIL ', 'Ran ')))):
@@ -165,18 +160,19 @@ for name, command in commands:
                     if line.strip() == 'failures:':
                         failure_lines.extend([f'--- {log.name} ---', *lines[index:]])
                         break
-    known, unknown = ci_suite.classify(name, code, ci_suite.failed_tests(all_lines) if code else [], known_entries)
-    passed_by_target[name] = ci_suite.passed_tests(all_lines)
+    failed = ci_suite.failed_tests(stdout, stderr, name) if code == ci_suite.TEST_FAILURE_EXIT else None
+    known, unknown = ci_suite.classify(name, code, failed, known_entries)
+    passed_by_target[name] = ci_suite.passed_tests(stdout)
     results.append({'target': name, 'command': command, 'invocation': cmd, 'exit': code,
                     'known': [{'test': t, 'ticket': e['ticket']} for t, e in known],
-                    'unknown': unknown, 'tests_run': ci_suite.tests_run(all_lines)})
+                    'unknown': unknown, 'tests_run': ci_suite.tests_run(stdout)})
     if code:
         print(f'FAILURE DETAILS {name} (last 200 lines):', flush=True)
         for line in (failure_lines or fallback_lines)[-200:]:
             print(line, flush=True)
         print(f'END FAILURE DETAILS {name}', flush=True)
     print(f'EXIT {name}: {code}', flush=True)
-    (ev / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
+    suite_receipt.write_json(ev / 'results.json', results)
 known_lines = [f'{r["target"]}::{k["test"]} {k["ticket"]}' for r in results for k in r['known']]
 unknown_lines = [f'{r["target"]}::{t}' for r in results for t in r['unknown']]
 # A listed test is now passing only when this run printed `test <name> ... ok` for it.
@@ -201,4 +197,6 @@ if summary:
         out.write(f'### Known red ({len(known_lines)})\n\n' + ''.join(f'- `{line}`\n' for line in known_lines))
         out.write(f'\n### Unlisted failures ({len(unknown_lines)})\n\n' + ''.join(f'- `{line}`\n' for line in unknown_lines))
 print(f'Completed {len(results)} commands; failures: ' + ', '.join(r['target'] for r in results if r['exit']), flush=True)
-sys.exit(1 if unknown_lines else 0)
+suite_exit = 1 if unknown_lines else 0
+suite_receipt.complete(ev, source_root, record, suite_exit)
+sys.exit(suite_exit)

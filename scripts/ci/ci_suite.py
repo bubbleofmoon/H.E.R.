@@ -16,6 +16,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+from typing import NamedTuple
 
 RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504, 618})
 DEFAULT_REPO = 'bubbleofmoon/H.E.R.'
@@ -104,10 +105,13 @@ def extract_tar_binary(archive_path, dest_dir, executable):
 
 OS_NAMES = ('linux', 'windows', 'any')
 TEST_FAILURE_EXIT = 101  # cargo test's exit code when tests failed; anything else is a crash or a harness failure
-FAILED_TEST = re.compile(r'^test (\S+) \.\.\. FAILED$')
-PASSED_TEST = re.compile(r'^test (\S+) \.\.\. ok$')
-FAILED_SUMMARY = re.compile(r'^test result: FAILED\. \d+ passed; (\d+) failed;')
-ANY_SUMMARY = re.compile(r'^test result: \w+\. (\d+) passed; (\d+) failed;')
+TEST_NAME = re.compile(r'(?!.*[0-9]{7})[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*', re.ASCII)
+VERDICT = re.compile(r'test (.+?)(?: - should panic)? \.\.\. (FAILED|ok|ignored(?:, .*)?)')
+SUMMARY = re.compile(
+    r'test result: (ok|FAILED)\. ([0-9]{1,9}) passed; ([0-9]{1,9}) failed; ([0-9]{1,9}) ignored; '
+    r'([0-9]{1,9}) measured; ([0-9]{1,9}) filtered out; finished in [0-9]+(?:\.[0-9]+)?s'
+)
+ANY_SUMMARY = re.compile(r'^test result: \w+\. (\d{1,9}) passed; (\d{1,9}) failed;')
 # Minutes per target on the hosted Windows runner; unlisted targets weigh DEFAULT_WEIGHT.
 WEIGHTS = {'session_turn_recovery_e2e': 17, 'unit': 18, 'chat_mode_e2e': 12, 'supervisor_dependencies': 9,
            'release_install': 7, 'console_runtime_routes': 5, 'dependency_recovery_e2e': 4, 'harness_e2e': 4,
@@ -149,18 +153,108 @@ def for_os(entries, os_name):
     return [entry for entry in entries if entry['os'] in (os_name, 'any')]
 
 
-def failed_tests(lines):
-    """Names of the failing tests in a libtest log, or None when the log does not account for
-    the failure: no single FAILED summary, or its count differs from the named failures."""
-    names = [m.group(1) for m in map(FAILED_TEST.match, lines) if m]
-    counts = [int(m.group(1)) for m in map(FAILED_SUMMARY.match, lines) if m]
-    if not names or len(counts) != 1 or counts[0] != len(names):
+def _verdicts(lines):
+    # Captured diagnostics after the first header may themselves look like verdicts.
+    for line in lines:
+        if line == 'failures:':
+            break
+        match = VERDICT.fullmatch(line)
+        if match:
+            yield match.groups()
+
+
+def _failures(lines, passed, count, ignored, measured):
+    headers = [i for i, line in enumerate(lines) if line.strip().startswith('failures:')]
+    if any(lines[i] != 'failures:' for i in headers) or (headers and not count):
+        return None
+    progress = lines[:headers[0]] if headers else lines
+    starts = [line for line in progress if line.startswith('running ')]
+    total = passed + count + ignored + measured
+    if starts and starts != [f"running {total} {'test' if total == 1 else 'tests'}"]:
+        return None
+    inline = []
+    others = set()
+    for name, verdict in _verdicts(progress):
+        if verdict == 'FAILED':
+            inline.append(name)
+        else:
+            if name in others:
+                return None
+            others.add(name)
+            if verdict == 'ok':
+                passed -= 1
+            else:
+                ignored -= 1
+    if passed < 0 or ignored < 0 or len(set(inline)) != len(inline):
+        return None
+    names = inline
+    if headers:
+        if len(headers) > 2:
+            return None
+        if len(headers) == 2:
+            diagnostic = next((line for line in lines[headers[0] + 1:headers[1]] if line), '')
+            if not diagnostic.startswith('---- '):
+                return None
+        footer = lines[headers[-1] + 1:]
+        if footer and not footer[-1]:
+            footer.pop()
+        names = [line[4:] for line in footer if line.startswith('    ')]
+        if len(names) != len(footer) or not set(inline).issubset(names):
+            return None
+    if len(names) != count or len(set(names)) != count or others.intersection(names):
+        return None
+    if not all(TEST_NAME.fullmatch(name) for name in names):
         return None
     return names
 
 
+class Harness(NamedTuple):
+    passed: int
+    failed: int
+    ignored: int
+    measured: int
+    filtered: int
+    failures: list[str]
+
+
+def rust_report(target, lines, stderr):
+    """Complete ordered harness reports, or None if Rust did not account for the outcome."""
+    reports = []
+    begin = 0
+    for end, line in enumerate(lines):
+        if not line.startswith('test result:'):
+            continue
+        summary = SUMMARY.fullmatch(line)
+        if not summary or reports and (reports[-1].failed or target not in ('memory_library', 'voice_helper')):
+            return None
+        passed, failed, ignored, measured, filtered = map(int, summary.groups()[1:])
+        if (summary[1] == 'FAILED') != bool(failed):
+            return None
+        names = _failures(lines[begin:end], passed, failed, ignored, measured)
+        if names is None:
+            return None
+        reports.append(Harness(passed, failed, ignored, measured, filtered, names))
+        begin = end + 1
+    if not reports or any(lines[begin:]):
+        return None
+    if reports[-1].failed:
+        for line in stderr:
+            diagnostic = line.strip()
+            if diagnostic.startswith('error: could not compile'):
+                return None
+            if "process didn't exit successfully:" in diagnostic and not diagnostic.endswith('(exit code: 101)'):
+                return None
+    return reports
+
+
+def failed_tests(lines, stderr=(), target='unit'):
+    """Names only when the complete libtest report accounts for every failure."""
+    reports = rust_report(target, lines, stderr)
+    return reports[-1].failures if reports and reports[-1].failed else None
+
+
 def passed_tests(lines):
-    return {m.group(1) for m in map(PASSED_TEST.match, lines) if m}
+    return {name for name, verdict in _verdicts(lines) if verdict == 'ok' and TEST_NAME.fullmatch(name)}
 
 
 def tests_run(lines):
