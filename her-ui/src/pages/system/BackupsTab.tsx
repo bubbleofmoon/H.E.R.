@@ -31,7 +31,7 @@ import { formatBytes, formatErrorMessage, formatRuntimeTime } from '../../utils/
 export interface BackupSettingsDirtyPatch {
   dir?: string;
   keepDays?: string;
-  time?: { value: string; resolved: string; baseline: Timing };
+  time?: { id: symbol; value: string; resolved: string; baseline: Timing };
   includeState?: boolean;
 }
 
@@ -134,6 +134,9 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
     backupFieldGenRef.current[field] = (backupFieldGenRef.current[field] ?? 0) + 1;
     setBackupDirty((prev) => {
       const next: BackupSettingsDirtyPatch = { ...prev, ...patch };
+      if (patch.time && prev.time) {
+        next.time = { ...patch.time, id: prev.time.id, baseline: prev.time.baseline };
+      }
       return savingBackupRef.current || backupSettingsStale
         ? next
         : pruneRevertedBackupDirty(next, backupSettings);
@@ -178,6 +181,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
 
     const hasDirChange = payload.dir !== undefined;
     const hasTimeChange = payload.time !== undefined;
+    const submittedTimeId = backupDirty.time?.id;
     const requestedTime = backupDirty.time?.resolved;
     const generation = getSettingsWriteGen();
     const versions = { ...backupFieldGenRef.current };
@@ -203,13 +207,17 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
       let message: string;
       let success = false;
       let scheduleReleased = false;
-      const clearSubmitted = (onlyTime: boolean) => {
+      const clearSubmitted = (onlyTime: boolean, confirmedTime: string) => {
         setBackupDirty(prev => {
           const next = { ...prev };
           for (const key of Object.keys(submittedGens) as (keyof BackupSettingsDirtyPatch)[]) {
             if ((!onlyTime || key === 'time') && (backupFieldGenRef.current[key] ?? 0) === submittedGens[key]) {
               delete next[key];
             }
+          }
+          if (next.time && next.time.id === submittedTimeId && payload.expectedTiming && confirmedTime === requestedTime) {
+            // Later edits to this draft continue from our commit. Discard starts a new draft.
+            next.time = { ...next.time, baseline: { ...payload.expectedTiming, 'backup.time': confirmedTime } };
           }
           return next;
         });
@@ -230,7 +238,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
           if (mountedRef.current) {
             setBackupSettings(res.settings);
             setBackupSettingsStale(false);
-            clearSubmitted(false);
+            clearSubmitted(false, time);
           }
           success = true;
           message = '已保存备份策略设置';
@@ -242,7 +250,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
             ? committed['backup.time'] : null;
           if (requestedTime !== undefined && time === requestedTime) {
             if (mountedRef.current) {
-              clearSubmitted(true);
+              clearSubmitted(true, time);
               setBackupSettings(prev => prev && { ...prev, time });
             }
             message = `备份时间已保存为 ${time}，策略文件写入失败。请核对后仅重试未保存的策略。`;
@@ -470,7 +478,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
                       return;
                     }
                     updateBackupField('time', {
-                      time: { value, resolved, baseline: backupDirty.time?.baseline ?? currentTiming },
+                      time: { id: Symbol(), value, resolved, baseline: currentTiming },
                     });
                   }}
                 />

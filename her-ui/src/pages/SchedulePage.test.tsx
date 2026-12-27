@@ -287,6 +287,53 @@ it('holds all three original times until a trusted refresh and explicit conflict
   });
 });
 
+async function openTimingReview() {
+  const state = await fixture();
+  edit({ [DIGEST]: '02:13', [BACKUP]: '07:11' });
+  state.saved[CHECK] = 8;
+  state.write.mockResolvedValueOnce(conflict());
+  save();
+  await screen.findByText(/日程时间冲突。原值/);
+  save();
+  const confirm = await screen.findByRole('button', { name: '确认并保存' });
+  return { ...state, confirm };
+}
+
+it.each([true, false])('checks whether a read retired part of the open proposal (retired=%s)', async retired => {
+  const { requests, saved, confirm } = await openTimingReview();
+  const refresh = async () => act(async () => {
+    expect(readTiming(await refreshSharedScheduleSettings())).toMatchObject({ [DIGEST]: saved[DIGEST] });
+  });
+
+  if (retired) saved[DIGEST] = '02:13';
+  await refresh();
+  saved[DIGEST] = INITIAL[DIGEST];
+  await refresh();
+  expect(screen.getByLabelText(BACKUP)).toHaveValue('07:11');
+  expect(screen.getByLabelText(DIGEST)).toHaveValue(retired ? INITIAL[DIGEST] : '02:13');
+  fireEvent.click(confirm);
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  if (retired) {
+    expect(requests).toHaveLength(1);
+    expect(screen.getByText('草稿或日程已变化，请重新核对')).toBeInTheDocument();
+  } else {
+    expect(requests).toHaveLength(2);
+    expect(requests[1].body).toEqual({
+      settings: { [DIGEST]: '02:13', [BACKUP]: '07:11' },
+      expectedTiming: { ...INITIAL, [CHECK]: 8 },
+    });
+  }
+});
+
+it('silently ignores a timing confirmation from an earlier session', async () => {
+  const { requests, confirm } = await openTimingReview();
+  markSessionChanged();
+  fireEvent.click(confirm);
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(requests).toHaveLength(1);
+  expect(screen.queryByText('草稿或日程已变化，请重新核对')).toBeNull();
+});
+
 it('does not approve a proposal edited after confirmation opened', async () => {
   const { requests, saved, write } = await fixture();
   edit({ [DIGEST]: '02:13' });

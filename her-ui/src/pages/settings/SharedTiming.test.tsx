@@ -319,6 +319,25 @@ it('keeps a newer edit and serializes writes when the drawer and page compete', 
   expect(saved).toMatchObject({ ...INITIAL, [DIGEST]: '02:18' });
 });
 
+it.each(['complete', 'incomplete', 'unavailable', 'first-only'])(
+  'reports the verified timing refresh after drawer Save (%s)', async status => {
+    const { reads, read, saved, requests } = await fixture();
+    const input = await drawerField(DIGEST);
+    fireEvent.change(input, { target: { value: '02:17' } });
+    const failed = () => read(saved, { storeError: 'offline' });
+    reads.mockClear().mockImplementationOnce(status === 'first-only' ? () => read() : failed);
+    if (status === 'incomplete') reads.mockImplementationOnce(() => read({ [DIGEST]: saved[DIGEST] }));
+    if (status === 'unavailable' || status === 'first-only') reads.mockImplementationOnce(failed);
+    save();
+    const toast = await screen.findByText(/已保存日程时间|日程时间已保存/);
+    expect(requests).toEqual([{ path: BATCH, body: { settings: { [DIGEST]: '02:17' }, expectedTiming: INITIAL } }]);
+    expect(reads).toHaveBeenCalledTimes(2);
+    const verified = status === 'complete' || status === 'first-only';
+    expect(toast).toHaveTextContent(verified ? /^已保存日程时间$/ : /刷新失败/);
+    expect(toast.closest('[role="status"]')?.querySelector(verified ? '.text-success-fg' : '.text-warn-fg')).toBeTruthy();
+  },
+);
+
 it('advances the drawer baseline after a commit that preserves a later edit', async () => {
   const { requests, saved, write } = await fixture();
   let reply!: () => void;
@@ -349,6 +368,21 @@ it('advances the drawer baseline after a commit that preserves a later edit', as
       expectedTiming: { ...INITIAL, [DIGEST]: '02:17' },
     },
   });
+});
+
+it.each([true, false])('uses the follow-up settings read after Reset (recovered=%s)', async recovered => {
+  const { reads, read, saved, requests } = await fixture();
+  fireEvent.click(within(card(DIGEST)!).getByRole('button', { name: '恢复默认' }));
+  const confirm = await screen.findByRole('button', { name: '确认恢复' });
+  const failed = () => read(saved, { storeError: 'offline' });
+  reads.mockClear().mockImplementationOnce(failed);
+  if (!recovered) reads.mockImplementationOnce(failed);
+  fireEvent.click(confirm);
+  const toast = await screen.findByText(/已恢复默认/);
+  expect(toast).toHaveTextContent(recovered ? /^已恢复默认 memory\.digest\.time$/ : /刷新失败/);
+  expect(toast.closest('[role="status"]')?.querySelector(recovered ? '.text-success-fg' : '.text-warn-fg')).toBeTruthy();
+  expect(requests).toEqual([{ path: '/api/settings/reset', body: { setting: DIGEST, expectedTiming: INITIAL } }]);
+  expect(reads).toHaveBeenCalledTimes(2);
 });
 
 it.each(['settings', 'memory', 'drawer'] as const)('resets just the selected setting in %s', async surface => {

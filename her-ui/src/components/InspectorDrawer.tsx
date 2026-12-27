@@ -152,9 +152,10 @@ export const InspectorDrawer: React.FC = () => {
           if (result.state === 'superseded') return;
           if (session !== getSessionRevision()) return;
           if (result.state === 'committed') timingBase.current = { ...expected, ...changes };
-          if (result.state !== 'busy') await refreshLiveData();
+          const refreshed = result.state === 'busy' ? null : await refreshLiveData();
           if (session !== getSessionRevision()) return;
-          const notice = timingNotice(result);
+          const notice = timingNotice(result.state === 'committed' && !result.current
+            ? { ...result, current: readTiming(refreshed) } : result);
           const matched = result.state === 'uncertain' && result.current?.[key] === parsedValue;
           if (draftRevRef.current === saveRev && (result.state === 'committed' || matched)) {
             draftBaselineRef.current = null;

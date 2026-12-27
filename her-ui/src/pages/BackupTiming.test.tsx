@@ -1,7 +1,7 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { markSessionChanged } from '../api/client';
-import { ConfirmModal, ToastHost } from '../components/Primitives';
+import { ConfirmModal, StickySaveBar, ToastHost } from '../components/Primitives';
 import { ConsoleProvider } from '../stores/consoleStore';
 import { SystemPage } from './SystemPage';
 import {
@@ -53,7 +53,7 @@ async function mount(timing: Values = { ...INITIAL }, time = INITIAL[BACKUP], ke
   }));
 
   window.history.replaceState(null, '', '/system');
-  render(<ConsoleProvider><SystemPage /><ConfirmModal /><ToastHost /></ConsoleProvider>);
+  render(<ConsoleProvider><SystemPage /><StickySaveBar /><ConfirmModal /><ToastHost /></ConsoleProvider>);
   fireEvent.click(await screen.findByText('备份与还原'));
   await waitFor(() => expect(keepInput()).toBeEnabled());
   expect(timeInput()).toHaveValue(time);
@@ -181,6 +181,54 @@ it('keeps later typing across a partial commit, including an edit made while sav
   expect(keepInput()).toHaveValue(9);
   expect(posts).toHaveLength(1);
 });
+
+it.each(['saved', 'partial', 'cleared', 'discarded', 'recreated', 'external'])(
+  'uses only the confirmed baseline for a continuing backup draft (%s)',
+  async scenario => {
+    const { posts, write, backup, timing } = await mount();
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    write.mockImplementationOnce(async () => {
+      await pending;
+      timing[BACKUP] = backup.time = '05:00';
+      if (scenario === 'external') timing[CHECK] = 20;
+      if (scenario === 'partial') {
+        return Response.json({ ok: false, committed: { [BACKUP]: '05:00' } }, { status: 503 });
+      }
+      return Response.json({ ok: true, settings: backup });
+    });
+    editTime();
+    await clickSave();
+    await waitFor(() => expect(posts).toEqual([{ time: '05:00', expectedTiming: INITIAL }]));
+    const later = scenario === 'cleared' ? '' : '05:17';
+    act(() => {
+      if (scenario === 'discarded' || scenario === 'recreated') {
+        fireEvent.click(screen.getByRole('button', { name: '放弃' }));
+      }
+      if (scenario !== 'discarded') fireEvent.change(timeInput(), { target: { value: later } });
+    });
+    release();
+    await screen.findByText(scenario === 'partial' ? /备份时间已保存/ : /已保存备份策略设置/);
+    expect(posts).toHaveLength(1);
+    if (scenario === 'discarded') {
+      expect(timeInput()).toHaveValue('05:00');
+      expect(saveButton()).toBeDisabled();
+      return;
+    }
+    expect(timeInput()).toHaveValue(later);
+    const expectedTiming = { ...timing };
+    await clickSave();
+    if (scenario === 'recreated' || scenario === 'external') {
+      const confirm = await screen.findByRole('button', { name: '确认并保存' });
+      expect(posts).toHaveLength(1);
+      expect(screen.getByText(/原值为/)).toHaveTextContent(
+        scenario === 'external' ? /原值为摘要 03:00、备份 05:00/ : /原值为摘要 03:00、备份 04:00/,
+      );
+      fireEvent.click(confirm);
+    }
+    await waitFor(() => expect(posts.slice(1)).toEqual([{ time: later || null, expectedTiming }]));
+  },
+);
 
 it('does not compete with a Schedule write', async () => {
   const { posts } = await mount();

@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { getSessionRevision, type SettingItemView } from '../api/client';
 import type { SettingsHistoryEntry } from '../api/config';
-import { isTimingKey, restoreTiming, timingSummary, type Timing } from '../api/scheduleTiming';
+import { isTimingKey, readTiming, restoreTiming, timingSummary, type Timing } from '../api/scheduleTiming';
 import { getSettingsWriteGen, hasActiveScheduleWrites } from '../api/system';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
@@ -51,12 +51,13 @@ export function useTimingRestore() {
         }
         const result = await restoreTiming(item, expected, entry);
         if (result.state === 'busy' || result.state === 'superseded') return;
-        await Promise.all([refreshLiveData(), refreshView?.()]);
+        const [refreshed] = await Promise.all([refreshLiveData(), refreshView?.()]);
         if (session !== getSessionRevision()) return;
         if (result.state === 'committed') {
           if (stillCurrent()) onCommitted?.();
-          const notice = result.current ? '' : '。刷新失败，请重新核对';
-          pushToast(`已${operation} ${key}${notice}`, result.current ? 'success' : 'warn');
+          const current = result.current ?? readTiming(refreshed);
+          const notice = current ? '' : '。刷新失败，请重新核对';
+          pushToast(`已${operation} ${key}${notice}`, current ? 'success' : 'warn');
         } else if (result.state === 'uncertain') {
           const detail = result.current ? `重新读取的值为 ${result.current[key]}` : '请刷新并核对当前值';
           pushToast(`${operation}结果未确认，${detail}。请检查变更历史。`, 'warn');
