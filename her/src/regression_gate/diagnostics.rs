@@ -1,6 +1,8 @@
 //! Synchronous test observations. Neither gate errors nor report strings enter the diagnostic.
 use super::GateOutcome;
-use crate::faithfulness::{FaithfulnessReport, VerificationStage, VERIFICATION_STAGE};
+use crate::faithfulness::{
+    FaithfulnessReport, FaithfulnessThresholds, VerificationStage, VERIFICATION_STAGE,
+};
 use std::cell::RefCell;
 
 #[derive(Default)]
@@ -48,17 +50,25 @@ pub(super) fn start(phase: &'static str) {
     });
 }
 
-pub(super) fn failed_report(report: &FaithfulnessReport, categories_passed: bool) {
+pub(super) fn failed_report(
+    report: &FaithfulnessReport,
+    thresholds: &FaithfulnessThresholds,
+    categories_passed: bool,
+) {
     let failed = report
         .scenarios
         .iter()
-        .find(|obs| !obs.passed || !obs.failure_reasons.is_empty());
-    let code = if let Some(obs) = failed {
-        format!("{:?}", obs.category)
-    } else if categories_passed && report.verbatim_recovery.is_some() {
+        .find(|obs| !obs.passed || obs.scope_leaks > 0 || !obs.failure_reasons.is_empty());
+    let gate1 = report.hidden_term_oracle_leaks > thresholds.max_hidden_term_oracle_leaks
+        || report.verbatim_recovery.is_some_and(|ratio| {
+            ratio < thresholds.min_verbatim_recovery || (categories_passed && failed.is_none())
+        });
+    let code = if gate1 {
         "gate1".to_owned()
+    } else if let Some(obs) = failed {
+        format!("{:?}", obs.category)
     } else {
-        "threshold".to_owned()
+        "unknown".to_owned()
     };
     CURRENT.with_borrow_mut(|trace| trace.stage = code);
 }

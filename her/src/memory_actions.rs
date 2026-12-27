@@ -2364,13 +2364,14 @@ mod tests {
             .unwrap();
         });
         let changed = request_preview(&context);
-        for (result, phase, message) in [
-            (busy, PreviewPhase::ReaderOpen, "preview phase=reader-open status=503"),
-            (visible, PreviewPhase::FollowUp, "preview phase=follow-up status=200"),
-            (changed, PreviewPhase::AfterSelection, "preview phase=after-selection status=409"),
-            (Err((200, "private reason".into())), PreviewPhase::Initial, "preview phase=initial status=200"),
+        for (result, phase, expected, message) in [
+            (busy, PreviewPhase::ReaderOpen, 409, "preview phase=reader-open status=503"),
+            (visible, PreviewPhase::FollowUp, 200, "preview phase=follow-up status=200"),
+            (changed, PreviewPhase::AfterSelection, 200, "preview phase=after-selection status=409"),
+            (Err((200, "private reason".into())), PreviewPhase::Initial, 200, "preview phase=initial status=200"),
+            (Ok(json!({"block": ["private"]})), PreviewPhase::FollowUp, 200, "preview phase=follow-up status=200"),
         ] {
-            let check = preview_check(&result, phase, 200, str::is_empty);
+            let check = preview_check(&result, phase, expected, str::is_empty);
             assert!(check.as_ref().map_err(String::as_str) == Err(message), "missing safe preview diagnostic");
         }
     }

@@ -15,7 +15,9 @@ pub(in crate::persona_suggestions) fn automatic(result: &Result<Value, Failure>)
         Ok(item) if item["status"] == "applied" => settlement("applied"),
         Ok(_) => settlement("other"),
         Err((status, _)) => {
-            SETTLEMENT.replace(format!(" settlement-status={status}"));
+            SETTLEMENT.with_borrow_mut(|detail| {
+                detail.push_str(&format!(" settlement-status={status}"));
+            });
         }
     }
 }
@@ -70,17 +72,32 @@ fn worker_error() -> Result<FaithfulnessReport, String> {
     )
 }
 
-fn scored(bad_observation: bool, gap: bool) -> Result<FaithfulnessReport, String> {
+#[derive(Clone, Copy, PartialEq)]
+enum Control {
+    Pass,
+    Observation,
+    Scope,
+    Gap,
+    Recovery,
+    Leak,
+}
+
+fn scored(control: Control) -> Result<FaithfulnessReport, String> {
     let observations = load_default_corpus()?
         .scenarios
         .into_iter()
         .map(|case| {
-            let failed = bad_observation && case.category == ScenarioCategory::RelationshipFidelity;
+            let relationship = case.category == ScenarioCategory::RelationshipFidelity;
+            let failed = relationship
+                && matches!(
+                    control,
+                    Control::Observation | Control::Recovery | Control::Leak
+                );
             ScenarioObservation {
                 scenario_id: "private-case".into(),
                 category: case.category,
                 passed: !failed,
-                scope_leaks: 0,
+                scope_leaks: usize::from(relationship && control == Control::Scope),
                 failure_reasons: if failed {
                     vec![format!("private reason {}", "7".repeat(9))]
                 } else {
@@ -95,8 +112,9 @@ fn scored(bad_observation: bool, gap: bool) -> Result<FaithfulnessReport, String
         Gate1Checks {
             provenance: "synthetic".into(),
             verbatim_eligible: 2,
-            verbatim_recovered: 2,
-            gap_non_recovered_verified: !gap,
+            verbatim_recovered: if control == Control::Recovery { 1 } else { 2 },
+            hidden_term_oracle_leaks: usize::from(control == Control::Leak),
+            gap_non_recovered_verified: control != Control::Gap,
             ..Default::default()
         },
     ))
@@ -124,17 +142,17 @@ fn approval_diagnostics_distinguish_worker_error_from_committed_rejection() {
     for (blocked, verify, expected) in [
         (
             true,
-            (|| scored(false, false)) as Verification,
+            (|| scored(Control::Pass)) as Verification,
             "gate=model-l2 settlement=rejected",
         ),
         (
             false,
-            || scored(true, false),
+            || scored(Control::Observation),
             "gate=faithfulness phase=baseline stage=RelationshipFidelity settlement=rejected",
         ),
         (
             false,
-            || scored(false, true),
+            || scored(Control::Gap),
             "gate=faithfulness phase=baseline stage=gate1 settlement=rejected",
         ),
     ] {
@@ -152,14 +170,14 @@ fn approval_diagnostics_distinguish_worker_error_from_committed_rejection() {
 
 #[test]
 fn automatic_diagnostics_distinguish_narrowed_error_from_reversion() {
-    let pass: Verification = || scored(false, false);
+    let pass: Verification = || scored(Control::Pass);
     for (last, expected) in [
         (
             worker_error as Verification,
             "gate=error phase=narrowed stage=IdleRotation",
         ),
         (
-            || scored(false, true),
+            || scored(Control::Gap),
             "gate=faithfulness phase=narrowed stage=gate1 settlement=reverted",
         ),
     ] {
@@ -178,4 +196,73 @@ fn automatic_diagnostics_distinguish_narrowed_error_from_reversion() {
         }
         assert!(detail == expected, "missing narrowing diagnostic");
     }
+}
+
+#[test]
+fn approval_diagnostics_report_scope_and_structured_gate1_failures() {
+    for (verify, stage) in [
+        ((|| scored(Control::Recovery)) as Verification, "gate1"),
+        (|| scored(Control::Scope), "RelationshipFidelity"),
+        (|| scored(Control::Leak), "gate1"),
+    ] {
+        let (fix, item) = pending_manual("diagnostic-gate1", false);
+        let _checks = checks(&[verify]);
+        approval(
+            || approve(&fix.context, &item, &crate::persona::open_authority),
+            409,
+            &format!("gate=faithfulness phase=baseline stage={stage} settlement=rejected"),
+        );
+    }
+}
+
+#[test]
+fn automatic_diagnostics_report_authoritative_error_after_checker_probe() {
+    let (fix, _, args) = automatic_fixture("diagnostic-probe");
+    one_shot::install_test_model(
+        &fix.context,
+        Job::PersonaChecker,
+        Arc::new(StubChecker(Mutex::new(VecDeque::from([
+            Ok(r#"{"approved":false,"reason":"narrow"}"#.to_owned()),
+            Ok(r#"{"approved":true,"reason":"ok"}"#.to_owned()),
+        ])))),
+    );
+    let cfg = fix
+        .context
+        .load_config()
+        .unwrap_or_else(|_| panic!("fixture configuration"));
+    let _checks = checks(&[|| scored(Control::Pass), worker_error]);
+    let (result, detail) = observe(|| submit_from_tool(&fix.context, &cfg, "private:8808", &args));
+    assert!(
+        result.is_err(),
+        "missing failure after successful checker probe"
+    );
+    assert!(
+        detail == "gate=error phase=candidate stage=IdleRotation",
+        "checker probe masked authoritative error"
+    );
+}
+
+#[test]
+fn automatic_diagnostics_keep_the_stale_budget_cause_on_conflict() {
+    let (fix, _, args) = automatic_fixture("diagnostic-stale-budget");
+    let cfg = fix
+        .context
+        .load_config()
+        .unwrap_or_else(|_| panic!("fixture configuration"));
+    let mut gate = passed_gate(&args);
+    gate.summary.cost_budget_tokens = 0;
+    let _guard = EvalHookGuard;
+    crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || Some(gate)));
+    });
+    let (result, detail) = observe(|| submit_from_tool(&fix.context, &cfg, "private:8808", &args));
+    assert!(result.is_err());
+    assert!(
+        detail == "gate=passed settlement=stale-budget settlement-status=409",
+        "automatic conflict lost stale-budget diagnostic"
+    );
+    assert!(find_persona_suggestion(&fix.context, "ps1")
+        .ok()
+        .flatten()
+        .is_some_and(|item| item["status"] == "pending"));
 }

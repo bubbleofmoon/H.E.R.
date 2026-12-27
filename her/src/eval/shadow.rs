@@ -290,7 +290,7 @@ enum ShadowEvent {
 struct ReplayTrace {
     events: Vec<&'static str>,
     observed: bool,
-    inferred: Option<&'static str>,
+    inferred: std::collections::BTreeSet<&'static str>,
 }
 
 #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
@@ -316,7 +316,9 @@ impl ReplayTrace {
             }
             ShadowEvent::WakeTelemetry {
                 recall_path: SparseTimeout | SparseUnavailable, deadline_exceeded, ..
-            } => self.inferred = Some(if *deadline_exceeded { "handoff" } else { "selection" }),
+            } => {
+                self.inferred.insert(if *deadline_exceeded { "handoff" } else { "selection" });
+            }
             _ => {}
         }
     }
@@ -2702,6 +2704,14 @@ mod tests {
             trace.record(&event);
         }
         assert!(trace.codes() == ["unknown"], "lost late stage before successful telemetry");
+
+        capture.record_wake_telemetry(1, true, SparseTimeout, 0, 0);
+        capture.record_wake_telemetry(1, false, SparseTimeout, 0, 0);
+        let mut trace = ReplayTrace::default();
+        for event in receiver.try_iter() {
+            trace.record(&event);
+        }
+        assert!(trace.codes() == ["handoff", "selection"], "lost an inferred read stage");
     }
 
     #[test]

@@ -944,7 +944,7 @@ fn arm_detail(report: &Value, arm: &str, stderr: &[u8]) -> String {
     let mut alerts = 0u64;
     let mut denied = 0u64;
     let mut stages = std::collections::BTreeSet::new();
-    let mut inferred = "?";
+    let mut inferred = std::collections::BTreeSet::new();
     let prefix = format!("[paired-test] {arm} ");
     for line in stderr.split(|&b| b == b'\n') {
         let Ok(line) = std::str::from_utf8(line) else {
@@ -960,12 +960,17 @@ fn arm_detail(report: &Value, arm: &str, stderr: &[u8]) -> String {
             ) => {
                 stages.insert(code);
             }
-            Some(code @ ("handoff" | "selection")) => inferred = code,
+            Some(code @ ("handoff" | "selection")) => {
+                inferred.insert(code);
+            }
             _ => {}
         }
     }
+    if stages.is_empty() {
+        stages = inferred;
+    }
     let stage = if stages.is_empty() {
-        inferred.to_owned()
+        "?".to_owned()
     } else {
         stages.into_iter().collect::<Vec<_>>().join(",")
     };
@@ -997,8 +1002,17 @@ fn arm_detail(report: &Value, arm: &str, stderr: &[u8]) -> String {
 
 fn paired_verdict(out: &Output, delayed: bool, labels: &str) -> Result<Value, String> {
     let case = if delayed { "delayed" } else { "ordinary" };
-    let report: Value =
-        serde_json::from_slice(&out.stdout).map_err(|_| format!("paired {case} invalid-report"))?;
+    let exit = out.status.code();
+    let failure = |report: &Value, category: &str| {
+        format!(
+            "paired {case} exit={exit:?} {category}\n{}\n{}",
+            arm_detail(report, "baseline", &out.stderr),
+            arm_detail(report, "candidate", &out.stderr)
+        )
+    };
+    let Ok(report) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Err(failure(&Value::Null, "invalid-report"));
+    };
     let failures = report["failures"].as_array();
     let missed_gain = failures.is_some_and(|list| {
         list.iter().any(|f| {
@@ -1024,7 +1038,6 @@ fn paired_verdict(out: &Output, delayed: bool, labels: &str) -> Result<Value, St
                 .zip(mean("baseline"))
                 .is_some_and(|(c, b)| c > b)
     };
-    let exit = out.status.code();
     if exit == Some(i32::from(delayed))
         && report["ok"] == !delayed
         && candidate["candidateDenseVerified"] == true
@@ -1033,22 +1046,18 @@ fn paired_verdict(out: &Output, delayed: bool, labels: &str) -> Result<Value, St
     {
         return Ok(report);
     }
-    let category = if missed_gain {
-        "no-recall-gain"
-    } else if failures.is_none() || !report["ok"].is_boolean() {
+    let category = if failures.is_none() || !report["ok"].is_boolean() {
         "invalid-report"
-    } else if failures.is_some_and(|list| !list.is_empty()) {
+    } else if failures.is_some_and(|list| list.len() > usize::from(missed_gain)) {
         "gate-failure"
+    } else if !delayed && missed_gain {
+        "no-recall-gain"
     } else if exit != Some(i32::from(delayed)) {
         "unexpected-exit"
     } else {
         "unexpected-report"
     };
-    Err(format!(
-        "paired {case} exit={exit:?} {category}\n{}\n{}",
-        arm_detail(&report, "baseline", &out.stderr),
-        arm_detail(&report, "candidate", &out.stderr)
-    ))
+    Err(failure(&report, category))
 }
 
 // Validate the child without formatting any rejected key or value.
@@ -1844,9 +1853,9 @@ fn paired_diagnostics_report_alerts_from_the_real_child() {
         assert_eq!(out.status.code(), Some(1));
         let report: Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|_| panic!("invalid fixture report"));
-        let detail = paired_verdict(&out, false, "control")
-            .err()
-            .expect("accepted failed pair");
+        let Err(detail) = paired_verdict(&out, false, "control") else {
+            panic!("accepted failed pair");
+        };
         for arm in ["baseline", "candidate"] {
             assert!(report[arm]["qqSends"] == 1, "missing captured owner alert");
             let counts = if trace && cfg!(all(debug_assertions, feature = "parity-clock")) {
@@ -1859,11 +1868,106 @@ fn paired_diagnostics_report_alerts_from_the_real_child() {
                 "lost paired alert attribution"
             );
         }
+        let Err(delayed) = paired_verdict(&out, true, "control") else {
+            panic!("accepted unrelated delayed failure");
+        };
         assert!(
-            paired_verdict(&out, true, "control").is_err(),
-            "accepted unrelated delayed failure"
+            delayed.contains("gate-failure"),
+            "expected recall miss hid another failure"
         );
     }
+}
+
+#[test]
+fn paired_diagnostics_exclude_single_and_unmodeled_runs() {
+    let root = RuntimeRoot::new("no-paired-trace");
+    let (_, turns) = seed_pair(&root, true);
+    fs::write(
+        root.join("paired-gold.json"),
+        json!({
+            "version":1, "turns":turns, "labelSha256": label_digest(&turns)
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // All inputs are synthetic. There is no dense model selector or resource directory.
+    let mut traced = Vec::new();
+    for provenance in [None, Some("private"), Some("synthetic")] {
+        let mut command = shadow_command(&root);
+        command
+            .env("HER_TEST_PAIRED_TRACE", "1")
+            .arg("--history")
+            .arg(root.join("paired-history.jsonl"));
+        if let Some(label) = provenance {
+            command
+                .args(["--paired", "--provenance", label, "--gold-labels"])
+                .arg(root.join("paired-gold.json"));
+        }
+        let out = command
+            .output()
+            .unwrap_or_else(|_| panic!("fixture launch failed"));
+        assert_public_streams(&out);
+        assert_eq!(out.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("invalid fixture report"));
+        if provenance.is_some() {
+            assert!(report["baseline"]["qqSends"] == 1 && report["candidate"]["qqSends"] == 1);
+        } else {
+            assert!(report["qqSends"] == 1);
+        }
+        if String::from_utf8_lossy(&out.stderr).contains("[paired-test]") {
+            traced.push(provenance.unwrap_or("single"));
+        }
+    }
+    assert!(
+        traced.is_empty(),
+        "trace escaped the opted-in synthetic pair on {traced:?}"
+    );
+}
+
+#[test]
+fn paired_diagnostics_classify_extra_failures_before_expected_recall_loss() {
+    let root = RuntimeRoot::new("paired-verdict-controls");
+    let mut out = run_eval_cli(&root, &["shadow", "--synthetic-score-checks", "--json"]);
+    assert!(out.status.success());
+    let doc: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("missing score cases"));
+    let cases = &doc["cases"];
+    let missed = &cases["noRecallGain"];
+    let label = missed["labelSha256"].as_str().unwrap();
+    let mut extra = missed.clone();
+    extra["failures"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("another failure"));
+    let mut partial = missed.clone();
+    partial["ok"] = Value::Null;
+    for (report, delayed, expected) in [
+        (missed, true, "unexpected-exit"),
+        (&extra, true, "gate-failure"),
+        (&extra, false, "gate-failure"),
+        (&partial, false, "invalid-report"),
+    ] {
+        out.stdout = report.to_string().into_bytes();
+        let Err(detail) = paired_verdict(&out, delayed, label) else {
+            panic!("accepted unexpected replay verdict");
+        };
+        assert!(
+            detail.contains(expected),
+            "misclassified expected recall miss"
+        );
+    }
+    out = run_eval_cli(
+        &root,
+        &["shadow", "--synthetic-score-checks", "--json", "--paired"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let pass = &cases["pass"];
+    out.stdout = pass.to_string().into_bytes();
+    let Err(detail) = paired_verdict(&out, false, pass["labelSha256"].as_str().unwrap()) else {
+        panic!("accepted wrong exit with passing report");
+    };
+    assert!(detail.contains("unexpected-exit"));
 }
 
 #[test]
@@ -1888,15 +1992,17 @@ fn paired_diagnostics_exclude_untrusted_outputs_and_ambiguous_sources() {
         let mut report = cases["cases"][case].clone();
         report["replayId"] = json!(secret);
         report["candidate"]["arm"] = json!(secret);
-        report["failures"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(secret));
+        if case != "noRecallGain" {
+            report["failures"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(secret));
+        }
         out.stdout = report.to_string().into_bytes();
         out.stderr = format!("{secret}\n[paired-test] candidate {secret}\n[paired-test] candidate selection\n[paired-test] candidate memory-open\n").into_bytes();
-        let detail = paired_verdict(&out, false, "control")
-            .err()
-            .expect("accepted failed report with exit zero");
+        let Err(detail) = paired_verdict(&out, false, "control") else {
+            panic!("accepted failed report with exit zero");
+        };
         assert!(
             detail.contains(expected) && detail.contains("stage=memory-open"),
             "lost read or score category"
@@ -1906,6 +2012,15 @@ fn paired_diagnostics_exclude_untrusted_outputs_and_ambiguous_sources() {
             "unsafe or contradictory stage"
         );
     }
+    out.stdout = cases["cases"]["sparseTimeout"].to_string().into_bytes();
+    out.stderr = b"[paired-test] candidate handoff\n[paired-test] candidate selection\n".to_vec();
+    let Err(detail) = paired_verdict(&out, false, "control") else {
+        panic!("accepted failed read");
+    };
+    assert!(
+        detail.contains("stage=handoff,selection"),
+        "lost inferred deadline stage"
+    );
     let mut report = cases["cases"]["send"].clone();
     let denied = "[paired-test] candidate denied-send\n";
     for (stderr, counts) in [
@@ -1915,9 +2030,9 @@ fn paired_diagnostics_exclude_untrusted_outputs_and_ambiguous_sources() {
     ] {
         out.stdout = report.to_string().into_bytes();
         out.stderr = stderr.into_bytes();
-        let detail = paired_verdict(&out, false, "control")
-            .err()
-            .expect("accepted send");
+        let Err(detail) = paired_verdict(&out, false, "control") else {
+            panic!("accepted send");
+        };
         assert!(
             detail.contains(&format!("candidate sends=1 {counts}")),
             "invalid send reconciliation"
@@ -1925,15 +2040,35 @@ fn paired_diagnostics_exclude_untrusted_outputs_and_ambiguous_sources() {
     }
     report["candidate"]["qqSends"] = json!(secret);
     out.stdout = report.to_string().into_bytes();
-    let detail = paired_verdict(&out, false, "control")
-        .err()
-        .expect("accepted malformed count");
+    let Err(detail) = paired_verdict(&out, false, "control") else {
+        panic!("accepted malformed count");
+    };
     assert!(detail.contains("candidate sends=? alerts=? denied=?") && !detail.contains(&secret));
-    out.stdout = secret.into_bytes();
-    assert!(
-        paired_verdict(&out, false, "control").err().as_deref()
-            == Some("paired ordinary invalid-report")
+}
+
+#[test]
+fn paired_diagnostics_keep_exit_and_safe_stages_without_report() {
+    let root = RuntimeRoot::new("paired-missing-report");
+    let mut out = run_eval_cli(
+        &root,
+        &["shadow", "--synthetic-score-checks", "--json", "--paired"],
     );
+    assert_eq!(out.status.code(), Some(2));
+    out.stderr =
+        b"private-text\n[paired-test] baseline memory-open\n[paired-test] candidate private-text\n"
+            .to_vec();
+    for bytes in [Vec::new(), b"private-text".to_vec()] {
+        out.stdout = bytes;
+        let Err(detail) = paired_verdict(&out, false, "control") else {
+            panic!("accepted invalid report");
+        };
+        assert!(
+            detail.starts_with("paired ordinary exit=Some(2) invalid-report")
+                && detail.contains("baseline sends=? alerts=? denied=? stage=memory-open")
+                && !detail.contains("private-text"),
+            "lost safe evidence on invalid report"
+        );
+    }
 }
 
 #[test]

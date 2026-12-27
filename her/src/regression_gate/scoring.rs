@@ -591,7 +591,7 @@ fn run_faithfulness_categories(
     let cats = faithfulness_category_passes(&report, &thresholds);
     #[cfg(test)]
     if !report.passed {
-        super::diagnostics::failed_report(&report, cats == (true, true, true, true));
+        super::diagnostics::failed_report(&report, &thresholds, cats == (true, true, true, true));
     }
     Ok((report.passed, cats))
 }
