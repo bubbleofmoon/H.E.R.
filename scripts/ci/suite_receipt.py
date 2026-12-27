@@ -64,7 +64,6 @@ def source(root):
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         ).stdout
 
-    state = dict(worktree=str(root), commit=None, clean=None)
     try:
         top = git('rev-parse', '--show-toplevel').decode().rstrip('\r\n')
         if Path(top).resolve() != root:
@@ -72,11 +71,11 @@ def source(root):
         commit = git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
         if not re.fullmatch('[0-9a-f]{40}', commit):
             raise ValueError('invalid commit')
-        state['commit'] = commit
-        state['clean'] = not git('status', '--porcelain', '--untracked-files=all')
+        clean = not git('status', '--porcelain', '--untracked-files=all')
+        return dict(worktree=str(root), commit=commit, clean=clean)
     except (OSError, ValueError, subprocess.SubprocessError):
         print('source identity unavailable, suite is diagnostic only', file=sys.stderr)
-    return state
+        return dict(worktree=str(root), commit=None, clean=None)
 
 
 def host():
@@ -257,14 +256,13 @@ def aggregate(expected, directories):
         runs.append(dict(run_id=start['run_id'], suite_exit=finish['suite_exit'], targets=targets))
         selected.update(dict.fromkeys(targets, i))
     accepted = {name: runs[i]['targets'][name] for name, i in selected.items()}
-    for run in runs:
-        for name, row in run['targets'].items():
-            # Every successful selection must cover all previous harnesses.
-            # Cargo may have stopped at a failed binary in an earlier attempt.
-            if not accepted[name]['failures']:
-                full = accepted[name]['coverage']
-                prior = row['coverage']
-                require(prior == (full[:len(prior)] if row['failures'] else full))
+    for name in selected:
+        # Only failed runs can stop at a prefix of the longest observed harness sequence.
+        attempts = [run['targets'][name] for run in runs if name in run['targets']]
+        full = max((row['coverage'] for row in attempts), key=len)
+        for row in attempts:
+            coverage = row['coverage']
+            require(coverage == (full[:len(coverage)] if row['failures'] else full))
     return dict(commit=source_key[1], runs=runs, selected=selected,
                 passed=sum(row['passed'] for row in accepted.values()),
                 ignored=sum(row['ignored'] for row in accepted.values()),

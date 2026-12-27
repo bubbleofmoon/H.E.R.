@@ -163,6 +163,22 @@ def _verdicts(lines):
             yield match.groups()
 
 
+def _without_diagnostics(lines):
+    """Exclude captured stdout only between a libtest diagnostic header and the final footer."""
+    headers = [i for i, line in enumerate(lines) if line == 'failures:']
+    if len(headers) < 2:
+        return lines
+    first, last = headers[0], headers[-1]
+    heading = next((line for line in lines[first + 1:last] if line), '')
+    if not re.fullmatch(r'---- .+ (?:stdout|stderr) ----', heading):
+        return lines
+    # A second plausible list of failing names is ambiguous, even inside capture.
+    if any(lines[i + 1].startswith('    ') and TEST_NAME.fullmatch(lines[i + 1][4:])
+           for i in headers[1:-1]):
+        return lines
+    return lines[:first] + lines[last:]
+
+
 def _failures(lines, passed, count, ignored, measured):
     headers = [i for i, line in enumerate(lines) if line.strip().startswith('failures:')]
     if any(lines[i] != 'failures:' for i in headers) or (headers and not count):
@@ -189,12 +205,8 @@ def _failures(lines, passed, count, ignored, measured):
         return None
     names = inline
     if headers:
-        if len(headers) > 2:
+        if len(headers) != 1:
             return None
-        if len(headers) == 2:
-            diagnostic = next((line for line in lines[headers[0] + 1:headers[1]] if line), '')
-            if not diagnostic.startswith('---- '):
-                return None
         footer = lines[headers[-1] + 1:]
         if footer and not footer[-1]:
             footer.pop()
@@ -219,6 +231,7 @@ class Harness(NamedTuple):
 
 def rust_report(target, lines, stderr):
     """Complete ordered harness reports, or None if Rust did not account for the outcome."""
+    lines = _without_diagnostics(lines)
     reports = []
     begin = 0
     for end, line in enumerate(lines):
@@ -242,7 +255,8 @@ def rust_report(target, lines, stderr):
             diagnostic = line.strip()
             if diagnostic.startswith('error: could not compile'):
                 return None
-            if "process didn't exit successfully:" in diagnostic and not diagnostic.endswith('(exit code: 101)'):
+            if ("process didn't exit successfully:" in diagnostic
+                    and not diagnostic.endswith(('(exit code: 101)', '(exit status: 101)'))):
                 return None
     return reports
 
@@ -259,7 +273,7 @@ def passed_tests(lines):
 
 def tests_run(lines):
     """Tests that ran (passed plus failed) across every libtest summary in the log."""
-    return sum(int(m.group(1)) + int(m.group(2)) for m in map(ANY_SUMMARY.match, lines) if m)
+    return sum(int(m.group(1)) + int(m.group(2)) for m in map(ANY_SUMMARY.match, _without_diagnostics(lines)) if m)
 
 
 def classify(target, exit_code, failed, entries):

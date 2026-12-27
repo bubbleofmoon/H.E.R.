@@ -97,6 +97,19 @@ class FailedTests(unittest.TestCase):
                  'failures:', '    b', '    mod_a::first', '', self.SUMMARY_2, '']
         self.assertEqual(ci_suite.failed_tests(lines), ['b', 'mod_a::first'])
 
+    def test_captured_diagnostics_are_not_footers_or_summary_counts(self):
+        prefix = ['test a ... fixture', 'FAILED', 'test b ... FAILED', 'failures:', '', '---- a stdout ----']
+        footer = ['failures:', '    a', '    b', '', self.SUMMARY_2, '']
+        capture = ['    failures: [],', 'failures:', 'test result: fixture', 'test a ... ok',
+                   self.SUMMARY_2.replace('FAILED', 'ok').replace('2 failed', '0 failed')]
+        lines = [*prefix, *capture, '', *footer]
+        self.assertEqual(ci_suite.failed_tests(lines), ['a', 'b'])
+        self.assertEqual(ci_suite.tests_run(lines), 5)
+        for body in [footer, footer[:3]]:
+            with self.subTest(body=body):
+                self.assertIsNone(ci_suite.failed_tests([*prefix, *body, *footer]))
+        self.assertIsNone(ci_suite.failed_tests([*prefix, *capture, *footer[:-3]]))
+
     def test_ambiguous_names_and_incomplete_logs_are_unresolved(self):
         footer = ['failures:', '    a', '    b']
         failed = [*footer, self.SUMMARY_2]
@@ -656,6 +669,21 @@ sys.exit(row['code'])
                 self.replace_receipt(repeat, 'suite-complete.json', dict(end, **change))
                 self.verify(first, repeat, expected=1)
 
+    def test_last_failure_reopens_only_a_consistent_target(self):
+        passed = self.suite('passed')
+        failed = self.suite('failed', out=self.FAIL, code=101, expected=1)
+        drift = self.suite('drift', out=self.FAIL.replace('1 passed', '2 passed'), code=101, expected=1)
+        self.assertEqual(self.verify(passed, failed, expected=1)['unresolved'], ['unit'])
+        self.assertEqual(self.verify(passed, drift, expected=1), {'error': 'invalid suite evidence'})
+
+    def test_intermediate_short_pass_is_invalid_even_when_the_last_run_fails(self):
+        long_failure = dict(targets='memory_library', out=self.OK + '\n' + self.FAIL, code=101, expected=1)
+        first = self.suite('first', **long_failure)
+        middle = self.suite('middle', targets='memory_library')
+        last = self.suite('last', **long_failure)
+        self.assertEqual(self.verify(first, middle, last, targets='memory_library', expected=1),
+                         {'error': 'invalid suite evidence'})
+
     def test_multi_binary_fail_fast_allows_only_matching_prefixes(self):
         empty = self.OK.replace('2 passed', '0 passed').replace('1 ignored', '0 ignored')
 
@@ -716,6 +744,16 @@ sys.exit(row['code'])
         self.assertIn('--slot-ticket must', result.stderr)
         self.assertFalse(ev.exists())
 
+    def test_status_failure_discards_partial_identity(self):
+        # HEAD resolves, but Git cannot read the disposable fixture's index for status.
+        (self.wt / '.git/index').write_bytes(b'invalid index')
+        self.assertTrue(self.git('rev-parse', 'HEAD'))
+        ev = self.suite('invalid-index')
+        for file in ['suite-start.json', 'suite-complete.json']:
+            self.assertEqual(self.read(ev, file)['source'],
+                             dict(worktree=str(self.wt.resolve()), commit=None, clean=None))
+        self.verify(ev, expected=1)
+
     def test_unavailable_git_preserves_diagnostics_but_never_qualifies(self):
         (self.wt / '.git').rename(self.root / 'metadata')
         ev = self.root / 'missing-git'
@@ -748,6 +786,9 @@ sys.exit(row['code'])
         for i, (stderr, names) in enumerate([
             (self.OK + '\nerror: test failed, to rerun pass --bin her', ['a']),
             ("  process didn't exit successfully: fixture (signal: 11, SIGSEGV)", ['<exit 101>']),
+            ("  process didn't exit successfully: fixture (exit code: 101)", ['a']),
+            ("  process didn't exit successfully: fixture (exit status: 101)", ['a']),
+            ("  process didn't exit successfully: fixture (exit status: 3)", ['<exit 101>']),
             ("  process didn't exit successfully: fixture (exit code: 3)", ['<exit 101>']),
             ('error: could not compile fixture', ['<exit 101>']),
         ]):
