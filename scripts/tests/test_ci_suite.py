@@ -9,12 +9,14 @@ scripts) never runs; the shard case runs the full list, where the scripts target
 because the fake build leaves no binaries.
 Run: python -I scripts/tests/test_ci_suite.py
 """
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,6 +42,7 @@ if [ "$target" = "$FAKE_FAIL_TARGET" ]; then
   echo "test ok_one ... ok"
   echo "test $FAKE_FAIL_TEST ... FAILED"
   echo "failures:"
+  echo "    $FAKE_FAIL_TEST"
   echo "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
   exit 101
 fi
@@ -87,6 +90,74 @@ class KnownRedList(unittest.TestCase):
 
 class FailedTests(unittest.TestCase):
     SUMMARY_2 = 'test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+
+    def test_footer_accounts_for_interleaved_output(self):
+        lines = ['test mod_a::first ... fixture', 'FAILED', 'test b ... FAILED',
+                 'failures:', '', '---- mod_a::first stdout ----', 'test b ... ok', '',
+                 'failures:', '    b', '    mod_a::first', '', self.SUMMARY_2, '']
+        self.assertEqual(ci_suite.failed_tests(lines), ['b', 'mod_a::first'])
+
+    def test_captured_diagnostics_are_not_footers_or_summary_counts(self):
+        prefix = ['test a ... fixture', 'FAILED', 'test b ... FAILED', 'failures:', '', '---- a stdout ----']
+        footer = ['failures:', '    a', '    b', '', self.SUMMARY_2, '']
+        capture = ['    failures: [],', 'failures:', 'test result: fixture', 'test a ... ok',
+                   self.SUMMARY_2.replace('FAILED', 'ok').replace('2 failed', '0 failed')]
+        lines = [*prefix, *capture, '', *footer]
+        self.assertEqual(ci_suite.failed_tests(lines), ['a', 'b'])
+        self.assertEqual(ci_suite.tests_run(lines), 5)
+        for body in [footer, footer[:3]]:
+            with self.subTest(body=body):
+                self.assertIsNone(ci_suite.failed_tests([*prefix, *body, *footer]))
+        self.assertIsNone(ci_suite.failed_tests([*prefix, *capture, *footer[:-3]]))
+
+    def test_ambiguous_names_and_incomplete_logs_are_unresolved(self):
+        footer = ['failures:', '    a', '    b']
+        failed = [*footer, self.SUMMARY_2]
+        inline = ['test a ... FAILED', 'test b ... FAILED']
+        for rows in [
+            [*inline, 'failures:', self.SUMMARY_2],
+            [*inline, *footer, self.SUMMARY_2.split(' ignored')[0]],
+            [*inline, 'failures:', '    a', '    a', self.SUMMARY_2],
+            [*inline, 'failures:', '    a', 'noise', '    b', self.SUMMARY_2],
+            [*footer, *failed], [*failed, 'trailing'], [*failed, *failed],
+            ['test b - should panic ... ok', *failed],
+            ['test b ... ignored, helper', *failed],
+            ['test c - should panic ... FAILED', *failed],
+            [*failed, self.SUMMARY_2.replace('FAILED', 'ok')],
+            [*failed, 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'],
+        ]:
+            with self.subTest(rows=rows):
+                self.assertIsNone(ci_suite.failed_tests(rows))
+        for unsafe in ['path/to/value', 'token-like', 'name' + '1' * 7, ' extra_space', 'bad:colon']:
+            with self.subTest(unsafe=unsafe):
+                self.assertIsNone(ci_suite.failed_tests(['failures:', '    a', '    ' + unsafe, self.SUMMARY_2]))
+                self.assertIsNone(ci_suite.failed_tests(['test a ... FAILED', f'test {unsafe} ... FAILED', self.SUMMARY_2]))
+        self.assertEqual(ci_suite.failed_tests(['test a - should panic ... FAILED', inline[1], self.SUMMARY_2]),
+                         ['a', 'b'])
+
+    def test_truncated_harness_and_malformed_footer_cannot_fall_back_to_inline(self):
+        lines = ['test a ... FAILED', 'test b ... FAILED']
+        for prefix in [['running 6 tests', *lines], [*lines, 'failures: '],
+                       [*lines, 'failures:', '---- a stdout ----', '    a', '    b']]:
+            with self.subTest(prefix=prefix):
+                self.assertIsNone(ci_suite.failed_tests([*prefix, self.SUMMARY_2]))
+
+    def test_inline_evidence_may_be_partial_but_cannot_contradict_the_summary(self):
+        summary = self.SUMMARY_2.replace('3 passed', '1 passed').replace('0 ignored', '1 ignored')
+        failed = ['failures:', '    a', '    b', summary]
+        self.assertEqual(ci_suite.failed_tests(['running 4 tests', 'test c ... ok', *failed]), ['a', 'b'])
+        for prefix in [
+            ['test c ... ok', 'test d ... ok'],
+            ['test c ... ignored', 'test d ... ignored, helper'],
+            ['test c - should panic ... ok', 'test c ... ignored'],
+            ['running many tests'], ['running -1 test'], ['running 4 tests', 'running 4 tests'],
+            ['running ' + '9' * 5000 + ' tests'],
+        ]:
+            with self.subTest(prefix=prefix[0][:32]):
+                self.assertIsNone(ci_suite.failed_tests([*prefix, *failed]))
+        huge = summary.replace('1 passed', '9' * 5000 + ' passed')
+        self.assertIsNone(ci_suite.failed_tests([*failed[:-1], huge]))
+        self.assertEqual(ci_suite.tests_run([huge]), 0)
 
     def test_names_failures_matching_the_summary(self):
         lines = ['test a ... FAILED', 'test b ... FAILED', self.SUMMARY_2]
@@ -230,19 +301,29 @@ class Shard(unittest.TestCase):
         self.assertGreater(len(groups('posix')[0]), 1)
 
     def test_windows_runner_splits_only_the_serial_unit_command(self):
+        real_run = subprocess.run
+
         def plan(*args):
+            calls = []
+
+            def fake_cargo(cmd, **kwargs):
+                if cmd[0] != 'cargo':
+                    return real_run(cmd, **kwargs)
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
             with (tempfile.TemporaryDirectory() as tmp,
                   patch('sys.argv', [str(RUN_TESTS), '--evidence', tmp, *args]),
                   patch('sys.path', sys.path.copy()), patch('sys.stdout'), patch('sys.stderr'),
                   patch.dict(os.environ, GITHUB_STEP_SUMMARY=''), patch('sys.platform', 'win32'),
                   patch.object(ci_suite, 'os') as host,
                   patch('subprocess.check_output', return_value='fixture'),
-                  patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as cargo,
+                  patch('subprocess.run', side_effect=fake_cargo),
                   self.assertRaises(SystemExit) as done):
                 host.name = 'nt'
                 runpy.run_path(str(RUN_TESTS), run_name='__main__')
             self.assertEqual(done.exception.code, 0)
-            return [call.args[0] for call in cargo.call_args_list]
+            return calls
 
         build, unit, *other = plan()
         self.assertEqual(unit, 'cargo test --locked --features parity-clock --bin her -- --test-threads=1'.split())
@@ -291,7 +372,7 @@ class RunTests(unittest.TestCase):
             known_file = self.tmp / 'known-red.txt'
             known_file.write_text(LIST_HEADER + known, encoding='utf-8')
             extra = ['--known-red', str(known_file)]
-        return subprocess.run([sys.executable, '-I', str(RUN_TESTS), '--evidence', str(self.tmp / 'ev'), *extra, *args],
+        return subprocess.run([sys.executable, '-I', str(RUN_TESTS), '--evidence', tempfile.mkdtemp(dir=self.tmp), *extra, *args],
                               env=env, cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8',
                               errors='replace', timeout=600)
 
@@ -399,6 +480,322 @@ class RunTests(unittest.TestCase):
             self.assertEqual(names[0], 'build', f'shard {k}/5')
             union.extend(name for name in names if name != 'build')
         self.assertEqual(sorted(union), expected)
+
+
+class LocalReceipts(unittest.TestCase):
+    """Use real Git and both CLI entry points with only the build tool replaced."""
+
+    OK = 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+    FAIL = ('test a ... fixture\nFAILED\nfailures:\n    a\n\n'
+            'test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.wt = self.root / 'branch tree'
+        self.ci = self.wt / 'scripts/ci'
+        self.ci.mkdir(parents=True)
+        (self.wt / 'her/tests').mkdir(parents=True)
+        (self.wt / 'her/tests/branch_only.rs').touch()
+        (self.wt / 'her-memory').mkdir()
+        for script in ('run-tests.py', 'ci_suite.py', 'suite_receipt.py'):
+            shutil.copyfile(RUN_TESTS.with_name(script), self.ci / script)
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('GIT_', 'GITHUB_'))}
+        self.env.update(PYTHONUTF8='1', FIXTURE_OK=self.OK, PATH=str(self.root) + os.pathsep + self.env['PATH'])
+        self.git('init', '-q')
+        self.git('add', '.')
+        self.git('-c', 'user.email=fixture@example.invalid', '-c', 'user.name=fixture',
+                 'commit', '-q', '-m', 'fixture')
+        self.runner = self.ci / 'run-tests.py'
+        self.options = []
+        if os.name == 'nt':
+            self.runner = RUN_TESTS
+            slot = self.root / 'slot.ps1'
+            slot.write_text("""
+param($Ticket, $WorkTree, $EvidenceDir, $RunName, $Cargo)
+$ErrorActionPreference = 'Stop'
+if ($RunName -eq 'branch_only') { Remove-Item -LiteralPath (Join-Path $WorkTree 'untracked') }
+if ($RunName -eq 'herupdate') {
+    $data = @{code=0;out=$env:FIXTURE_OK;err=''}
+} elseif ($RunName -eq 'build') {
+    $data = @{code=0;out='';err=''}
+} else {
+    $data = $env:FIXTURE_RESULT | ConvertFrom-Json
+}
+if ($RunName -eq 'unit' -and $env:FIXTURE_MISSING) { exit 1 }
+$base = Join-Path $EvidenceDir $RunName
+[IO.File]::WriteAllText("$base.stdout.log", [string]$data.out)
+[IO.File]::WriteAllText("$base.stderr.log", [string]$data.err)
+[IO.File]::WriteAllText("$base.exit.txt", [string]$data.code)
+exit $data.code
+""", encoding='utf-8')
+            self.options = ['--slot-ticket', 'fixture', '--slot-worktree', str(self.wt), '--slot-script', str(slot)]
+        else:
+            cargo = self.root / 'cargo'
+            cargo.write_text("""#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1] == 'build':
+    sys.exit(0)
+if 'herupdate' in sys.argv:
+    print(os.environ['FIXTURE_OK'])
+    sys.exit(0)
+if os.environ.get('FIXTURE_MISSING'):
+    os.unlink(os.environ['FIXTURE_MISSING'])
+    sys.exit(1)
+if 'branch_only' in sys.argv:
+    os.unlink('../untracked')
+row = json.loads(os.environ['FIXTURE_RESULT'])
+print(row['out'])
+print(row['err'], file=sys.stderr)
+sys.exit(row['code'])
+""", encoding='utf-8')
+            cargo.chmod(0o755)
+
+    def command(self, *cmd):
+        return subprocess.run(cmd, cwd=self.wt, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, encoding='utf-8', timeout=45,
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+
+    def git(self, *args):
+        result = self.command('git', *args)
+        result.check_returncode()
+        return result.stdout.strip()
+
+    def suite(self, name, *args, targets='unit', out=OK, err='', code=0, expected=0):
+        ev = self.root / name
+        self.env['FIXTURE_RESULT'] = json.dumps(dict(code=code, out=out, err=err))
+        result = self.command(sys.executable, '-I', '-B', str(self.runner), *self.options,
+                              '--evidence', str(ev), '--only', targets, *args)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return ev
+
+    def read(self, ev, file='results.json'):
+        return json.loads((ev / file).read_bytes())
+
+    def verify(self, *dirs, targets='unit', expected=0):
+        result = self.command(sys.executable, '-I', '-B', str(RUN_TESTS.with_name('suite_receipt.py')),
+                              '--only', targets, *map(str, dirs))
+        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+        self.assertNotIn(str(self.root), result.stdout + result.stderr)
+        self.assertNotIn('fixture', result.stdout + result.stderr)
+        self.assertTrue(result.stdout, 'verifier did not produce an aggregate')
+        return json.loads(result.stdout)
+
+    def replace_receipt(self, ev, file, value):
+        raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+        (ev / file).write_bytes(raw)
+        if file != 'suite-complete.json':
+            finish = self.read(ev, 'suite-complete.json')
+            finish['digests'][file] = hashlib.sha256(raw).hexdigest()
+            self.replace_receipt(ev, 'suite-complete.json', finish)
+
+    def test_intermediate_crash_or_timeout_cannot_be_hidden_by_a_pass(self):
+        first = self.suite('first', out=self.FAIL, code=101, expected=1)
+        middle = self.suite('middle', out=self.FAIL, code=101, expected=1,
+                            err="process didn't exit successfully: fixture (exit code: 3)")
+        last = self.suite('last')
+        self.verify(first, middle, last, expected=1)
+        self.verify(first, last)
+        (first / 'unit.timeout.txt').touch()
+        self.verify(first, last, expected=1)
+
+    def test_missing_modified_or_inconsistent_receipts_fail_closed(self):
+        ev = self.suite('run')
+        self.verify(ev)
+        original = {path.name: path.read_bytes() for path in ev.iterdir()}
+        for file in ['suite-start.json', 'suite-complete.json', 'results.json', 'unit.exit.txt',
+                     'build.stdout.log', 'unit.stderr.log']:
+            with self.subTest(missing=file):
+                (ev / file).unlink()
+                self.verify(ev, expected=1)
+                (ev / file).write_bytes(original[file])
+        (ev / 'unit.stderr.log').write_bytes(b'fixture')
+        self.verify(ev, expected=1)
+        (ev / 'unit.stderr.log').write_bytes(original['unit.stderr.log'])
+        for file, raw in [
+            ('unit.exit.txt', b'unknown'), ('unit.exit.txt', b'101'), ('unit.stdout.log', b''),
+            ('unit.stdout.log', self.FAIL.encode()), ('unit.stdout.log', (self.OK + '\n' + self.OK).encode()),
+            ('unit.stdout.log', self.OK.replace('0 filtered', '1 filtered').encode()),
+            ('unit.stdout.log', self.OK.replace('2 passed', '0 passed').encode()),
+            ('suite-start.json', b'{"filter": "fixture", ' + original['suite-start.json'][1:]),
+            ('suite-start.json', b'{"extra": NaN, ' + original['suite-start.json'][1:]),
+        ]:
+            with self.subTest(file=file, raw=raw[:20]):
+                self.replace_receipt(ev, file, raw)
+                self.verify(ev, expected=1)
+                self.replace_receipt(ev, file, original[file])
+        build, unit = self.read(ev)
+        for change in [dict(tests_run=True), dict(tests_run=1), dict(exit=False), dict(exit=101),
+                       dict(command=unit['command'] + ' --skip a'), dict(invocation=unit['invocation'] + ['a']),
+                       dict(known=['fixture']), dict(target='../fixture')]:
+            with self.subTest(row=change):
+                self.replace_receipt(ev, 'results.json', [build, dict(unit, **change)])
+                self.verify(ev, expected=1)
+        for rows in [[build, unit, unit], [dict(build, exit=1), unit], [unit], []]:
+            with self.subTest(rows=rows):
+                self.replace_receipt(ev, 'results.json', rows)
+                self.verify(ev, expected=1)
+
+    def test_ordered_provenance_and_strict_run_options(self):
+        first, repeat = self.suite('first'), self.suite('repeat')
+        self.verify(first, repeat)
+        self.verify(first, first, expected=1)
+        self.verify(repeat, first, expected=1)
+        for targets in ('unit,unit', 'unit,', 'unit,build', 'scripts', 'scripts-snapshot'):
+            with self.subTest(targets=targets):
+                self.verify(first, targets=targets, expected=1)
+
+        start = self.read(repeat, 'suite-start.json')
+        end = self.read(repeat, 'suite-complete.json')
+        prior = self.read(first, 'suite-start.json')
+        for change in [
+            dict(run_id=prior['run_id']), dict(started_at=prior['started_at']),
+            dict(evidence=str(first)), dict(known_red=0), dict(known_red=True), dict(filter='a'),
+            dict(shard='1/1'), dict(explicit_worktree=1), dict(host='fixture'),
+            dict(source=dict(start['source'], clean=1)), dict(source=dict(start['source'], clean=False)),
+            dict(source=dict(start['source'], commit=None)), dict(source=dict(start['source'], commit='a' * 40)),
+            dict(source=dict(start['source'], worktree=str(self.root))),
+        ]:
+            with self.subTest(change=change):
+                self.replace_receipt(repeat, 'suite-complete.json',
+                                     dict(end, **{k: v for k, v in change.items() if k in ('run_id', 'source')}))
+                self.replace_receipt(repeat, 'suite-start.json', dict(start, **change))
+                self.verify(first, repeat, expected=1)
+        self.replace_receipt(repeat, 'suite-start.json', start)
+        for change in [dict(source=dict(start['source'], commit='b' * 40)), dict(suite_exit=False),
+                       dict(suite_exit=1), dict(completed_at=prior['started_at'])]:
+            with self.subTest(change=change):
+                self.replace_receipt(repeat, 'suite-complete.json', dict(end, **change))
+                self.verify(first, repeat, expected=1)
+
+    def test_last_failure_reopens_only_a_consistent_target(self):
+        passed = self.suite('passed')
+        failed = self.suite('failed', out=self.FAIL, code=101, expected=1)
+        drift = self.suite('drift', out=self.FAIL.replace('1 passed', '2 passed'), code=101, expected=1)
+        self.assertEqual(self.verify(passed, failed, expected=1)['unresolved'], ['unit'])
+        self.assertEqual(self.verify(passed, drift, expected=1), {'error': 'invalid suite evidence'})
+
+    def test_intermediate_short_pass_is_invalid_even_when_the_last_run_fails(self):
+        long_failure = dict(targets='memory_library', out=self.OK + '\n' + self.FAIL, code=101, expected=1)
+        first = self.suite('first', **long_failure)
+        middle = self.suite('middle', targets='memory_library')
+        last = self.suite('last', **long_failure)
+        self.assertEqual(self.verify(first, middle, last, targets='memory_library', expected=1),
+                         {'error': 'invalid suite evidence'})
+
+    def test_multi_binary_fail_fast_allows_only_matching_prefixes(self):
+        empty = self.OK.replace('2 passed', '0 passed').replace('1 ignored', '0 ignored')
+
+        def memory(name, *lines, code=0):
+            return self.suite(name, targets='memory_library', out='\n'.join(lines),
+                              code=code, expected=int(bool(code)))
+
+        failed = memory('failed', self.OK, self.FAIL, code=101)
+        short = memory('short', self.OK)
+        drift = memory('drift', empty, self.OK, self.OK)
+        full = memory('full', self.OK, self.OK, empty)
+        self.assertEqual(self.read(failed)[1]['unknown'], ['a'])
+        report = self.verify(failed, full, targets='memory_library')
+        self.assertEqual((report['passed'], report['ignored']), (4, 2))
+        for previous, current in [(failed, short), (failed, drift), (short, full)]:
+            self.verify(previous, current, targets='memory_library', expected=1)
+
+    def test_complete_subset_replaces_only_its_accounted_failure(self):
+        first = self.suite('first', targets='herupdate,unit', out=self.FAIL, code=101, expected=1)
+        before = {p: p.read_bytes() for p in first.iterdir()}
+        repeat = self.suite('repeat')
+        report = self.verify(first, repeat, targets='herupdate,unit')
+        self.assertEqual(report['commit'], self.git('rev-parse', 'HEAD'))
+        self.assertEqual(report['runs'][0]['targets']['unit']['failures'], ['a'])
+        self.assertEqual(report['selected'], {'herupdate': 0, 'unit': 1})
+        self.assertEqual((report['passed'], report['ignored'], report['unresolved']), (4, 2, []))
+        self.assertEqual(before, {p: p.read_bytes() for p in first.iterdir()})
+        self.assertEqual(self.verify(first, targets='unit,herupdate', expected=1)['unresolved'], ['unit'])
+
+    def test_reservation_preserves_existing_evidence_before_launch(self):
+        for i, artifact in enumerate(('suite-start.json', 'suite-complete.json', 'results.json', 'unit.stdout.log',
+                                      'build.slot.txt', 'unit.build.log.err', 'unit.stale-slot-script.txt',
+                                      'scripts-snapshot.stderr.log', 'script-bins')):
+            with self.subTest(artifact=artifact):
+                ev = self.root / str(i)
+                ev.mkdir()
+                path = ev / artifact
+                path.write_bytes(b'prior')
+                self.suite(str(i), expected=2)
+                self.assertEqual(list(ev.iterdir()), [path])
+                self.assertEqual(path.read_bytes(), b'prior')
+
+    def test_completion_binds_files_and_records_missing_launcher_output(self):
+        self.env['FIXTURE_MISSING'] = str(self.root / 'missing/unit.stdout.log')
+        ev = self.suite('missing', expected=1)
+        finish = self.read(ev, 'suite-complete.json')
+        self.assertEqual(finish['suite_exit'], 1)
+        self.assertIn('digests', finish)
+        self.assertIsNone(finish['digests']['unit.stdout.log'])
+        for name in ['suite-start.json', 'results.json', 'build.stdout.log', 'build.stderr.log', 'build.exit.txt']:
+            self.assertEqual(finish['digests'][name], hashlib.sha256((ev / name).read_bytes()).hexdigest())
+
+    def test_empty_slot_ticket_is_rejected_before_reservation(self):
+        ev = self.root / 'invalid-slot'
+        result = self.command(sys.executable, '-I', '-B', str(self.runner),
+                              '--evidence', str(ev), '--slot-ticket', '', '--only', 'missing')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('--slot-ticket must', result.stderr)
+        self.assertFalse(ev.exists())
+
+    def test_status_failure_discards_partial_identity(self):
+        # HEAD resolves, but Git cannot read the disposable fixture's index for status.
+        (self.wt / '.git/index').write_bytes(b'invalid index')
+        self.assertTrue(self.git('rev-parse', 'HEAD'))
+        ev = self.suite('invalid-index')
+        for file in ['suite-start.json', 'suite-complete.json']:
+            self.assertEqual(self.read(ev, file)['source'],
+                             dict(worktree=str(self.wt.resolve()), commit=None, clean=None))
+        self.verify(ev, expected=1)
+
+    def test_unavailable_git_preserves_diagnostics_but_never_qualifies(self):
+        (self.wt / '.git').rename(self.root / 'metadata')
+        ev = self.root / 'missing-git'
+        self.env['FIXTURE_RESULT'] = json.dumps(dict(code=0, out=self.OK, err=''))
+        result = self.command(sys.executable, '-I', '-B', str(self.runner), *self.options,
+                              '--evidence', str(ev), '--only', 'unit')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('source identity unavailable', result.stderr)
+        for file in ['suite-start.json', 'suite-complete.json']:
+            self.assertEqual(self.read(ev, file)['source'],
+                             dict(worktree=str(self.wt.resolve()), commit=None, clean=None))
+        self.verify(ev, expected=1)
+
+    def test_actual_checkout_recorded_before_and_after_the_suite(self):
+        head = self.git('rev-parse', 'HEAD')
+        self.env['GIT_DIR'] = str(self.root / 'wrong')
+        (self.wt / 'untracked').touch()
+        ev = self.suite('source', targets='branch_only')
+        self.assertTrue((ev / 'suite-start.json').is_file(), 'missing source receipt')
+        start = self.read(ev, 'suite-start.json')
+        finish = self.read(ev, 'suite-complete.json')
+        self.assertEqual(start['source'], dict(worktree=str(self.wt.resolve()), commit=head, clean=False))
+        self.assertEqual(finish['source'], dict(start['source'], clean=True))
+        self.assertEqual(finish['run_id'], start['run_id'])
+        self.assertEqual(start['targets'], ['build', 'branch_only'])
+        self.assertEqual(finish['suite_exit'], 0)
+        self.assertNotIn('untracked', json.dumps(start))
+
+    def test_only_libtest_stdout_counts_and_child_crashes_remain_unresolved(self):
+        for i, (stderr, names) in enumerate([
+            (self.OK + '\nerror: test failed, to rerun pass --bin her', ['a']),
+            ("  process didn't exit successfully: fixture (signal: 11, SIGSEGV)", ['<exit 101>']),
+            ("  process didn't exit successfully: fixture (exit code: 101)", ['a']),
+            ("  process didn't exit successfully: fixture (exit status: 101)", ['a']),
+            ("  process didn't exit successfully: fixture (exit status: 3)", ['<exit 101>']),
+            ("  process didn't exit successfully: fixture (exit code: 3)", ['<exit 101>']),
+            ('error: could not compile fixture', ['<exit 101>']),
+        ]):
+            with self.subTest(i=i):
+                ev = self.suite(f'run{i}', out=self.FAIL, code=101, expected=1, err=stderr)
+                row = self.read(ev)[1]
+                self.assertEqual((row['tests_run'], row['unknown']), (2, names))
 
 
 class Counts(unittest.TestCase):

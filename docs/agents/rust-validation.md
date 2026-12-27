@@ -48,6 +48,14 @@
   - Shut down test runtimes with `shutdown_timeout` before dropping fixture roots (`os error 32`). `health_check` reconcile case uses `check_bounded` (~7s native startup).
 - **Elevated & release proofs:** For `HER-Elevated-Test`, throwaway `HER_INSTALL_ROOT` / `scheduled_task` elevation, `supervisor_dependencies` dependency-clock fixtures, release-proof runners, or `#67` move rehearsals, read `docs/agents/windows-native-proofs.md`.
 
+## Local suite receipts
+
+Give each run of `scripts/ci/run-tests.py` a fresh external evidence directory. It reserves `suite-start.json` before launching any build and refuses existing receipts or colliding slot files. The start records the target plan, launch options, full Git commit, resolved worktree and cleanliness including untracked files. With `--slot-worktree`, discovery and both Git probes use the branch worktree. `results.json` retains command rows and exits. On completion, including ordinary test failures, `suite-complete.json` records a separate final Git probe, suite exit and digests of the start, results and command logs and exits. These checks detect changes in trusted local evidence. They cannot authenticate a rewritten directory or detect a temporary checkout change between probes. Keep evidence private.
+
+For complete Rust target reruns, pass the original required target list and the original directory followed by each rerun directory in chronological order. For example, after repeating only `unit` from a two-target run, use `python -I scripts/ci/suite_receipt.py --only unit,herupdate <first-dir> <repeat-dir>`. The read-only command emits JSON with zero-based run references and exits zero only if the last whole result for every target passes. It also checks a single directory. It never retries tests or changes the original suite exits.
+
+All runs must have the same clean revision, worktree, platform and launch settings. Require a successful build in every run, no filter, shard or known-red list, and complete unfiltered libtest results. A failed harness needs a full summary and matching distinct names from its final footer or complete inline verdicts. Only an accounted Rust failure may be replaced. A passing multi-binary rerun must cover the full prefix reached before Cargo stopped on failure. Unknown source, missing or changed evidence, crashes, timeouts and unaccounted failures anywhere in the chain require fresh validation.
+
 ## Hosted workflows (non-blocking)
 
 - **`.github/workflows/checks.yml` and `quick.yml`** remain repository automation and may run after a push. Agents do not dispatch them, read their status to decide merge readiness, poll them, rerun them or wait for them. The local commands above are the merge evidence; prompts and terminal handoffs must not depend on hosted results. Fork PRs need maintainer approval; never attach self-hosted runners.
