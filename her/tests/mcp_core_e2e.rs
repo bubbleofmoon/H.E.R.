@@ -2486,12 +2486,64 @@ fn a_long_wait_does_not_hold_up_other_tool_calls_and_a_second_wait_supersedes_it
     let f = fixture("wait", json!({}));
     // Everything was offered, so the wait has nothing new to return and runs to its budget.
     let offered = f.mcp.call("qq_get_unread_messages", group(json!({})));
-    assert!(!is_error(&offered), "{offered}");
+    assert!(!is_error(&offered));
+    let offered: Value = serde_json::from_str(&text_of(&offered)).expect("unread result");
+    assert_eq!(offered["readThroughSeq"], 8);
+    let persisted = || f.root.state()["conversations"][GROUP_KEY].clone();
+    let before = persisted();
+    assert!(before["lastReadThroughSeq"] == 3 && before.get("waitBudget").is_none());
+    let submitted = Instant::now();
     let waiting = f.mcp.request_nowait(
         "qq_wait_for_messages",
         group(json!({"timeoutMs": 2500, "quietMs": 0})),
     );
-    thread::sleep(Duration::from_millis(400));
+    let pending = || !lock(&f.mcp.answers.0).iter().any(|v| v["id"] == waiting);
+    assert!(wait_for(Duration::from_secs(4), || {
+        !pending() || persisted()["waitBudget"]["used"] == 1
+    }));
+    assert!(pending(), "first wait completed before the challenge");
+    // Slot reservation precedes lease acquisition. Only an agent can displace
+    // this non-agent wait or block it with the agent-precedence refusal.
+    let (status, probe) = http(
+        f.console_port,
+        "POST",
+        "/api/socialV2/wait",
+        &[("x-console-token", CONSOLE_TOKEN)],
+        Some(&json!({"key":GROUP_KEY,"purpose":"messages","timeoutMs":4000})),
+    )
+    .expect("wait observer transport");
+    let pending_at_witness = pending();
+    let after = persisted();
+    let refused = status == 429
+        && probe["ok"] == false
+        && probe["error"] == "该会话已有另一笔挂起的等待请求尚未返回，请稍后再试";
+    let displaced = status == 200
+        && probe["ok"] == true
+        && probe["key"] == GROUP_KEY
+        && probe["purpose"] == "messages"
+        && probe["superseded"] == true
+        && probe["timeout"] == false
+        && probe["arrived"] == false
+        && probe["newMessages"] == json!([]);
+    let unchanged = [
+        "lastReadThroughSeq",
+        "preSleepWaitSatisfiedAt",
+        "preSleepWaitObservedAt",
+        "preSleepWaitAccumMs",
+    ]
+    .iter()
+    .all(|field| before.get(*field) == after.get(*field));
+    assert!(
+        (refused || displaced)
+            && probe.get("readThroughSeq").is_none()
+            && probe.get("waitCallsUsed").is_none(),
+        "invalid observer outcome: status={status} unchanged={unchanged}"
+    );
+    assert!(
+        pending_at_witness && after["waitBudget"]["used"] == 1 && unchanged,
+        "startup witness failed after {:?}: pending={pending_at_witness} unchanged={unchanged}",
+        submitted.elapsed()
+    );
     let started = Instant::now();
     let state = f.mcp.call("qq_social_state", group(json!({})));
     assert!(!is_error(&state));
@@ -2500,6 +2552,7 @@ fn a_long_wait_does_not_hold_up_other_tool_calls_and_a_second_wait_supersedes_it
         "another call must not queue behind the wait: {:?}",
         started.elapsed()
     );
+    assert!(pending(), "first wait completed before replacement");
     let takeover_started = Instant::now();
     let second = f.mcp.request_nowait(
         "qq_wait_for_messages",
@@ -2511,15 +2564,17 @@ fn a_long_wait_does_not_hold_up_other_tool_calls_and_a_second_wait_supersedes_it
         "old wait must finish promptly after takeover: {:?}",
         takeover_started.elapsed()
     );
-    assert!(!is_error(&finished), "{finished}");
+    assert!(!is_error(&finished));
     let result: Value = serde_json::from_str(&text_of(&finished)).expect("wait result json");
     assert_eq!(result["superseded"], true);
+    assert_eq!(result["waitCallsUsed"], 1);
+    assert!(result.get("readThroughSeq").is_none());
     assert_eq!(result["arrived"], false);
     assert_eq!(result["timeout"], false);
-    assert_eq!(result["newMessages"], json!([]));
+    assert!(result["newMessages"] == json!([]));
     // The old handler has finished; dropping its lease must leave the new wait current.
     let second = f.mcp.finish(second);
-    assert!(!is_error(&second), "{second}");
+    assert!(!is_error(&second));
     let result: Value = serde_json::from_str(&text_of(&second)).expect("new wait result json");
     assert_ne!(
         result.get("superseded").and_then(Value::as_bool),
@@ -2528,6 +2583,10 @@ fn a_long_wait_does_not_hold_up_other_tool_calls_and_a_second_wait_supersedes_it
     assert_eq!(result["arrived"], false);
     assert_eq!(result["timeout"], true);
     assert_eq!(result["readThroughSeq"], 8);
+    assert_eq!(result["waitCallsUsed"], 2);
+    assert!(result["newMessages"] == json!([]));
+    let final_state = persisted();
+    assert!(final_state["lastReadThroughSeq"] == 3 && final_state["waitBudget"]["used"] == 2);
 }
 
 #[test]
