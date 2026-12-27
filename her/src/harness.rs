@@ -26,7 +26,7 @@ pub use tools::Tools;
 pub(crate) use tools::{persona_suggest_edit_definition, session_instruction};
 pub(crate) use routes::{redact, redact_credential};
 
-use crate::briefing::MaterialFit;
+use crate::briefing::{MaterialFit, RelationshipMiss, RelationshipReads};
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use futures_util::{FutureExt, StreamExt};
 use genai::{
@@ -412,6 +412,7 @@ pub(crate) struct TurnDelivery {
     pub material_fit: Option<MaterialFit>,
     pub relationships: Vec<RelationshipSpan>,
     pub impression_speakers: Vec<(String, String)>,
+    pub relationship_reads: RelationshipReads,
     pub recalled: Vec<i64>,
     pub memory_incarnation: Option<String>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
@@ -992,6 +993,55 @@ fn message_has_exact_history(message: &ChatMessage) -> bool {
 struct PendingSections {
     hashes: Value,
     speakers: Vec<(String, String)>,
+    reads: RelationshipReads,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionCheck {
+    Current,
+    Mismatched,
+    Unavailable,
+}
+
+impl RelationshipReads {
+    fn affects(self, section: &str) -> bool {
+        if section == "impressions" {
+            self.impressions_error || self.impressions_affinity_error
+        } else {
+            self.shared_history_error
+        }
+    }
+}
+
+impl PendingSections {
+    // Both sides of a changed hash need complete reads. A proven mismatch
+    // on another section remains a veto even if this section was unreadable.
+    fn compare(&self, mut check: impl FnMut(&str, &Value) -> SectionCheck) -> SectionCheck {
+        let mut result = SectionCheck::Current;
+        for name in ["impressions", "shared_history"] {
+            let Some(expected) = self.hashes.get(name) else {
+                continue;
+            };
+            match check(name, expected) {
+                SectionCheck::Current => {}
+                SectionCheck::Mismatched if !self.reads.affects(name) => return SectionCheck::Mismatched,
+                _ => result = SectionCheck::Unavailable,
+            }
+        }
+        result
+    }
+
+    fn rebuilt(&self, next: &Value, reads: RelationshipReads) -> SectionCheck {
+        self.compare(|name, revision| {
+            if next.get(name) == Some(revision) {
+                SectionCheck::Current
+            } else if reads.affects(name) {
+                SectionCheck::Unavailable
+            } else {
+                SectionCheck::Mismatched
+            }
+        })
+    }
 }
 
 /// A grant or correction can change while a mandatory snapshot is in flight.
@@ -1004,15 +1054,13 @@ fn relationships_current(
     sections: &PendingSections,
     credentials: &store::verbatim::Credentials,
     now: i64,
-) -> bool {
+    deadline: std::time::Instant,
+) -> SectionCheck {
     use sha2::{Digest, Sha256};
     let mask = |text: &str| credentials.mask_for_view(text, view);
-    for name in ["impressions", "shared_history"] {
-        let Some(expected) = sections.hashes.get(name) else {
-            continue;
-        };
-        let groups = if name == "impressions" {
-            crate::prompt::impression_groups_with_store(
+    sections.compare(|name, expected| {
+        let (groups, degraded) = if name == "impressions" {
+            let impressions = crate::prompt::impression_groups_with_store(
                 view,
                 Some(store),
                 crate::prompt::ImpressionSource::Selected(&sections.speakers),
@@ -1020,18 +1068,26 @@ fn relationships_current(
                 view,
                 now,
                 mask,
-            )
-            .groups
+            );
+            (impressions.groups, impressions.card_read_failed || impressions.affinity_read_failed)
         } else {
-            crate::prompt::shared_history_groups_with_store(view, Some(store), key, view, mask)
+            let Ok(events) = crate::prompt::shared_history_groups_with_store(
+                view, Some(store), key, view, mask,
+            ) else {
+                return SectionCheck::Unavailable;
+            };
+            (events, false)
         };
         let rendered = crate::briefing::render_groups(&groups);
-        if rendered.is_empty() || expected != &format!("{:x}", Sha256::digest(rendered.as_bytes()))
-        {
-            return false;
+        let changed = rendered.is_empty() || expected != &format!("{:x}", Sha256::digest(rendered.as_bytes()));
+        if std::time::Instant::now() >= deadline || (changed && degraded) {
+            SectionCheck::Unavailable
+        } else if changed {
+            SectionCheck::Mismatched
+        } else {
+            SectionCheck::Current
         }
-    }
-    true
+    })
 }
 
 /// One read of the currently authorized rows per projection, shared by this
@@ -1044,7 +1100,7 @@ struct MaterialView<'a> {
     incarnation: Option<String>,
     rows: std::collections::HashMap<i64, her_memory::Hit>,
     hint: (i64, Vec<String>),
-    relationships_current: bool,
+    relationship: SectionCheck,
 }
 
 #[derive(Default)]
@@ -1074,16 +1130,24 @@ impl<'a> MaterialView<'a> {
             incarnation: None,
             rows: Default::default(),
             hint: Default::default(),
-            relationships_current: sections.is_none(),
+            relationship: if sections.is_some() {
+                SectionCheck::Unavailable
+            } else {
+                SectionCheck::Current
+            },
         };
         // Disabling automatic Material leaves the separately budgeted
         // Relationship sections subject to their usual verification.
         if !is_memory_enabled(view) {
             ids.clear();
         }
-        if (ids.is_empty() && sections.is_none())
-            || request.tools.admitted_mode() == Some(crate::config::Mode::ClosedAgent)
-        {
+        if ids.is_empty() && sections.is_none() {
+            return result;
+        }
+        if request.tools.admitted_mode() == Some(crate::config::Mode::ClosedAgent) {
+            if sections.is_some() {
+                result.relationship = SectionCheck::Mismatched;
+            }
             return result;
         }
         ids.sort_unstable();
@@ -1109,37 +1173,47 @@ impl<'a> MaterialView<'a> {
                 .as_ref()
                 .and_then(|s| s.recall_config().reference_now_ms)
                 .unwrap_or_else(crate::prompt::now_ms);
-            let current = sections.is_none_or(|sections| {
-                relationships_current(
-                    store,
-                    view,
-                    &request.conversation,
-                    sections,
-                    &credentials,
-                    now,
-                )
-            });
-            let reader = store.for_reader(&request.conversation);
-            let hits = reader.visible_hits_by_ids_within(&ids, now, Some(deadline))?;
-            let hint = if ids.is_empty() {
-                Default::default()
+            if let Some(sections) = sections {
+                let checked = relationships_current(
+                    store, view, &request.conversation, sections, &credentials, now, deadline,
+                );
+                if checked != SectionCheck::Current {
+                    // Retain a verified veto even if the outer SQL clock subsequently expires.
+                    result.relationship = checked;
+                    return Ok(None);
+                }
+            }
+            // An incomplete atomic snapshot remains unavailable for required sections.
+            let (hits, hint) = if ids.is_empty() {
+                // Keep the deadline check from the skipped empty hits lookup.
+                if std::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                (Vec::new(), Default::default())
             } else {
-                crate::memory::index_hint_within(&reader, &[], 8, now, Some(deadline))?
+                let reader = store.for_reader(&request.conversation);
+                let hits = reader.visible_hits_by_ids_within(&ids, now, Some(deadline))?;
+                let hint = crate::memory::index_hint_within(&reader, &[], 8, now, Some(deadline))?;
+                (hits, hint)
             };
             tx.commit()?;
-            Ok((incarnation, hits, hint, current))
+            Ok(Some((incarnation, hits, hint)))
         });
-        let Ok((incarnation, hits, hint, current)) = lookup else {
-            crate::safe_eprintln!(
-                "[harness] omitted Material because delivery verification failed"
-            );
-            return result;
+        let (incarnation, hits, hint) = match lookup {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return result,
+            Err(_) => {
+                crate::safe_eprintln!(
+                    "[harness] omitted Material because delivery verification failed"
+                );
+                return result;
+            }
         };
         result.incarnation = Some(incarnation);
         result.rows = hits.into_iter().map(|row| (row.id, row)).collect();
         result.hint = hint;
         result.credentials = Some(credentials);
-        result.relationships_current = current;
+        result.relationship = SectionCheck::Current;
         result
     }
 
@@ -1319,11 +1393,14 @@ fn revalidate_all_material(
         ids,
         sections,
     );
-    if !material.relationships_current {
-        if material.credentials.is_some() {
-            crate::safe_eprintln!("[harness] wake relationship verification did not match the admitted view");
-        } else {
+    if material.relationship != SectionCheck::Current {
+        if material.relationship == SectionCheck::Unavailable {
+            crate::faithfulness::note_relationship(
+                context, &request.conversation, &request.id, RelationshipMiss::Delivery,
+            );
             crate::safe_eprintln!("[harness] wake relationship verification unavailable");
+        } else {
+            crate::safe_eprintln!("[harness] wake relationship verification did not match the admitted view");
         }
         return Err(crate::briefing::WAKE_BRIEFING_CHANGED.to_owned());
     }
@@ -2157,6 +2234,7 @@ async fn tool_loop(
         .map(|hashes| PendingSections {
             hashes: hashes.clone(),
             speakers: delivery.impression_speakers.clone(),
+            reads: delivery.relationship_reads,
         });
     let (mut messages, rounds, mut replay_rounds, checkpoint_clipped) =
         handover::prepare(context, &request.conversation, history, user, instruction)?;
@@ -2436,6 +2514,20 @@ fn missed_step(
 /// Mechanical check after compaction or idle rotation: verifies the active persona core (or
 /// approved compact form), forms of address, and (in owner private chat) the owner's active
 /// impression card are present in the outgoing model request messages.
+enum AuditIssue {
+    Read,
+    Identity,
+    OwnerCard,
+}
+
+impl AuditIssue {
+    fn unavailable(&self, projection: Option<RelationshipReads>) -> bool {
+        matches!(self, Self::Read)
+            || (matches!(self, Self::OwnerCard) && projection.is_some_and(|r| r.impressions_error))
+    }
+}
+
+/// True only when the audit actually read and verified a nonempty owner card.
 fn audit_request_identity(
     context: &RuntimeContext,
     cfg: &Value,
@@ -2443,8 +2535,9 @@ fn audit_request_identity(
     delivery: &TurnDelivery,
     memory_store: &TurnMemoryStore,
     delivered: &[ChatMessage],
-) -> Result<(), String> {
-    let delivery_cfg = crate::model_view::with_blacklist_checked(context, cfg)?;
+) -> Result<bool, (AuditIssue, String)> {
+    let delivery_cfg = crate::model_view::with_blacklist_checked(context, cfg)
+        .map_err(|reason| (AuditIssue::Read, reason.to_owned()))?;
     let tokens = crate::activity::known_session_tokens(context);
     let transform = |text: &str| -> String {
         let stripped = crate::model_view::strip_from_model_text(text, &delivery_cfg);
@@ -2459,7 +2552,10 @@ fn audit_request_identity(
 
     match crate::persona::lookup(context, &request.conversation) {
         crate::persona::PersonaLookup::Unassigned => {}
-        crate::persona::PersonaLookup::Unavailable { reason, .. } => return Err(reason),
+        crate::persona::PersonaLookup::Unavailable { reason, id } => {
+            let kind = if id.is_none() { AuditIssue::Read } else { AuditIssue::Identity };
+            return Err((kind, reason));
+        }
         crate::persona::PersonaLookup::Active(active) => {
             let limit = crate::prompt::role_inject_limit(&delivery_cfg);
             let expected_core = transform(&crate::persona::format_block(
@@ -2476,7 +2572,7 @@ fn audit_request_identity(
                 .as_deref()
                 .is_some_and(|c| joined.contains(c.trim()));
             if !has_core && !has_compact {
-                return Err("missing active persona core or approved compact form".to_string());
+                return Err((AuditIssue::Identity, "missing active persona core or approved compact form".to_string()));
             }
             if let Some(primary) =
                 crate::persona::active_forms_of_address(context, &request.conversation).first()
@@ -2484,7 +2580,7 @@ fn audit_request_identity(
                 let expected_primary = transform(primary);
                 if !expected_primary.trim().is_empty() && !joined.contains(expected_primary.trim())
                 {
-                    return Err("missing active persona primary form of address".to_string());
+                    return Err((AuditIssue::Identity, "missing active persona primary form of address".to_string()));
                 }
             }
 
@@ -2498,10 +2594,10 @@ fn audit_request_identity(
                     uid,
                 ));
                 if !joined.contains(expected_line.trim()) {
-                    return Err("missing bot identity form of address".to_string());
+                    return Err((AuditIssue::Identity, "missing bot identity form of address".to_string()));
                 }
             } else if delivery.self_identity_line.is_some() && !joined.contains("【你的身份】") {
-                return Err("missing bot identity form of address".to_string());
+                return Err((AuditIssue::Identity, "missing bot identity form of address".to_string()));
             }
 
             if !request.conversation.starts_with("private:") {
@@ -2518,24 +2614,25 @@ fn audit_request_identity(
                 );
                 if !wake_line.is_empty() && !joined.contains(transform(wake_line.trim()).as_str())
                 {
-                    return Err("missing active persona wake names".to_string());
+                    return Err((AuditIssue::Identity, "missing active persona wake names".to_string()));
                 }
             }
         }
     }
 
     if delivery.missing_wake_plan() {
-        return Ok(());
+        return Ok(false);
     }
 
     if let Some(owner) = crate::config::owner_id(&delivery_cfg)
         .filter(|id| id.matches_conversation(&request.conversation))
     {
-        if !crate::memory::db_exists_for_runtime(context)? {
-            return Ok(());
+        let read = |error| (AuditIssue::Read, error);
+        if !crate::memory::db_exists_for_runtime(context).map_err(read)? {
+            return Ok(false);
         }
         let deadline = std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET;
-        let credentials = store::verbatim::Credentials::load_within(context, deadline, None)?;
+        let credentials = store::verbatim::Credentials::load_within(context, deadline, None).map_err(read)?;
         let owner_card_lines =
             memory_store.read_for_delivery(context, &delivery_cfg, deadline, |store| {
                 let reader = store.for_reader(&request.conversation);
@@ -2550,21 +2647,22 @@ fn audit_request_identity(
                         )
                     })
                     .unwrap_or_default())
-            })?;
+            }).map_err(read)?;
         if !owner_card_lines.is_empty() {
             if !joined.contains("【对管理员的印象】") {
-                return Err("missing owner active impression card marker".to_string());
+                return Err((AuditIssue::OwnerCard, "missing owner active impression card marker".to_string()));
             }
             for line in owner_card_lines {
                 let expected = format!("- {}", transform(&line));
                 if !joined.contains(&expected) {
-                    return Err("missing owner active impression card summary".to_string());
+                    return Err((AuditIssue::OwnerCard, "missing owner active impression card summary".to_string()));
                 }
             }
+            return Ok(true);
         }
     }
 
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -2611,7 +2709,7 @@ async fn refresh_full_briefing(
     memory_store: &TurnMemoryStore,
     mut record: Value,
     sections: Option<&PendingSections>,
-) -> Result<(ChatMessage, Value, Vec<(String, String)>), String> {
+) -> Result<(ChatMessage, Value, Vec<(String, String)>, RelationshipReads), String> {
     let speakers = sections.map(|s| s.speakers.clone());
     let ctx = context.clone();
     let cfg = cfg.clone();
@@ -2685,7 +2783,7 @@ async fn refresh_full_briefing(
         Some(fit),
         &projection.relationships,
     );
-    Ok((user, record, wake.impression_speakers))
+    Ok((user, record, wake.impression_speakers, wake.relationship_reads))
 }
 
 impl<'turn> routes::RouteStep for TurnStep<'turn> {
@@ -2808,7 +2906,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     self.context,
                     &self.request.conversation,
                     limits.tool_result_chars,
-                    Some(current),
+                    Some((current, Some(&self.request.id))),
                     messages.to_vec(),
                 )?;
                 let fitted = destination.draft(filtered, self.rounds, |delivered| {
@@ -2842,6 +2940,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                     Ok(fitted) => fitted,
                     Err(reason) => return abort(Failure::Failed(reason)),
                 };
+            let mut verified_owner_rebuild = false;
             if self.request.tools.admitted_mode() == Some(crate::config::Mode::Mimic)
                 && crate::persona::applies(self.context)
             {
@@ -2859,7 +2958,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         .memory_store
                         .as_ref()
                         .unwrap_or(self.memory_store);
-                    if let Err(miss_detail) = audit_request_identity(
+                    if let Err((issue, miss_detail)) = audit_request_identity(
                         self.context,
                         &cfg,
                         self.request,
@@ -2868,6 +2967,16 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         &fitted.chat.messages,
                     ) {
                         if self.delivery.missing_wake_plan() {
+                            if issue.unavailable(None)
+                                && crate::faithfulness::relationship_missing(
+                                    self.context, &self.request.conversation, &self.request.id,
+                                ) == Some(RelationshipMiss::MissingPlan)
+                            {
+                                crate::faithfulness::note_relationship(
+                                    self.context, &self.request.conversation, &self.request.id,
+                                    RelationshipMiss::MissingPlanAbort,
+                                );
+                            }
                             // Rebuilding would introduce unverified relationship text and
                             // a new receipt in a generation admission could not establish.
                             return abort(Failure::Failed(miss_detail));
@@ -2894,14 +3003,16 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         );
                         // A missing base is a gap within this generation. The delta
                         // and its full view already share the same admitted selection.
-                        let (rebuilt_user, speakers) =
+                        let reused = self.effective_full_prompt.is_some();
+                        let (rebuilt_user, speakers, reads) =
                             if let Some(full) = self.effective_full_prompt.take() {
                                 (
                                     self.delivery.full_user(self.request, &full),
                                     self.delivery.impression_speakers.clone(),
+                                    self.delivery.relationship_reads,
                                 )
                             } else {
-                                let (user, fresh, speakers) = match refresh_full_briefing(
+                                let (user, fresh, speakers, reads) = match refresh_full_briefing(
                                     self.context,
                                     &cfg,
                                     self.request,
@@ -2923,18 +3034,20 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                                     self.effective_recalled.clear();
                                     *self.effective_incarnation = None;
                                 }
-                                (user, speakers)
+                                (user, speakers, reads)
                             };
                         // Earlier rounds were admitted against the old revisions.
                         // Replacing only the current user cannot retract their text.
                         if let Some(previous) = self.effective_sections.as_ref() {
                             let next = &record["pending"]["sections"];
-                            if ["impressions", "shared_history"].iter().any(|name| {
-                                previous
-                                    .hashes
-                                    .get(*name)
-                                    .is_some_and(|revision| next.get(*name) != Some(revision))
-                            }) {
+                            let check = previous.rebuilt(next, reads);
+                            if check != SectionCheck::Current {
+                                if check == SectionCheck::Unavailable {
+                                    crate::faithfulness::note_relationship(
+                                        self.context, &self.request.conversation, &self.request.id,
+                                        RelationshipMiss::Audit,
+                                    );
+                                }
                                 return abort(Failure::Failed(
                                     crate::briefing::WAKE_BRIEFING_CHANGED.into(),
                                 ));
@@ -2949,6 +3062,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                                 .map(|hashes| PendingSections {
                                     hashes: hashes.clone(),
                                     speakers,
+                                    reads,
                                 });
                         self.messages[current] = rebuilt_user;
                         (fitted, projection_view, material_start) =
@@ -2956,7 +3070,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                                 Ok(fitted) => fitted,
                                 Err(reason) => return abort(Failure::Failed(reason)),
                             };
-                        if let Err(still_missing) = audit_request_identity(
+                        match audit_request_identity(
                             self.context,
                             &cfg,
                             self.request,
@@ -2964,9 +3078,22 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             effective_memory_store,
                             &fitted.chat.messages,
                         ) {
-                            return abort(Failure::Failed(format!(
-                                "post-compaction identity missing after re-briefing: {still_missing}"
-                            )));
+                            Ok(verified_owner) => {
+                                verified_owner_rebuild = verified_owner && !reused
+                                    && !reads.affects("impressions") && !reads.shared_history_error
+                                    && record.pointer("/pending/sections/impressions").is_some();
+                            }
+                            Err((issue, still_missing)) => {
+                                if issue.unavailable(Some(reads)) {
+                                    crate::faithfulness::note_relationship(
+                                        self.context, &self.request.conversation, &self.request.id,
+                                        RelationshipMiss::Audit,
+                                    );
+                                }
+                                return abort(Failure::Failed(format!(
+                                    "post-compaction identity missing after re-briefing: {still_missing}"
+                                )));
+                            }
                         }
                     }
                 }
@@ -3365,6 +3492,21 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             }
             if let Some(batch) = visuals {
                 batch.note_submission(&selected);
+            }
+            // Only a freshly reconstructed, authorized owner projection can
+            // repair this turn, and never after an earlier route saw a request.
+            if verified_owner_rebuild && self.context.scenario.is_some()
+                && crate::faithfulness::relationship_missing(
+                    self.context, &self.request.conversation, &self.request.id,
+                ) == Some(RelationshipMiss::Assembly)
+            {
+                let first = self.progress.lock().unwrap_or_else(|p| p.into_inner())
+                    .first_dispatch.is_none();
+                if first {
+                    crate::faithfulness::relationship_recovered(
+                        self.context, &self.request.conversation, &self.request.id,
+                    );
+                }
             }
             ctx.submit(attempt.clone(), prefix);
             self.progress
@@ -3981,7 +4123,7 @@ fn filter_model_messages_for(
     current: Option<usize>,
     messages: Vec<ChatMessage>,
 ) -> Result<Vec<ChatMessage>, String> {
-    filter_model_messages_with_snapshot(context, conversation, cap, current, messages)
+    filter_model_messages_with_snapshot(context, conversation, cap, current.map(|i| (i, None)), messages)
         .map(|(msgs, _, _)| msgs)
 }
 
@@ -4012,7 +4154,7 @@ fn filter_model_messages_with_snapshot(
     context: &RuntimeContext,
     conversation: &str,
     cap: usize,
-    current: Option<usize>,
+    current: Option<(usize, Option<&str>)>,
     messages: Vec<ChatMessage>,
 ) -> Result<(Vec<ChatMessage>, Value, Option<usize>), String> {
     let view = MessageView::load(context)?;
@@ -4024,10 +4166,12 @@ fn filter_model_messages_in_view(
     context: &RuntimeContext,
     conversation: &str,
     cap: usize,
-    current: Option<usize>,
+    current: Option<(usize, Option<&str>)>,
     messages: Vec<ChatMessage>,
     view: &MessageView,
 ) -> Result<(Vec<ChatMessage>, Option<usize>), String> {
+    let turn = current.and_then(|(_, turn)| turn);
+    let current = current.map(|(position, _)| position);
     let MessageView { raw_cfg, cfg, blacklist_only, blacklist_items, tokens } = view;
     let mask = |text: &str| crate::activity::mask_session_tokens(text, tokens);
     let mut material_start = None;
@@ -4072,7 +4216,15 @@ fn filter_model_messages_in_view(
                     }) = &mut source {
                         let replacement = if Some(position) == current {
                             let capacity = slot.capacity.min(crate::briefing::Budgets::from_cfg(cfg).conversation);
-                            history::index::current(context, conversation, cfg, capacity)?.text
+                            history::index::current(context, conversation, cfg, capacity)
+                                .inspect_err(|_| {
+                                    if let Some(turn) = turn {
+                                        crate::faithfulness::note_relationship(
+                                            context, conversation, turn, RelationshipMiss::History,
+                                        );
+                                    }
+                                })?
+                                .text
                         } else {
                             String::new()
                         };
@@ -5455,6 +5607,291 @@ mod tests {
         );
         std::fs::write(fixture.0.join("config/harness-api-key"), "synthetic-key").unwrap();
         fixture
+    }
+
+    // A real SELECT that cannot decode a stored summary is different from a
+    // successful query that no longer authorizes the previously rendered card.
+    fn check_card_delivery_read(owner: bool, affinity: bool, initial: bool) {
+        use sha2::{Digest, Sha256};
+        let cfg = json!({
+            "consoleToken":"fixture-test", "ownerQQ":8808, "allow":{"groups":[101],"private":[8808]},
+            "harness":{"model":"fake-m"}, "memory":{"enabled":true}
+        });
+        let root = delivery_fixture("relationship-read-", &cfg);
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let (key, person, scope) = if owner {
+            ("private:8808", "8808", "private")
+        } else {
+            ("group:101", "1001", "group")
+        };
+        let request = TurnRequest {
+            id: "card-read".into(), conversation: key.into(), generation: "generation".into(),
+            prompt: String::new(), media: vec![], profile: MIMIC_PROFILE.into(),
+            route: ModelRoute::for_conversation(&context, &cfg, key).unwrap(),
+            deadline: Duration::from_secs(30), tools: Tools::empty(), limits: Limits::from_config(&cfg),
+        };
+        let view = crate::model_view::with_blacklist(&context, &cfg);
+        let speakers = vec![(person.to_owned(), "speaker".to_owned())];
+        let seed = crate::memory::open_store(&context, &cfg).unwrap();
+        seed.for_reader(key).save_card_version(&crate::memory::DigestCardWrite {
+            person_id: person, scope: key, summary: "orchard", provenance: "inference",
+            pending: false, source_run: None, superseded_evidence_ids: &[], clear_active: false,
+            evidence: &[crate::memory::CardEvidenceInput {
+                conversation: key.into(), scope: scope.into(), message_seq: Some(1),
+                quote: "fixture".into(), owner_fact: false,
+            }],
+        }).unwrap();
+        let groups = crate::prompt::impression_groups_with_store(
+            &cfg, Some(&seed), crate::prompt::ImpressionSource::Selected(&speakers),
+            key, &view, crate::prompt::now_ms(), str::to_owned,
+        );
+        let admitted = crate::briefing::render_groups(&groups.groups);
+        assert!(admitted.contains("orchard"), "fixture must have a visible card");
+        drop(seed);
+        let sections = PendingSections {
+            hashes: json!({"impressions":format!("{:x}", Sha256::digest(admitted.as_bytes()))}),
+            speakers,
+            reads: RelationshipReads::default(),
+        };
+        let delivery = TurnMemoryStore::new();
+        let verify = |sections: &PendingSections| {
+            MaterialView::load(&context, &view, &request, &delivery, vec![], Some(sections)).relationship
+        };
+        let verdict = || verify(&sections);
+        assert!(verdict() == SectionCheck::Current, "fresh admission was not verified");
+        let change = |statement: &str| {
+            let db = crate::memory::open_store(&context, &cfg).unwrap();
+            assert!(db.conn().execute(statement, []).is_ok_and(|n| n == 1), "fixture update missed its row");
+        };
+        if owner {
+            change("UPDATE impression_card_versions SET summary='changed' WHERE status='active'");
+        } else {
+            change("UPDATE impression_card_evidence SET scope='private', conversation='private:9900'");
+        }
+        assert!(verdict() == SectionCheck::Mismatched, "a successful corrected or denied read is a real mismatch");
+        if !owner {
+            change("UPDATE impression_card_evidence SET scope='group', conversation='group:101'");
+            assert!(verdict() == SectionCheck::Current, "restored evidence was not verified");
+        }
+        if owner {
+            change("UPDATE impression_card_versions SET summary='orchard' WHERE status='active'");
+            assert!(verdict() == SectionCheck::Current, "restored card was not verified");
+        }
+        {
+            let db = crate::memory::open_store(&context, &cfg).unwrap();
+            let reader = db.for_reader(key);
+            if affinity {
+                assert!(db.conn().execute(
+                    "INSERT OR REPLACE INTO person_affinity
+                     (person_id, canonical_scope, version, updated_at, last_interaction_at, last_decay_at)
+                     VALUES (?1, ?2, 'unreadable', 0, 0, 0)",
+                    rusqlite::params![person, key],
+                ).is_ok_and(|rows| rows == 1), "affinity corruption fixture failed");
+                assert!(reader.visible_card_for_person(person, Some(key)).is_ok_and(|c| c.is_some()));
+                assert!(reader.affinity_for_person_at(person, crate::prompt::now_ms()).is_err(),
+                    "affinity fixture did not reach the reader");
+            } else {
+                assert!(db.conn().execute(
+                    "UPDATE impression_card_versions SET summary=CAST(X'FF' AS TEXT) WHERE status='active'",
+                    [],
+                ).is_ok_and(|rows| rows == 1), "card corruption fixture failed");
+                assert!(reader.visible_card_for_person(person, Some(key)).is_err(),
+                    "malformed row did not reach the reader");
+            }
+        }
+        if owner {
+            let audit = |messages: &[ChatMessage]| {
+                audit_request_identity(&context, &cfg, &request, &TurnDelivery::default(), &delivery, messages)
+            };
+            if affinity {
+                assert!(matches!(audit(&[ChatMessage::user(&admitted)]), Ok(true)));
+                let Err((issue @ AuditIssue::OwnerCard, _)) = audit(&[]) else {
+                    panic!("a verified owner card requires its marker and summary");
+                };
+                assert!(!issue.unavailable(None));
+                assert!(!issue.unavailable(Some(RelationshipReads {
+                    impressions_affinity_error: true, ..Default::default()
+                })));
+                let lost = RelationshipReads { impressions_error: true, ..Default::default() };
+                assert!(issue.unavailable(Some(lost)));
+                assert!(!AuditIssue::Identity.unavailable(Some(lost)));
+                assert!(!AuditIssue::Identity.unavailable(None));
+            } else {
+                let Err((issue @ AuditIssue::Read, _)) = audit(&[]) else {
+                    panic!("malformed owner card must fail the audit read");
+                };
+                assert!(issue.unavailable(None));
+            }
+        }
+        if initial {
+            let db = crate::memory::open_store(&context, &cfg).unwrap();
+            let reduced = crate::prompt::impression_groups_with_store(
+                &cfg, Some(&db), crate::prompt::ImpressionSource::Selected(&sections.speakers),
+                key, &view, crate::prompt::now_ms(), str::to_owned,
+            );
+            let rendered = crate::briefing::render_groups(&reduced.groups);
+            drop(db);
+            assert!(rendered.contains("orchard") && !rendered.contains("亲密度") && admitted.contains("亲密度"),
+                "affinity-only degradation must retain the card");
+            let degraded = PendingSections {
+                hashes: json!({"impressions":format!("{:x}", Sha256::digest(rendered.as_bytes()))}),
+                speakers: sections.speakers.clone(),
+                reads: RelationshipReads {
+                    impressions_error: reduced.card_read_failed,
+                    impressions_affinity_error: reduced.affinity_read_failed,
+                    ..Default::default()
+                },
+            };
+            assert!(degraded.hashes != sections.hashes, "affinity must change the admitted hash");
+            change("DELETE FROM person_affinity");
+            assert!(verdict() == SectionCheck::Current, "expected healthy restored projection");
+            assert_eq!(verify(&degraded), SectionCheck::Unavailable);
+            // Rebriefing consumes the same two real projections in either order.
+            assert_eq!(degraded.rebuilt(&sections.hashes, sections.reads), SectionCheck::Unavailable);
+            assert_eq!(sections.rebuilt(&degraded.hashes, degraded.reads), SectionCheck::Unavailable);
+            assert_eq!(degraded.rebuilt(&degraded.hashes, degraded.reads), SectionCheck::Current);
+            return;
+        }
+        assert!(verdict() == SectionCheck::Unavailable, "required hash read error was graded as a verified mismatch");
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_current_directory_read_marks_the_fitted_turn() {
+        let cfg = json!({"consoleToken":"fixture-token"});
+        let root = delivery_fixture("final-directory-", &cfg);
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let key = "private:8808";
+        let turn = "final-read";
+        let fit = |ctx: &RuntimeContext, current: Option<usize>, text: &str| {
+            let msg = bridge_user_message(
+                ChatMessage::user(text),
+                &PromptSource::Rendered {
+                    snapshot: false, briefing: true,
+                    history_slot: Some(history::index::Slot { capacity: 80, present: false }),
+                    material_span: None, material_tracked: false, instruction_spans: vec![],
+                },
+            );
+            filter_model_messages_with_snapshot(ctx, key, 500, current.map(|i| (i, Some(turn))), vec![msg])
+        };
+        let valid = "clock\n\n【唤醒增量】\nbody";
+        let observed = crate::faithfulness::observe_relationship(&context, key, turn, |ctx| {
+            assert!(history::index::current(ctx, key, &cfg, 80).is_ok_and(|index| index.text.is_empty()));
+            assert!(fit(ctx, Some(0), valid).is_ok());
+            assert!(fit(ctx, Some(0), "invalid-slot").is_err());
+            assert_eq!(crate::faithfulness::relationship_missing(ctx, key, turn), None);
+            std::fs::write(root.0.join("data/conversations.db"), b"malformed fixture").unwrap();
+            assert!(history::index::current(ctx, key, &cfg, 80).is_err());
+            assert!(fit(ctx, None, valid).is_ok());
+            assert_eq!(crate::faithfulness::relationship_missing(ctx, key, turn), None);
+            assert!(fit(ctx, Some(0), valid).is_err());
+            assert_eq!(crate::faithfulness::relationship_missing(ctx, key, "other"), None);
+        }).await;
+        assert_eq!(observed, Some(RelationshipMiss::History));
+    }
+
+    #[test]
+    fn omitted_speaker_affinity_cannot_excuse_a_visible_card_change() {
+        let cfg = json!({"consoleToken":"fixture-token", "ownerQQ":8808});
+        let root = delivery_fixture("omitted-affinity-", &cfg);
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let db = crate::memory::open_store(&context, &cfg).unwrap();
+        let key = "group:101";
+        let reader = db.for_reader(key);
+        let speakers = vec![("1001".into(), "first".into()), ("1002".into(), "second".into())];
+        for (person, summary) in [("1001", "omit"), ("1002", "orchard")] {
+            reader.save_card_version(&crate::memory::DigestCardWrite {
+                person_id: person, scope: key, summary, provenance: "inference",
+                pending: false, source_run: None, superseded_evidence_ids: &[], clear_active: false,
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: key.into(), scope: "group".into(), message_seq: Some(1),
+                    quote: "fixture".into(), owner_fact: false,
+                }],
+            }).unwrap();
+        }
+        assert!(db.conn().execute(
+            "INSERT OR REPLACE INTO person_affinity
+             (person_id, canonical_scope, version, updated_at, last_interaction_at, last_decay_at)
+             VALUES ('1001', ?1, 'unreadable', 0, 0, 0)", [key],
+        ).is_ok_and(|n| n == 1));
+        let now = crate::prompt::now_ms();
+        assert!(reader.affinity_for_person_at("1001", now).is_err());
+        assert!(reader.affinity_for_person_at("1002", now).is_ok());
+        assert!(reader.visible_cards_for_people(&["1001", "1002"], None, 3).is_ok_and(|cards| cards.len() == 2));
+        let reduced = crate::prompt::impression_groups_with_store(
+            &cfg, Some(&db), crate::prompt::ImpressionSource::Selected(&speakers), key, &cfg, now,
+            |text| if text == "omit" { String::new() } else { text.to_owned() },
+        );
+        assert!(reduced.speakers == speakers[1..]);
+        use sha2::{Digest, Sha256};
+        let revision = |text: &str| json!({"impressions": format!("{:x}", Sha256::digest(text.as_bytes()))});
+        let before = crate::briefing::render_groups(&reduced.groups);
+        assert!(before.contains("orchard"));
+        let prior = PendingSections {
+            hashes: revision(&before),
+            speakers: reduced.speakers,
+            reads: RelationshipReads {
+                impressions_error: reduced.card_read_failed,
+                impressions_affinity_error: reduced.affinity_read_failed,
+                ..Default::default()
+            },
+        };
+        assert!(db.conn().execute(
+            "UPDATE impression_card_versions SET summary='corrected' WHERE summary='orchard'", [],
+        ).is_ok_and(|n| n == 1));
+        let fresh = crate::prompt::impression_groups_with_store(
+            &cfg, Some(&db), crate::prompt::ImpressionSource::Selected(&prior.speakers),
+            key, &cfg, now, str::to_owned,
+        );
+        let after = crate::briefing::render_groups(&fresh.groups);
+        assert!(!fresh.card_read_failed && !fresh.affinity_read_failed && after.contains("corrected"));
+        assert_eq!(prior.rebuilt(&revision(&after), RelationshipReads::default()), SectionCheck::Mismatched);
+    }
+
+    #[test]
+    fn rebriefing_keeps_an_independent_verified_section_change() {
+        let admitted = PendingSections {
+            hashes: json!({"impressions":"before", "shared_history":"before"}),
+            speakers: vec![],
+            reads: RelationshipReads::default(),
+        };
+        let both = json!({"impressions":"after", "shared_history":"after"});
+        for (name, reads) in [
+            ("impressions", RelationshipReads { impressions_error: true, ..Default::default() }),
+            ("shared_history", RelationshipReads { shared_history_error: true, ..Default::default() }),
+        ] {
+            let mut changed = admitted.hashes.clone();
+            changed[name] = json!("after");
+            let prior = PendingSections { hashes: changed.clone(), speakers: vec![], reads };
+            assert_eq!(admitted.rebuilt(&changed, reads), SectionCheck::Unavailable);
+            assert_eq!(prior.rebuilt(&admitted.hashes, admitted.reads), SectionCheck::Unavailable);
+            assert_eq!(admitted.rebuilt(&changed, admitted.reads), SectionCheck::Mismatched);
+            assert_eq!(admitted.rebuilt(&both, reads), SectionCheck::Mismatched);
+        }
+    }
+
+    #[test]
+    fn owner_card_delivery_preserves_the_read_failure() {
+        check_card_delivery_read(true, false, false);
+    }
+
+    #[test]
+    fn group_card_delivery_preserves_the_read_failure() {
+        check_card_delivery_read(false, false, false);
+    }
+
+    #[test]
+    fn owner_affinity_delivery_preserves_the_read_failure() {
+        check_card_delivery_read(true, true, false);
+    }
+
+    #[test]
+    fn group_affinity_delivery_preserves_the_read_failure() {
+        check_card_delivery_read(false, true, false);
+    }
+
+    #[test]
+    fn initial_affinity_delivery_preserves_the_read_failure() {
+        check_card_delivery_read(true, true, true);
     }
 
     #[test]

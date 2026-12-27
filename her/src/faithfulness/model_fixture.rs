@@ -398,6 +398,25 @@ pub(super) fn check_checkpoint(
     requests: &[CapturedModelRequest],
     marker: &str,
 ) -> Result<(), String> {
+    let index = check_stored_checkpoint(path, key, purpose, requests, marker)?;
+    if purpose == "rotation"
+        && !requests.get(index + 1).is_some_and(|r| {
+            !r.is_summary && r.stream == StreamMode::Streaming && r.joined_text.contains(marker)
+        })
+    {
+        return Err("the first model turn after rotation omitted its summary".into());
+    }
+    Ok(())
+}
+
+/// These checks still apply if verification prevented a subsequent turn.
+pub(super) fn check_stored_checkpoint(
+    path: &Path,
+    key: &str,
+    purpose: &str,
+    requests: &[CapturedModelRequest],
+    marker: &str,
+) -> Result<usize, String> {
     let index = requests
         .iter()
         .position(|r| r.is_summary)
@@ -453,14 +472,7 @@ pub(super) fn check_checkpoint(
     if !stored {
         return Err(format!("{purpose} did not persist its summary"));
     }
-    if purpose == "rotation"
-        && !requests.get(index + 1).is_some_and(|r| {
-            !r.is_summary && r.stream == StreamMode::Streaming && r.joined_text.contains(marker)
-        })
-    {
-        return Err("the first model turn after rotation omitted its summary".into());
-    }
-    Ok(())
+    Ok(index)
 }
 
 #[cfg(test)]

@@ -422,6 +422,7 @@ fn evaluate_persona(
         let empty_l2 = scoring::PersonaLayer2Eval {
             items: Vec::new(),
             narrowable_hurt_ids: Vec::new(),
+            terminal_veto: false,
             faithfulness_passed: None,
             model_l2_passed: None,
             model_l2_failure: None,
@@ -469,7 +470,7 @@ fn evaluate_persona(
         None,
     );
 
-    if initial_outcome.passed {
+    if initial_outcome.passed || l2_eval.terminal_veto {
         return Ok(initial_outcome);
     }
 
