@@ -73,6 +73,8 @@ Fixtures use `tests/fixtures/`, `../scripts/` fakes (no JS bridge/`memory/`), an
 
 ## Preview and evaluation test diagnostics
 
-The intervening Wake preview test reports the requested phase and HTTP status. The phase identifies the scheduled mutation window. Persona approval tests separate an evaluator error from a gate verdict and the outcome of settlement. A rejected proposal can still encounter a stale approval budget.
+Preview race tests report the scheduled phase and HTTP status. Both timely cases require a 409 after a confirmed intervening Wake. At reader open, signal the prepared writer without blocking and observe completion only after the reader and restore lease close. The separate timeout control verifies the selected item and its committed delivery before waiting outside all gates for the original verification deadline. It requires the exact preview timeout (503). All three cases require an empty follow-up block.
+
+Persona approval tests separate an evaluator error from a gate verdict and the outcome of settlement. A rejected proposal can still encounter a stale approval budget.
 
 For paired synthetic fixture tests, debug `parity-clock` builds accept `HER_TEST_PAIRED_TRACE=1` on the child process. The trace uses fixed stderr codes for read stages, admitted alerts and denied sends. Stages describe an arm, since a reader may finish late. Both action sources count toward `qqSends`. Neither implies delivery. Missing or contradictory evidence is shown as `?`. Never paste raw child output, identifiers, paths or preview content into assertion messages.
