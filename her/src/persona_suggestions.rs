@@ -1727,7 +1727,10 @@ pub(crate) fn approve(
             },
         ),
     )
-    .map_err(|e| fail(500, &e))?;
+    .or_else(|error| {
+        manual::check_pending(context, &suggestion, &active_ver, authority)?;
+        Err(fail(500, &error))
+    })?;
 
     manual::settle(context, &suggestion, &active_ver, gate, authority)
 }
@@ -2641,20 +2644,34 @@ mod tests {
 
     fn interrupted_approval(label: &str) -> (Fixture, Value) {
         let (fix, item) = pending_manual(label, false);
-        let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+        interrupt_final_commit(&fix.context, &item);
+        (fix, item)
+    }
+
+    fn interrupt_final_commit(ctx: &RuntimeContext, item: &Value) {
+        struct Trigger(Connection);
+        impl Drop for Trigger {
+            fn drop(&mut self) {
+                if self.0.execute_batch("DROP TRIGGER stop_commit").is_err() {
+                    if std::thread::panicking() {
+                        eprintln!("fixture trigger cleanup failed");
+                    } else {
+                        panic!("fixture trigger cleanup failed");
+                    }
+                }
+            }
+        }
+        let db = Connection::open(ctx.runtime_root().join("data/evolution.db")).unwrap();
         db.execute_batch(
             "CREATE TRIGGER stop_commit BEFORE UPDATE ON persona_suggestions
              WHEN NEW.status='approved' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
         )
         .unwrap();
+        let _trigger = Trigger(db);
         assert_eq!(
-            settle_passed(&fix.context, &item, &crate::persona::open_authority)
-                .unwrap_err()
-                .0,
-            503
+            settle_passed(ctx, item, &crate::persona::open_authority).err().map(|e| e.0),
+            Some(503)
         );
-        db.execute_batch("DROP TRIGGER stop_commit").unwrap();
-        (fix, item)
     }
 
     #[test]
@@ -2773,32 +2790,83 @@ mod tests {
     #[test]
     fn manual_settlement_refuses_a_stale_budget_after_reselecting_the_same_base() {
         for blocked in [false, true] {
-            let (fix, item) = pending_manual("budget-race", blocked);
-            let ctx = &fix.context;
-            let open = &crate::persona::open_authority;
-            let mut other = item.clone();
-            other.as_object_mut().unwrap().remove("checkerDecision");
-            other["proposedText"] = json!("喜欢大海、白米饭、夜聊和星星。");
-            let other =
-                mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, other))
-                    .unwrap_or_else(|_| panic!("competing proposal unavailable"));
-            let second = std::cell::Cell::new(false);
-            let check = || {
-                if second.replace(true) {
-                    let db = Connection::open(fix.root.join("data/evolution.db"))
-                        .unwrap_or_else(|_| panic!("ledger unavailable"));
-                    db.execute_batch(
-                        "CREATE TRIGGER stop_commit BEFORE UPDATE ON persona_suggestions
-                         WHEN NEW.status='approved' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
-                    )
-                    .unwrap_or_else(|_| panic!("ledger trigger unavailable"));
-                    diagnostics::approval(|| approve(ctx, &other, open), 503, "gate=passed");
-                    db.execute_batch("DROP TRIGGER stop_commit")
-                        .unwrap_or_else(|_| panic!("ledger trigger cleanup failed"));
-                    crate::persona::approve(ctx, &json!({"id":"p1","version":1}), open)?;
+            stale_budget_case(blocked, false);
+        }
+    }
+
+    #[test]
+    fn unavailable_outer_gate_does_not_replay_the_stale_budget_competitor() {
+        stale_budget_case(false, true);
+    }
+
+    fn stale_budget_case(blocked: bool, unavailable: bool) {
+        let (fix, item) = pending_manual("budget-race", blocked);
+        let ctx = &fix.context;
+        let open = &crate::persona::open_authority;
+        let mut other = item.clone();
+        other.as_object_mut().unwrap().remove("checkerDecision");
+        other["proposedText"] = json!("喜欢大海、白米饭、夜聊和星星。");
+        let other = mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, other))
+            .unwrap_or_else(|_| panic!("competing proposal unavailable"));
+        let checks = std::cell::Cell::new(0);
+        let actions = std::cell::Cell::new(0);
+        let interrupted = std::cell::Cell::new(None);
+        let check = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                actions.set(actions.get() + 1);
+                let db = Connection::open(fix.root.join("data/evolution.db"))
+                    .unwrap_or_else(|_| panic!("ledger unavailable"));
+                db.execute_batch(
+                    "CREATE TRIGGER stop_commit BEFORE UPDATE ON persona_suggestions
+                     WHEN NEW.status='approved' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+                )
+                .unwrap_or_else(|_| panic!("ledger trigger unavailable"));
+                diagnostics::approval(|| approve(ctx, &other, open), 503, "gate=passed");
+                db.execute_batch("DROP TRIGGER stop_commit")
+                    .unwrap_or_else(|_| panic!("ledger trigger cleanup failed"));
+                crate::persona::approve(ctx, &json!({"id":"p1","version":1}), open)?;
+                if unavailable {
+                    let doc = crate::persona::load(ctx)?;
+                    let row = find_persona_suggestion(ctx, "ps2")?.expect("missing contender");
+                    assert!(row["status"] == "publishing");
+                    assert!(
+                        doc["lastManualApproval"].is_string()
+                            && doc["lastManualApproval"] == row["publication"]["token"]
+                    );
+                    assert!(manual_outcomes(ctx).is_empty());
+                    interrupted.set(Some((doc, row)));
                 }
-                Ok(None)
-            };
+            }
+            Ok(None)
+        };
+        if unavailable {
+            // The outer suite takes this one-shot pressure before rechecking authority.
+            let _busy = crate::faithfulness::occupy_checkpoint(
+                crate::faithfulness::ScenarioOperation::BudgetCompaction,
+            );
+            let (result, detail) = diagnostics::observe(|| approve(ctx, &item, &check));
+            assert!(
+                checks.get() >= 3,
+                "expected fresh authority on the error path"
+            );
+            assert_eq!(actions.get(), 1, "the contender must run exactly once");
+            assert!(
+                matches!(result, Err((500, ref error)) if error == "checkpoint verification unavailable")
+            );
+            assert_eq!(detail, "gate=error phase=baseline stage=BudgetCompaction");
+
+            let (doc, row) = interrupted.take().expect("no interrupted publication");
+            let reopened = RuntimeContext::from_root(&fix.root).expect("reopen fixture");
+            assert!(find_persona_suggestion(&reopened, "ps1").unwrap().as_ref() == Some(&item));
+            assert!(find_persona_suggestion(&reopened, "ps2").unwrap().as_ref() == Some(&row));
+            assert!(crate::persona::load(&reopened).unwrap() == doc);
+            assert!(doc["personas"]["p1"]["activeVersion"] == 1);
+            assert!(doc["personas"]["p1"]["versions"]
+                .as_array()
+                .is_some_and(|v| v.len() == 2));
+            assert!(manual_outcomes(&reopened).is_empty());
+        } else {
             let expected = if blocked {
                 "gate=model-l2 settlement=stale-budget"
             } else {

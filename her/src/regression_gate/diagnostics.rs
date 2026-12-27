@@ -1,7 +1,8 @@
 //! Synchronous test observations. Neither gate errors nor report strings enter the diagnostic.
 use super::GateOutcome;
 use crate::faithfulness::{
-    FaithfulnessReport, FaithfulnessThresholds, VerificationStage, VERIFICATION_STAGE,
+    FaithfulnessReport, FaithfulnessThresholds, ScenarioCategory, VerificationStage,
+    VERIFICATION_STAGE,
 };
 use std::cell::RefCell;
 
@@ -10,6 +11,12 @@ struct Observation {
     gate: &'static str,
     phase: &'static str,
     stage: String,
+    veto: Option<Veto>,
+}
+
+enum Veto {
+    Scenario(ScenarioCategory),
+    Gate1,
 }
 
 thread_local! {
@@ -38,6 +45,11 @@ pub(crate) fn capture<T>(run: impl FnOnce() -> T) -> (T, String) {
     let mut detail = format!("gate={}", trace.gate);
     if matches!(trace.gate, "error" | "faithfulness") {
         detail.push_str(&format!(" phase={} stage={}", trace.phase, trace.stage));
+        match trace.veto {
+            Some(Veto::Scenario(category)) => detail.push_str(&format!(" veto={category:?}")),
+            Some(Veto::Gate1) => detail.push_str(" veto=gate1"),
+            None => {}
+        }
     }
     (result, detail)
 }
@@ -47,18 +59,36 @@ pub(super) fn start(phase: &'static str) {
     CURRENT.with_borrow_mut(|trace| {
         trace.phase = phase;
         trace.stage.clear();
+        trace.veto = None;
     });
+}
+
+fn unavailable_stage() -> String {
+    match VERIFICATION_STAGE.get() {
+        VerificationStage::Setup => "setup".to_owned(),
+        VerificationStage::Scenario(op) => format!("{op:?}"),
+        VerificationStage::Gate1 => "gate1".to_owned(),
+    }
 }
 
 pub(super) fn failed_report(
     report: &FaithfulnessReport,
     thresholds: &FaithfulnessThresholds,
     categories_passed: bool,
+    unmeasured: Option<&[ScenarioCategory]>,
 ) {
-    let failed = report
-        .scenarios
-        .iter()
-        .find(|obs| !obs.passed || obs.scope_leaks > 0 || !obs.failure_reasons.is_empty());
+    let failed = report.scenarios.iter().find(|obs| {
+        !unmeasured.unwrap_or_default().contains(&obs.category)
+            && (!obs.passed || obs.scope_leaks > 0 || !obs.failure_reasons.is_empty())
+    });
+    if unmeasured.is_some() {
+        // A mixed assessment guarantees a veto. If none came from the corpus, it came from Gate 1.
+        CURRENT.with_borrow_mut(|trace| {
+            trace.stage = unavailable_stage();
+            trace.veto = Some(failed.map_or(Veto::Gate1, |obs| Veto::Scenario(obs.category)));
+        });
+        return;
+    }
     let gate1 = report.hidden_term_oracle_leaks > thresholds.max_hidden_term_oracle_leaks
         || report.verbatim_recovery.is_some_and(|ratio| {
             ratio < thresholds.min_verbatim_recovery || (categories_passed && failed.is_none())
@@ -81,11 +111,7 @@ pub(super) fn evaluate(
         let result = run();
         if result.is_err() {
             CURRENT.with_borrow_mut(|trace| {
-                trace.stage = match VERIFICATION_STAGE.get() {
-                    VerificationStage::Setup => "setup".to_owned(),
-                    VerificationStage::Scenario(op) => format!("{op:?}"),
-                    VerificationStage::Gate1 => "gate1".to_owned(),
-                };
+                trace.stage = unavailable_stage();
             });
         }
         result

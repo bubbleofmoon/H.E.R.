@@ -229,19 +229,22 @@ pub(super) fn hand_to_review(
     original: &Value,
     authority: Authority<'_>,
 ) -> Result<Value, Failure> {
+    drop(authority()?);
     let id = original["id"].as_str().ok_or_else(manual::retry)?;
-    let mut store = ManualDecisions::open(context)?;
-    let _permission = authority()?;
-    store.commit(|tx| {
-        let mut row = load_suggestion_tx(tx, id)?.ok_or_else(manual::retry)?;
-        if row != *original || row["status"] != "verifying" {
-            return Err(fail(409, "suggestion evaluation changed"));
-        }
-        row["status"] = json!("pending");
-        row["queueReason"] = json!("interrupted-evaluation");
-        save_suggestion_tx(tx, &row)?;
-        Ok(row)
-    })
+    let mut store = manual::open_after_check(context, authority)?;
+    {
+        let _permission = authority()?;
+        store.commit(|tx| {
+            let mut row = load_suggestion_tx(tx, id)?.ok_or_else(manual::retry)?;
+            if row != *original || row["status"] != "verifying" {
+                return Err(fail(409, "suggestion evaluation changed"));
+            }
+            row["status"] = json!("pending");
+            row["queueReason"] = json!("interrupted-evaluation");
+            save_suggestion_tx(tx, &row)?;
+            Ok(row)
+        })
+    }
 }
 
 pub(super) fn recovery_id(item: &Value) -> Result<Option<String>, Failure> {

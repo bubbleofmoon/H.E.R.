@@ -1223,6 +1223,8 @@ pub(crate) enum ImpressionSource<'a> {
 pub(crate) struct Impressions {
     pub groups: Vec<(String, Vec<String>)>,
     pub speakers: Vec<(String, String)>,
+    pub card_read_failed: bool,
+    pub affinity_read_failed: bool,
 }
 
 /// Relationship layer: active visible impression cards from `memory.db` (owner's card in private
@@ -1247,6 +1249,7 @@ pub(crate) fn impression_groups_with_store(
             let owner_card = match reader.visible_card_for_person(owner.as_str(), Some(key)) {
                 Ok(card) => card,
                 Err(err) => {
+                    result.card_read_failed = true;
                     crate::safe_eprintln!("[prompt] reading owner impression failed: {err}");
                     None
                 }
@@ -1262,6 +1265,7 @@ pub(crate) fn impression_groups_with_store(
                             lines.push(format!("- 亲密度：{}/100（{}）", aff.score, aff.band));
                         }
                         Err(err) => {
+                            result.affinity_read_failed = true;
                             crate::safe_eprintln!(
                                 "[prompt] reading affinity failed for {} in {}: {err}",
                                 vc.card.person_id,
@@ -1286,9 +1290,16 @@ pub(crate) fn impression_groups_with_store(
             let speaker_ids: Vec<&str> = speakers.iter().map(|(id, _)| id.as_str()).collect();
             let cards = reader
                 .visible_cards_for_people(&speaker_ids, None, 3)
-                .unwrap_or_default();
+                .unwrap_or_else(|_| {
+                    result.card_read_failed = true;
+                    Vec::new()
+                });
             let mut card_lines = Vec::new();
             for vc in cards {
+                let parts = visible_card_lines(&vc.version.summary, view, &mask);
+                if parts.is_empty() {
+                    continue;
+                }
                 let display = speakers
                     .iter()
                     .find(|(pid, _)| pid == &vc.card.person_id)
@@ -1298,6 +1309,7 @@ pub(crate) fn impression_groups_with_store(
                 let affinity_suffix = match reader.affinity_for_person_at(&vc.card.person_id, now) {
                     Ok(aff) => format!("（亲密度：{}/100 · {}）", aff.score, aff.band),
                     Err(err) => {
+                        result.affinity_read_failed = true;
                         crate::safe_eprintln!(
                             "[prompt] reading affinity failed for {} in {}: {err}",
                             vc.card.person_id,
@@ -1306,16 +1318,13 @@ pub(crate) fn impression_groups_with_store(
                         String::new()
                     }
                 };
-                let parts = visible_card_lines(&vc.version.summary, view, &mask);
-                if !parts.is_empty() {
-                    result
-                        .speakers
-                        .push((vc.card.person_id.clone(), display.to_owned()));
-                    card_lines.push(format!(
-                        "- {clean_name}{affinity_suffix}：{}",
-                        parts.join("；")
-                    ));
-                }
+                result
+                    .speakers
+                    .push((vc.card.person_id.clone(), display.to_owned()));
+                card_lines.push(format!(
+                    "- {clean_name}{affinity_suffix}：{}",
+                    parts.join("；")
+                ));
             }
             if !card_lines.is_empty() {
                 result
@@ -1339,24 +1348,20 @@ pub(crate) fn shared_history_groups_with_store(
     key: &str,
     view: &Value,
     mask: impl Fn(&str) -> String,
-) -> Vec<(String, Vec<String>)> {
+) -> rusqlite::Result<Vec<(String, Vec<String>)>> {
     let is_owner_private =
         crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
     if !is_owner_private {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let Some(store) = store else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let events = match store
+    let events = store
         .for_reader(key)
-        .dated_events(Some(key), SHARED_HISTORY_LIMIT)
-    {
-        Ok(events) => events,
-        Err(_) => return Vec::new(),
-    };
+        .dated_events(Some(key), SHARED_HISTORY_LIMIT)?;
     if events.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut lines = Vec::new();
     let mut used_tokens = crate::briefing::estimate_tokens(SHARED_HISTORY_HEADING);
@@ -1388,11 +1393,11 @@ pub(crate) fn shared_history_groups_with_store(
         used_tokens += line_tokens;
         lines.push(line);
     }
-    if lines.is_empty() {
+    Ok(if lines.is_empty() {
         Vec::new()
     } else {
         vec![(SHARED_HISTORY_HEADING.to_string(), lines)]
-    }
+    })
 }
 
 pub(crate) fn participation_block_conversation(conv: &Conversation) -> String {
@@ -2341,7 +2346,7 @@ mod tests {
             })
             .unwrap();
         let groups =
-            shared_history_groups_with_store(&cfg, Some(&store), key, &view, str::to_owned);
+            shared_history_groups_with_store(&cfg, Some(&store), key, &view, str::to_owned).unwrap();
         assert_eq!(
             groups[0].1,
             [format!("- [2025-10-01] {prefix}【已隐藏】")],
