@@ -2644,20 +2644,34 @@ mod tests {
 
     fn interrupted_approval(label: &str) -> (Fixture, Value) {
         let (fix, item) = pending_manual(label, false);
-        let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+        interrupt_final_commit(&fix.context, &item);
+        (fix, item)
+    }
+
+    fn interrupt_final_commit(ctx: &RuntimeContext, item: &Value) {
+        struct Trigger(Connection);
+        impl Drop for Trigger {
+            fn drop(&mut self) {
+                if self.0.execute_batch("DROP TRIGGER stop_commit").is_err() {
+                    if std::thread::panicking() {
+                        eprintln!("fixture trigger cleanup failed");
+                    } else {
+                        panic!("fixture trigger cleanup failed");
+                    }
+                }
+            }
+        }
+        let db = Connection::open(ctx.runtime_root().join("data/evolution.db")).unwrap();
         db.execute_batch(
             "CREATE TRIGGER stop_commit BEFORE UPDATE ON persona_suggestions
              WHEN NEW.status='approved' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
         )
         .unwrap();
+        let _trigger = Trigger(db);
         assert_eq!(
-            settle_passed(&fix.context, &item, &crate::persona::open_authority)
-                .unwrap_err()
-                .0,
-            503
+            settle_passed(ctx, item, &crate::persona::open_authority).err().map(|e| e.0),
+            Some(503)
         );
-        db.execute_batch("DROP TRIGGER stop_commit").unwrap();
-        (fix, item)
     }
 
     #[test]

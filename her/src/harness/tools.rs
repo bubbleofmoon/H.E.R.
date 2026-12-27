@@ -477,6 +477,18 @@ impl Tools {
     }
 
     #[cfg(test)]
+    pub(crate) fn dispatch_persona_edit(&self, args: Value) -> Value {
+        let call = ToolCall {
+            call_id: "persona-call".into(),
+            fn_name: PERSONA_SUGGEST_EDIT.into(),
+            fn_arguments: args,
+            thought_signatures: None,
+        };
+        let args = self.prepare(&call).unwrap_or_else(|_| panic!("tool preparation failed"));
+        self.dispatch_for_turn("fixture-turn", &call, &args)
+    }
+
+    #[cfg(test)]
     pub(super) fn dispatch(&self, call: &ToolCall, args: &Value) -> Value {
         self.dispatch_for_turn("fixture-turn", call, args)
     }
