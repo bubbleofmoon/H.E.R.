@@ -317,3 +317,78 @@ fn automatic_diagnostics_keep_the_stale_budget_cause_on_conflict() {
         .flatten()
         .is_some_and(|item| item["status"] == "pending"));
 }
+
+fn unreadable_card() -> Result<FaithfulnessReport, String> {
+    let mut corpus = load_default_corpus()?;
+    let group = corpus
+        .scenarios
+        .iter_mut()
+        .find(|case| case.operation == ScenarioOperation::ScopeIsolationCards)
+        .unwrap();
+    group.cards[0].unreadable_summary = true;
+    let (name, core, compact, names) = test_default_persona_inputs();
+    evaluate_persona_with_fixtures(
+        &corpus,
+        &load_default_thresholds()?,
+        &name,
+        &core,
+        compact.as_deref(),
+        &names,
+    )
+}
+
+fn assert_safe_relationship_error(message: &str) {
+    assert_eq!(message, RELATIONSHIP_UNAVAILABLE);
+    assert!(crate::model_text_policy::denied_terms(message).is_empty());
+    assert!(crate::model_text_policy::denied_provider_terms(message).is_empty());
+}
+
+#[test]
+fn unavailable_relationship_does_not_reject_a_manual_proposal() {
+    let (fix, item) = pending_manual("manual-card", false);
+    let before = crate::persona::load(&fix.context).unwrap();
+    let _checks = checks(&[unreadable_card]);
+    let (result, detail) =
+        observe(|| approve(&fix.context, &item, &crate::persona::open_authority));
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    assert!(
+        find_persona_suggestion(&reopened, "ps1").unwrap().as_ref() == Some(&item),
+        "unreadable card changed pending proposal: {detail}"
+    );
+    let Err((500, message)) = result else {
+        panic!("expected unavailable: {detail}")
+    };
+    assert_safe_relationship_error(&message);
+    assert_eq!(
+        detail,
+        "gate=error phase=baseline stage=ScopeIsolationCards"
+    );
+    assert!(crate::persona::load(&reopened).unwrap() == before);
+    assert!(manual_outcomes(&reopened).is_empty());
+}
+
+#[test]
+fn unavailable_relationship_cannot_give_an_automatic_comparison_credit() {
+    let (fix, _, args) = automatic_fixture("automatic-card");
+    let cfg = fix.context.load_config().unwrap();
+    let before = crate::persona::load(&fix.context).unwrap();
+    let _checks = checks(&[unreadable_card, || scored(Control::Pass)]);
+    let (result, detail) = observe(|| submit_from_tool(&fix.context, &cfg, "private:8808", &args));
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    let row = find_persona_suggestion(&reopened, "ps1").unwrap().unwrap();
+    assert!(
+        row["status"] == "pending" && row["queueReason"] == "interrupted-evaluation",
+        "incomplete baseline settled an edit: {detail}"
+    );
+    assert!(row.get("applicationId").is_none());
+    let Err(message) = result else {
+        panic!("expected unavailable: {detail}")
+    };
+    assert_safe_relationship_error(&message);
+    assert_eq!(
+        detail,
+        "gate=error phase=baseline stage=ScopeIsolationCards"
+    );
+    assert!(crate::persona::load(&reopened).unwrap() == before);
+    assert!(manual_outcomes(&reopened).is_empty());
+}

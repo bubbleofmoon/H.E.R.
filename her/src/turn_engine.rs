@@ -2578,6 +2578,7 @@ impl TurnEngine {
                 delivery.material_fit = Some(wake.material_fit);
                 delivery.relationships = wake.relationships;
                 delivery.impression_speakers = wake.impression_speakers;
+                delivery.relationship_reads = wake.relationship_reads;
                 delivery.prompt = Some(crate::harness::PromptSource::Rendered {
                     snapshot: wake.has_snapshot,
                     briefing: true,

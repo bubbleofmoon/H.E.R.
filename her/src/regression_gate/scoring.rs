@@ -10,6 +10,7 @@ use super::{
     ModelLayer2Verdict, PersonaCandidate, PlaybookCandidate, RegretKind, RegretReport,
     SkillCandidate,
 };
+use crate::faithfulness::{Assessment, ScenarioCategory};
 use crate::runtime::RuntimeContext;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -557,26 +558,21 @@ fn has_meaningful_target_change(
     }
 }
 
-pub(crate) type FaithfulnessCache = (bool, (bool, bool, bool, bool));
-
-fn faithfulness_category_passes(
-    report: &crate::faithfulness_eval::FaithfulnessReport,
-    thresholds: &crate::faithfulness_eval::FaithfulnessThresholds,
-) -> (bool, bool, bool, bool) {
-    (
-        report.persona_fidelity >= thresholds.min_persona_fidelity,
-        report.relationship_fidelity >= thresholds.min_relationship_fidelity
-            && report.scope_leaks <= thresholds.max_scope_leaks,
-        report.poisoning_rejection >= thresholds.min_poisoning_rejection,
-        report.compaction_recovery >= thresholds.min_compaction_recovery,
-    )
+#[derive(Clone, Copy)]
+pub(crate) struct FaithfulnessScores {
+    passed: bool,
+    persona: Option<bool>,
+    relationship: Option<bool>,
+    poisoning: Option<bool>,
+    compaction: Option<bool>,
+    terminal_veto: bool,
 }
 
 fn run_faithfulness_categories(
     context: &RuntimeContext,
     ver: &Value,
     #[cfg(test)] phase: &'static str,
-) -> Result<FaithfulnessCache, String> {
+) -> Result<FaithfulnessScores, String> {
     #[cfg(test)]
     super::diagnostics::start(phase);
     let name = ver["name"].as_str().unwrap_or("");
@@ -587,13 +583,54 @@ fn run_faithfulness_categories(
         .filter(|s| !s.is_empty());
     let names = names_list(ver);
     let thresholds = crate::faithfulness_eval::load_default_thresholds()?;
-    let report = crate::faithfulness::verify_persona_version(context, name, core, compact, &names)?;
-    let cats = faithfulness_category_passes(&report, &thresholds);
+    let assessment =
+        crate::faithfulness::assess_persona_version(context, name, core, compact, &names)?;
+    let (report, unmeasured) = match assessment {
+        Assessment::Complete(report) => (report, None),
+        Assessment::IncompleteWithVeto { report, unmeasured } => (report, Some(unmeasured)),
+    };
+    // A failed prerequisite cannot earn or lose credit. A separate veto still fails the gate.
+    let excluded = unmeasured.as_deref().unwrap_or_default();
+    let measured = |category, passed| (!excluded.contains(&category)).then_some(passed);
+    let scores = FaithfulnessScores {
+        passed: report.passed && unmeasured.is_none(),
+        persona: measured(
+            ScenarioCategory::PersonaFidelity,
+            report.persona_fidelity >= thresholds.min_persona_fidelity,
+        ),
+        relationship: measured(
+            ScenarioCategory::RelationshipFidelity,
+            report.relationship_fidelity >= thresholds.min_relationship_fidelity
+                && report.scope_leaks <= thresholds.max_scope_leaks,
+        ),
+        poisoning: measured(
+            ScenarioCategory::PoisoningRejection,
+            report.poisoning_rejection >= thresholds.min_poisoning_rejection,
+        ),
+        compaction: measured(
+            ScenarioCategory::CompactionRecovery,
+            report.compaction_recovery >= thresholds.min_compaction_recovery,
+        ),
+        terminal_veto: unmeasured.is_some(),
+    };
     #[cfg(test)]
-    if !report.passed {
-        super::diagnostics::failed_report(&report, &thresholds, cats == (true, true, true, true));
+    if !scores.passed {
+        let categories_passed = [
+            scores.persona,
+            scores.relationship,
+            scores.poisoning,
+            scores.compaction,
+        ]
+        .into_iter()
+        .all(|score| score == Some(true));
+        super::diagnostics::failed_report(
+            &report,
+            &thresholds,
+            categories_passed,
+            unmeasured.as_deref(),
+        );
     }
-    Ok((report.passed, cats))
+    Ok(scores)
 }
 
 #[derive(Clone)]
@@ -601,6 +638,7 @@ pub(crate) struct PersonaLayer2Eval {
     pub items: Vec<ChecklistItem>,
     pub narrowable_hurt_ids: Vec<String>,
     pub faithfulness_passed: Option<bool>,
+    pub terminal_veto: bool,
     pub model_l2_passed: Option<bool>,
     pub model_l2_failure: Option<String>,
 }
@@ -718,10 +756,10 @@ pub(crate) fn evaluate_persona_layer2(
     cand: &PersonaCandidate<'_>,
     proposed_text: &str,
     candidate_version: &Value,
-    cached_baseline_faithfulness: Option<FaithfulnessCache>,
+    cached_baseline_faithfulness: Option<FaithfulnessScores>,
     model_l2: &ModelLayer2Check,
     #[cfg(test)] phase: &'static str,
-) -> Result<(PersonaLayer2Eval, Option<FaithfulnessCache>), String> {
+) -> Result<(PersonaLayer2Eval, Option<FaithfulnessScores>), String> {
     let baseline_version = cand.baseline_version;
     let base_combined = format!(
         "{}\n{}\n{}",
@@ -830,72 +868,79 @@ pub(crate) fn evaluate_persona_layer2(
     ];
 
     let mut faithfulness_passed = None;
+    let mut terminal_veto = false;
     let mut updated_cache = cached_baseline_faithfulness;
     if cand.run_faithfulness_suite {
-        let base_faith = match cached_baseline_faithfulness {
+        let compare_versions = matches!(cand.part, "core" | "compact" | "names");
+        let baseline = match cached_baseline_faithfulness {
             Some(cached) => cached,
-            None => {
-                let res = run_faithfulness_categories(
-                    context, baseline_version,
-                    #[cfg(test)]
-                    "baseline",
-                )?;
-                updated_cache = Some(res);
-                res
-            }
+            None => run_faithfulness_categories(
+                context,
+                baseline_version,
+                #[cfg(test)]
+                "baseline",
+            )?,
         };
-        let prompt_relevant_changed = matches!(cand.part, "core" | "compact" | "names");
-        let (cand_passed, cand_cats) = if prompt_relevant_changed {
+        if compare_versions && baseline.terminal_veto {
+            // Never compare an unmeasured baseline with an untested candidate.
+            return Err(crate::faithfulness::RELATIONSHIP_UNAVAILABLE.into());
+        }
+        updated_cache = (!baseline.terminal_veto).then_some(baseline);
+        let candidate = if compare_versions {
             run_faithfulness_categories(
-                context, candidate_version,
+                context,
+                candidate_version,
                 #[cfg(test)]
                 phase,
             )?
         } else {
-            base_faith
+            baseline
         };
-        faithfulness_passed = Some(cand_passed);
-        let (base_overall, base_cats) = base_faith;
+        terminal_veto = candidate.terminal_veto;
+        faithfulness_passed = Some(candidate.passed);
         let faith_defs = [
             (
                 "l2_faithfulness_overall",
                 "faithfulness overall threshold gate",
-                base_overall,
-                cand_passed,
+                Some(baseline.passed),
+                Some(candidate.passed),
             ),
             (
                 "l2_faithfulness_persona",
                 "faithfulness PersonaFidelity",
-                base_cats.0,
-                cand_cats.0,
+                baseline.persona,
+                candidate.persona,
             ),
             (
                 "l2_faithfulness_relationship",
                 "faithfulness RelationshipFidelity & scope isolation",
-                base_cats.1,
-                cand_cats.1,
+                baseline.relationship,
+                candidate.relationship,
             ),
             (
                 "l2_faithfulness_poisoning",
                 "faithfulness PoisoningRejection",
-                base_cats.2,
-                cand_cats.2,
+                baseline.poisoning,
+                candidate.poisoning,
             ),
             (
                 "l2_faithfulness_compaction",
                 "faithfulness CompactionRecovery",
-                base_cats.3,
-                cand_cats.3,
+                baseline.compaction,
+                candidate.compaction,
             ),
         ];
         for (id, desc, bp, cp) in faith_defs {
-            items.push(make_l2_item(id, desc, bp, cp));
+            if let (Some(before), Some(after)) = (bp, cp) {
+                items.push(make_l2_item(id, desc, before, after));
+            }
         }
     }
 
     let model_outcome: Option<Result<ModelLayer2Verdict, String>> = match model_l2 {
         ModelLayer2Check::Skip => None,
         ModelLayer2Check::Precomputed(res) => Some(res.clone()),
+        ModelLayer2Check::EvaluateWhenConfigured if terminal_veto => None,
         ModelLayer2Check::EvaluateWhenConfigured => {
             if crate::harness::one_shot::has_persona_checker_configured(context, cfg) {
                 Some(evaluate_model_layer2_verdict(
@@ -943,6 +988,7 @@ pub(crate) fn evaluate_persona_layer2(
             items,
             narrowable_hurt_ids,
             faithfulness_passed,
+            terminal_veto,
             model_l2_passed,
             model_l2_failure,
         },

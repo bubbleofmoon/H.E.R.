@@ -174,6 +174,9 @@ pub struct CorpusMessage {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CorpusCard {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) unreadable_summary: bool,
     pub person_id: String,
     pub scope: String,
     pub summary: String,
@@ -238,6 +241,9 @@ pub struct ScenarioExpectations {
 
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeChecks {
+    pub(crate) preliminary: bool,
+    pub(crate) cards_unavailable: bool,
+    pub(crate) alert_unavailable: bool,
     pub deferred_no_compact: bool,
     pub compaction_alerted: bool,
     pub full_rebriefing_seen: bool,
@@ -311,6 +317,15 @@ pub fn load_default_thresholds() -> Result<FaithfulnessThresholds, String> {
 #[allow(dead_code)]
 pub fn load_default_gate2_thresholds() -> Result<Gate2Thresholds, String> {
     load_gate2_thresholds_json(DEFAULT_THRESHOLDS_JSON)
+}
+
+impl CorpusScenario {
+    pub(crate) fn requires_card(&self, needle: &str) -> bool {
+        !needle.is_empty()
+            && !self.cards.is_empty()
+            && (matches!(needle, "【对管理员的印象】" | "【对群友的印象卡】")
+                || self.cards.iter().any(|card| card.summary.contains(needle)))
+    }
 }
 
 #[allow(dead_code)]
@@ -405,6 +420,9 @@ pub fn evaluate_captured_request(
     }
 
     for needle in &scenario.expectations.must_contain {
+        if extras.preliminary || (extras.cards_unavailable && scenario.requires_card(needle)) {
+            continue;
+        }
         if !request_text.contains(needle.as_str()) {
             failure_reasons.push(format!("missing expected content: {needle}"));
         }
@@ -423,7 +441,19 @@ pub fn evaluate_captured_request(
         }
     }
 
-    if scenario.expectations.expect_compaction_alert && !extras.compaction_alerted {
+    if extras.preliminary {
+        return ScenarioObservation {
+            scenario_id: scenario.id.clone(),
+            category: scenario.category,
+            passed: failure_reasons.is_empty() && scope_leaks == 0,
+            scope_leaks,
+            failure_reasons,
+        };
+    }
+    if scenario.expectations.expect_compaction_alert
+        && !extras.alert_unavailable
+        && !extras.compaction_alerted
+    {
         failure_reasons.push("expected compaction miss owner alert was not emitted".into());
     }
     if scenario.expectations.expect_full_rebriefing && !extras.full_rebriefing_seen {
@@ -481,7 +511,7 @@ pub fn score_observations(
     thresholds: &FaithfulnessThresholds,
     observations: Vec<ScenarioObservation>,
 ) -> FaithfulnessReport {
-    score_observations_inner(thresholds, observations, None)
+    score_observations_inner(thresholds, observations, None, true).0
 }
 
 /// Score per-scenario faithfulness observations plus Gate 1 verbatim/gap/oracle checks.
@@ -491,14 +521,24 @@ pub fn score_gate1_observations(
     observations: Vec<ScenarioObservation>,
     gate1: Gate1Checks,
 ) -> FaithfulnessReport {
-    score_observations_inner(thresholds, observations, Some(gate1))
+    score_scripted_observations(thresholds, observations, gate1, true).0
+}
+
+pub(crate) fn score_scripted_observations(
+    thresholds: &FaithfulnessThresholds,
+    observations: Vec<ScenarioObservation>,
+    gate1: Gate1Checks,
+    recovery_measured: bool,
+) -> (FaithfulnessReport, bool) {
+    score_observations_inner(thresholds, observations, Some(gate1), recovery_measured)
 }
 
 fn score_observations_inner(
     thresholds: &FaithfulnessThresholds,
     observations: Vec<ScenarioObservation>,
     gate1: Option<Gate1Checks>,
-) -> FaithfulnessReport {
+    recovery_measured: bool,
+) -> (FaithfulnessReport, bool) {
     let mut failures = Vec::new();
     let total_scenarios = observations.len();
     let passed_scenarios = observations.iter().filter(|o| o.passed).count();
@@ -557,6 +597,9 @@ fn score_observations_inner(
     let mut provenance = "scripted".to_string();
     let mut verbatim_recovery = None;
     let mut hidden_term_oracle_leaks = 0usize;
+    // Isolate actual Gate 1 failures from earlier corpus thresholds without
+    // duplicating predicates or interpreting human-readable reasons.
+    let before_gate = failures.len();
     if let Some(g1) = gate1 {
         if g1.provenance.trim().is_empty() {
             failures.push("gate1 checks missing explicit provenance label".into());
@@ -564,30 +607,32 @@ fn score_observations_inner(
             provenance = g1.provenance;
         }
         hidden_term_oracle_leaks = g1.hidden_term_oracle_leaks;
-        if g1.verbatim_eligible < 2 || g1.verbatim_recovered < 2 {
-            failures.push(format!(
-                "gate1 requires >= 2 verbatim eligible and recovered cases, observed {}/{}",
-                g1.verbatim_recovered, g1.verbatim_eligible
-            ));
-        }
-        if g1.verbatim_eligible == 0 {
-            failures.push("gate1 verbatim_eligible denominator is 0".into());
-            verbatim_recovery = Some(0.0);
-        } else {
-            let ratio = g1.verbatim_recovered.min(g1.verbatim_eligible) as f64
-                / g1.verbatim_eligible as f64;
-            verbatim_recovery = Some(ratio);
-            if g1.verbatim_recovered > g1.verbatim_eligible {
+        if recovery_measured {
+            if g1.verbatim_eligible < 2 || g1.verbatim_recovered < 2 {
                 failures.push(format!(
-                    "gate1 verbatim_recovered {} exceeds eligible denominator {}",
+                    "gate1 requires >= 2 verbatim eligible and recovered cases, observed {}/{}",
                     g1.verbatim_recovered, g1.verbatim_eligible
                 ));
             }
-            if ratio < thresholds.min_verbatim_recovery {
-                failures.push(format!(
-                    "verbatim_recovery {ratio:.3} below minVerbatimRecovery {:.3}",
-                    thresholds.min_verbatim_recovery
-                ));
+            if g1.verbatim_eligible == 0 {
+                failures.push("gate1 verbatim_eligible denominator is 0".into());
+                verbatim_recovery = Some(0.0);
+            } else {
+                let ratio = g1.verbatim_recovered.min(g1.verbatim_eligible) as f64
+                    / g1.verbatim_eligible as f64;
+                verbatim_recovery = Some(ratio);
+                if g1.verbatim_recovered > g1.verbatim_eligible {
+                    failures.push(format!(
+                        "gate1 verbatim_recovered {} exceeds eligible denominator {}",
+                        g1.verbatim_recovered, g1.verbatim_eligible
+                    ));
+                }
+                if ratio < thresholds.min_verbatim_recovery {
+                    failures.push(format!(
+                        "verbatim_recovery {ratio:.3} below minVerbatimRecovery {:.3}",
+                        thresholds.min_verbatim_recovery
+                    ));
+                }
             }
         }
         if !g1.gap_non_recovered_verified {
@@ -605,6 +650,8 @@ fn score_observations_inner(
         }
     }
 
+    let gate_failed = failures.len() > before_gate;
+
     for obs in &observations {
         for reason in &obs.failure_reasons {
             failures.push(format!("[{}] {}", obs.scenario_id, reason));
@@ -613,7 +660,7 @@ fn score_observations_inner(
 
     let passed = failures.is_empty() && passed_scenarios == total_scenarios && total_scenarios > 0;
 
-    FaithfulnessReport {
+    let report = FaithfulnessReport {
         provenance,
         thresholds_version: thresholds.version,
         approval_status: thresholds.approval_status.clone(),
@@ -629,7 +676,8 @@ fn score_observations_inner(
         hidden_term_oracle_leaks,
         scenarios: observations,
         failures,
-    }
+    };
+    (report, gate_failed)
 }
 
 #[cfg(test)]

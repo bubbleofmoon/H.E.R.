@@ -565,6 +565,7 @@ pub(crate) struct AssembledWake {
     pub instruction_spans: Vec<(usize, usize)>,
     pub relationships: Vec<crate::harness::RelationshipSpan>,
     pub impression_speakers: Vec<(String, String)>,
+    pub relationship_reads: RelationshipReads,
     /// Exact UTF-8 byte span of the injected Material recall block inside `text`.
     pub material_span: Option<(usize, usize)>,
     pub recalled: Vec<i64>,
@@ -598,7 +599,41 @@ impl AssembledWake {
     }
 }
 
+/// Evidence for the disposable evaluator only. A missed read need not abort a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelationshipMiss {
+    Assembly,
+    MissingPlan,
+    Delivery,
+    Audit,
+    History,
+    MissingPlanAbort,
+}
+
+impl RelationshipMiss {
+    pub(crate) fn aborts(self) -> bool {
+        matches!(self, Self::Delivery | Self::Audit | Self::History | Self::MissingPlanAbort)
+    }
+}
+
+/// Keep read provenance with the exact in-memory projection, never its persisted hashes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RelationshipReads {
+    pub impressions_error: bool,
+    pub impressions_affinity_error: bool,
+    pub shared_history_error: bool,
+}
+
+impl RelationshipReads {
+    const UNAVAILABLE: Self = Self {
+        impressions_error: true,
+        impressions_affinity_error: false,
+        shared_history_error: true,
+    };
+}
+
 struct CoreAssembly {
+    relationship_reads: RelationshipReads,
     impression_speakers: Vec<(String, String)>,
     current: crate::harness::RenderedProjection,
     full_prompt: Option<crate::harness::RenderedProjection>,
@@ -633,6 +668,7 @@ impl CoreAssembly {
             instruction_spans: self.current.instruction_spans,
             relationships: self.current.relationships,
             impression_speakers: self.impression_speakers,
+            relationship_reads: self.relationship_reads,
             material_span: self.current.material.span(),
             recalled: self.recall.recalled,
             recall_block: self.recall.recall_block,
@@ -1487,7 +1523,7 @@ pub(crate) fn build_chatonly_material(
 enum WakeSource<'a> {
     Live,
     MissingPlan(her_memory::RecallPath),
-    Audit(&'a str, Option<&'a [(String, String)]>),
+    Audit(&'a str, Option<&'a [(String, String)]>, &'a str),
     #[cfg(test)]
     Preview,
     /// The caller supplied a merged model view and needs the original selected rows.
@@ -1588,12 +1624,14 @@ fn assemble_core(
         directory: history_collected,
         failure,
     } = match &source {
-        WakeSource::Audit(..) => WakeCues {
+        WakeSource::Audit(_, _, turn) => WakeCues {
             credentials: Some(crate::harness::store::verbatim::Credentials::load_within(
                 context,
                 clock.history(),
                 inputs.social,
-            )?),
+            ).inspect_err(|_| {
+                crate::faithfulness::note_relationship(context, key, turn, RelationshipMiss::Audit);
+            })?),
             ..WakeCues::default()
         },
         WakeSource::MissingPlan(path) => {
@@ -1665,6 +1703,11 @@ fn assemble_core(
         WakeSource::Live if memory_enabled => WakeStore::Live(recall_store),
         _ => WakeStore::ReadOnly,
     };
+    let mut relationship_reads = if credentials.is_some() {
+        RelationshipReads::default()
+    } else {
+        RelationshipReads::UNAVAILABLE
+    };
     let mut stage = "memory open";
     let (initial_data, effective_held) = match with_wake_store_within(
         context,
@@ -1689,7 +1732,7 @@ fn assemble_core(
                             cfg,
                             Some(store),
                             match &source {
-                                WakeSource::Audit(_, Some(speakers)) => {
+                                WakeSource::Audit(_, Some(speakers), _) => {
                                     crate::prompt::ImpressionSource::Selected(speakers)
                                 }
                                 _ => crate::prompt::ImpressionSource::Recent(conv),
@@ -1709,7 +1752,13 @@ fn assemble_core(
                             mask,
                         )
                     })?;
-                    (cards, events)
+                    relationship_reads = RelationshipReads {
+                        impressions_error: cards.card_read_failed,
+                        impressions_affinity_error: cards.affinity_read_failed,
+                        shared_history_error: events.is_err(),
+                    };
+                    // A failed event read still omits only that section.
+                    (cards, events.unwrap_or_default())
                 }
                 None => (Default::default(), Vec::new()),
             };
@@ -1764,10 +1813,15 @@ fn assemble_core(
         || fallback_initial(None, delivery.held.clone()),
     ) {
         Ok(pair) => pair,
-        Err(err) => fallback_initial(
-            memory_enabled.then(|| classify_store_error(&err)),
-            delivery.held.clone(),
-        ),
+        Err(err) => {
+            // This path discards the groups. A later optional sparse failure
+            // returned them above and does not enter this fallback.
+            relationship_reads = RelationshipReads::UNAVAILABLE;
+            fallback_initial(
+                memory_enabled.then(|| classify_store_error(&err)),
+                delivery.held.clone(),
+            )
+        }
     };
     if initial_data.recall_error.is_some() && !matches!(source, WakeSource::Audit(..)) {
         if let Some(shadow) = &context.shadow {
@@ -1929,7 +1983,7 @@ fn assemble_core(
     let current_header = header(full);
     let full_header = (!include_token && !full).then(|| header(true));
     // Fit both variants before fetching the mandatory snapshot.
-    let wake_recall = if let WakeSource::Audit(material, _) = &source {
+    let wake_recall = if let WakeSource::Audit(material, _, _) = &source {
         // Reconstruct the original owned slot. Delivery revalidates the original
         // selection against this capacity. No fresh query, telemetry or hit claim.
         WakeRecallOutcome {
@@ -2003,6 +2057,7 @@ fn assemble_core(
         .offered
         .saturating_sub(wake_recall.recalled.len());
     Ok(CoreAssembly {
+        relationship_reads,
         impression_speakers: impression_groups.speakers,
         current,
         full_prompt,
@@ -2358,6 +2413,10 @@ fn prepare_wake(
         }
         Err(other) => return Err(other),
     };
+    if !verified || out.relationship_reads.impressions_error {
+        let miss = if verified { RelationshipMiss::Assembly } else { RelationshipMiss::MissingPlan };
+        crate::faithfulness::note_relationship(req.context, req.key, req.turn_id, miss);
+    }
     Ok(PreparedWake {
         core: out,
         conv,
@@ -2610,7 +2669,7 @@ pub(crate) fn reassemble_full_for_audit(
         false,
         true,
         memory_store,
-        WakeSource::Audit(material, impression_speakers),
+        WakeSource::Audit(material, impression_speakers, turn_id),
         clock,
     ) {
         Ok(out) => out,
@@ -2620,6 +2679,9 @@ pub(crate) fn reassemble_full_for_audit(
         }
         Err(other) => return Err(other),
     };
+    if out.relationship_reads.impressions_error {
+        crate::faithfulness::note_relationship(context, key, turn_id, RelationshipMiss::Assembly);
+    }
     out.append_snapshot(context, key, token, turn_id, &conv, &snapshot, false)?;
     let held = crate::briefing_delivery::hold(
         record,

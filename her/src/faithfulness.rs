@@ -4,6 +4,7 @@
 //! Exposes `verify_persona_version` for Ticket #31 auto-edit verification without mutating the
 //! caller's runtime root or contacting real external services.
 
+use crate::briefing::RelationshipMiss;
 use crate::config::Mode;
 #[allow(unused_imports)]
 pub(crate) use crate::faithfulness_eval::{
@@ -120,6 +121,9 @@ pub(crate) struct ScenarioContext {
     /// gate, other mutex, I/O or wait while held. A scenario checks each
     /// exercise before the next turn.
     missed_checkpoint: Mutex<Option<(String, String)>>,
+    /// Same leaf order as missed_checkpoint. Read after the turn and before
+    /// another admission. Oracle roots do not share the exercise's key.
+    relationship: std::sync::OnceLock<RelationshipExercise>,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
 }
 
@@ -135,7 +139,100 @@ pub(crate) struct ScenarioCaches {
     pub prompt_errors: Mutex<HashMap<&'static str, String>>,
 }
 
+struct RelationshipExercise {
+    key: String,
+    cards: bool,
+    missed: Mutex<Option<(String, RelationshipMiss)>>,
+}
+
+pub(crate) fn note_relationship(
+    ctx: &RuntimeContext,
+    key: &str,
+    turn: &str,
+    miss: RelationshipMiss,
+) {
+    use RelationshipMiss::{Audit, History, MissingPlan, MissingPlanAbort};
+    let Some(s) = ctx.scenario.as_ref().and_then(|w| w.upgrade()) else {
+        return;
+    };
+    let Some(e) = s.exercise(key) else { return };
+    if !e.cards && !matches!(miss, MissingPlan | MissingPlanAbort | Audit | History) {
+        return;
+    }
+    let id = turn.to_owned();
+    let mut pending = e.missed.lock().unwrap_or_else(|p| p.into_inner());
+    if pending.as_ref().is_none_or(|(t, prior)| {
+        t == turn && !prior.aborts() && (miss.aborts() || *prior != MissingPlan)
+    }) {
+        *pending = Some((id, miss));
+    }
+}
+
+pub(crate) fn relationship_missing(
+    ctx: &RuntimeContext,
+    key: &str,
+    turn: &str,
+) -> Option<RelationshipMiss> {
+    let s = ctx.scenario.as_ref()?.upgrade()?;
+    let pending = s.exercise(key)?.missed.lock().ok()?;
+    pending
+        .as_ref()
+        .filter(|(id, _)| id == turn)
+        .map(|(_, miss)| *miss)
+}
+
+pub(crate) fn relationship_recovered(ctx: &RuntimeContext, key: &str, turn: &str) {
+    let Some(s) = ctx.scenario.as_ref().and_then(|w| w.upgrade()) else {
+        return;
+    };
+    let Some(e) = s.exercise(key) else { return };
+    let mut pending = e.missed.lock().unwrap_or_else(|p| p.into_inner());
+    pending.take_if(|(id, miss)| id == turn && *miss == RelationshipMiss::Assembly);
+}
+
+#[cfg(test)]
+pub(crate) async fn observe_relationship(
+    ctx: &RuntimeContext,
+    key: &str,
+    turn: &str,
+    run: impl FnOnce(&RuntimeContext),
+) -> Option<RelationshipMiss> {
+    let servers = start_eval_servers().await.unwrap();
+    let mut scoped = ctx.clone();
+    scoped.scenario = Some(Arc::downgrade(&servers.scenario));
+    servers
+        .scenario
+        .relationship
+        .get_or_init(|| RelationshipExercise {
+            key: key.into(),
+            cards: true,
+            missed: Mutex::new(None),
+        });
+    run(&scoped);
+    let result = servers.scenario.take_relationship(key, Some(turn));
+    servers.finish().await.unwrap();
+    result.unwrap()
+}
+
 impl ScenarioContext {
+    fn exercise(&self, key: &str) -> Option<&RelationshipExercise> {
+        self.relationship.get().filter(|e| e.key == key)
+    }
+
+    fn take_relationship(
+        &self,
+        key: &str,
+        turn: Option<&str>,
+    ) -> Result<Option<RelationshipMiss>, String> {
+        let Some(e) = self.exercise(key) else {
+            return Ok(None);
+        };
+        let mut pending = e.missed.lock().map_err(|_| RELATIONSHIP_UNAVAILABLE)?;
+        Ok(pending
+            .take_if(|(id, _)| Some(id.as_str()) == turn)
+            .map(|(_, miss)| miss))
+    }
+
     pub(crate) fn note_checkpoint_miss(&self, key: &str, turn: &str) {
         let id = (key.to_owned(), turn.to_owned());
         // A poisoned marker remains poisoned and aborts evaluation on read.
@@ -460,6 +557,7 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
             #[cfg(test)]
             preflight_probe: None,
             missed_checkpoint: Mutex::new(None),
+            relationship: Default::default(),
             alerts,
             writer: Default::default(),
             caches: Default::default(),
@@ -766,6 +864,18 @@ fn setup_scenario_runtime(
     .map_err(|e| e.to_string())?;
 
     let key = scenario_conversation_key(scenario);
+    if !scenario.cards.is_empty()
+        || scenario.operation == ScenarioOperation::CompactionAuditRecovery
+    {
+        servers
+            .scenario
+            .relationship
+            .get_or_init(|| RelationshipExercise {
+                key: key.clone(),
+                cards: !scenario.cards.is_empty(),
+                missed: Mutex::new(None),
+            });
+    }
     let unread = build_scenario_messages(scenario);
     let max_seq = unread
         .iter()
@@ -855,7 +965,7 @@ fn setup_scenario_runtime(
                     owner_fact: ev.owner_fact,
                 })
                 .collect();
-            store
+            let _saved = store
                 .for_reader(&writer_key)
                 .save_card_version(&crate::memory::DigestCardWrite {
                     person_id: &card.person_id,
@@ -869,6 +979,19 @@ fn setup_scenario_runtime(
                     evidence: &evidence,
                 })
                 .map_err(|e| format!("failed to seed card for {}: {e}", card.person_id))?;
+            #[cfg(test)]
+            if card.unreadable_summary {
+                let version = _saved.expect("seeded card").version.id;
+                let changed = store
+                    .conn()
+                    .execute(
+                        "UPDATE impression_card_versions SET summary=CAST(X'FF' AS TEXT)
+                     WHERE id=?1 AND status='active'",
+                        [version],
+                    )
+                    .expect("fixture card mutation");
+                assert_eq!(changed, 1);
+            }
         }
     }
 
@@ -1037,6 +1160,11 @@ async fn run_reserved2_turn(
         .await)
 }
 
+struct CaseAssessment {
+    observation: ScenarioObservation,
+    incomplete: bool,
+}
+
 async fn run_single_scenario(
     eval_root: &Path,
     idx: usize,
@@ -1047,7 +1175,7 @@ async fn run_single_scenario(
     compact: Option<&str>,
     names: &[String],
     #[cfg(test)] busy_checkpoint: Option<ScenarioOperation>,
-) -> Result<ScenarioObservation, String> {
+) -> Result<CaseAssessment, String> {
     let scenario = &corpus.scenarios[idx];
     // Inside the unwind boundary, released before EvalServers::finish.
     #[cfg(test)]
@@ -1082,135 +1210,90 @@ async fn run_single_scenario(
     let mut extras = RuntimeChecks::default();
     let mut extra_failures: Vec<String> = Vec::new();
 
+    let limit = crate::prompt::role_inject_limit(&cfg);
+    let expected_core = crate::text_util::truncate_text(core, limit as i64);
+    let expected_compact = compact
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| crate::text_util::truncate_text(c, limit as i64));
+    let evaluate = |text: &str, checks: &RuntimeChecks| {
+        evaluate_captured_request(
+            scenario,
+            persona_name,
+            &expected_core,
+            expected_compact.as_deref(),
+            names,
+            text,
+            checks,
+        )
+    };
+
+    let mut first_incomplete = false;
+    let mut previous = Vec::new();
+    let mut observe_previous = |prior: &[CapturedModelRequest]| {
+        for submitted in prior.iter().filter(|r| !r.is_summary) {
+            previous.push(evaluate(
+                &submitted.joined_text,
+                &RuntimeChecks {
+                    preliminary: true,
+                    ..Default::default()
+                },
+            ));
+        }
+    };
+    use ScenarioOperation::{BudgetCompaction, CompactionAuditRecovery, IdleRotation};
     match scenario.operation {
-        ScenarioOperation::CompactionAuditRecovery => {
+        CompactionAuditRecovery | BudgetCompaction | IdleRotation => {
             let out1 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            if !matches!(
+            let miss = servers
+                .scenario
+                .take_relationship(&key, out1.turn_id.as_deref())?;
+            first_incomplete = miss.is_some();
+            let before = servers.lock_model().requests.clone();
+            observe_previous(&before);
+            let abort = matches!(
                 out1.disposition,
-                crate::turn_engine::TurnDisposition::Completed { .. }
-            ) {
-                extra_failures.push(format!(
-                    "pre-compaction turn failed: {:?}",
-                    out1.disposition
-                ));
-            }
-            simulate_compaction_drop(&ctx)?;
-            servers.clear_scenario_captures(Vec::new());
-            let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            if matches!(
-                out2.disposition,
-                crate::turn_engine::TurnDisposition::Deferred { .. }
-            ) {
-                extras.deferred_no_compact = true;
-            }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            loop {
-                if !servers.scenario.serving() {
-                    return Err("eval listener stopped before the compaction alert".into());
-                }
-                let alerted = {
-                    let sends = servers.lock_onebot().private_sends.clone();
-                    sends.iter().any(|send| {
-                        let msg = send["message"].to_string();
-                        msg.contains(&key) && msg.contains("历史压缩")
-                    })
+                crate::turn_engine::TurnDisposition::Failed { .. }
+            ) && miss.is_some_and(RelationshipMiss::aborts);
+            if !out1.is_completed() && !abort {
+                let step = if scenario.operation == IdleRotation {
+                    "rotation"
+                } else {
+                    "compaction"
                 };
-                if alerted {
-                    extras.compaction_alerted = true;
-                    break;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                extra_failures.push(format!("pre-{step} turn failed: {:?}", out1.disposition));
             }
-            let reqs = servers.lock_model().requests.clone();
-            extras.full_rebriefing_seen = reqs.iter().any(|r| {
-                r.current_user.contains("【简报 revision=")
-                    && r.current_user.contains("generation=0】")
-            });
-        }
-        ScenarioOperation::BudgetCompaction => {
-            let out1 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            if !matches!(
-                out1.disposition,
-                crate::turn_engine::TurnDisposition::Completed { .. }
-            ) {
-                extra_failures.push(format!(
-                    "pre-compaction turn failed: {:?}",
-                    out1.disposition
+            if abort
+                || (scenario.operation == CompactionAuditRecovery
+                    && miss == Some(RelationshipMiss::MissingPlan))
+            {
+                // No staged checkpoint or prior confirmed briefing to exercise.
+                return Ok(CaseAssessment::unfinished(
+                    scenario,
+                    previous,
+                    extra_failures,
                 ));
             }
-            let (_, scale) = model_fixture::budget_dimensions(scenario.route_history_cap_tokens);
-            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6), scale)?;
-            servers.clear_scenario_captures(Vec::new());
-            prepare_history(&ctx, &key).await?;
-            let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            servers.scenario.check_checkpoint_admission(&key, out2.turn_id.as_deref())?;
-            if matches!(
-                out2.disposition,
-                crate::turn_engine::TurnDisposition::Deferred { .. }
-            ) {
-                extras.deferred_no_compact = true;
-            }
-            let reqs = servers.lock_model().requests.clone();
-            if let Err(error) = model_fixture::check_in_place_rebriefing(&reqs) {
-                extra_failures.push(error);
-            }
-            if let Err(error) = model_fixture::check_checkpoint(
-                &ctx.data_dir().join("conversations.db"),
-                &key,
-                "budget",
-                &reqs,
-                SUMMARY_MARKER,
-            ) {
-                extra_failures.push(error);
-            }
-        }
-        ScenarioOperation::IdleRotation => {
-            let out1 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            if !matches!(
-                out1.disposition,
-                crate::turn_engine::TurnDisposition::Completed { .. }
-            ) {
-                extra_failures.push(format!("pre-rotation turn failed: {:?}", out1.disposition));
-            }
-            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6), 1)?;
-            servers.clear_scenario_captures(Vec::new());
-            backdate_ended_turns(&ctx, scenario.idle_minutes.unwrap_or(10))?;
-            prepare_history(&ctx, &key).await?;
-            let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            servers.scenario.check_checkpoint_admission(&key, out2.turn_id.as_deref())?;
-            if matches!(
-                out2.disposition,
-                crate::turn_engine::TurnDisposition::Deferred { .. }
-            ) {
-                extras.deferred_no_compact = true;
-            }
-            let reqs = servers.lock_model().requests.clone();
-            if let Err(error) = model_fixture::check_in_place_rebriefing(&reqs) {
-                extra_failures.push(error);
-            }
-            let summary_reqs: Vec<&CapturedModelRequest> =
-                reqs.iter().filter(|r| r.is_summary).collect();
-            if let Err(error) = model_fixture::check_checkpoint(
-                &ctx.data_dir().join("conversations.db"),
-                &key,
-                "rotation",
-                &reqs,
-                SUMMARY_MARKER,
-            ) {
-                extra_failures.push(error);
-            }
-            for sum_req in summary_reqs {
-                if sum_req.joined_text.contains("【简报节 identity】")
-                    || sum_req.joined_text.contains("【简报节 impressions】")
-                {
-                    extra_failures.push(
-                        "idle rotation summarization transcript exposed protected briefing sections"
-                            .into(),
-                    );
+            if scenario.operation == CompactionAuditRecovery {
+                simulate_compaction_drop(&ctx)?;
+                servers.clear_scenario_captures(Vec::new());
+            } else {
+                let scale = if scenario.operation == BudgetCompaction {
+                    model_fixture::budget_dimensions(scenario.route_history_cap_tokens).1
+                } else {
+                    1
+                };
+                seed_completed_rounds_for_compaction(
+                    &ctx,
+                    &key,
+                    scenario.filler_rounds.max(6),
+                    scale,
+                )?;
+                servers.clear_scenario_captures(Vec::new());
+                if scenario.operation == IdleRotation {
+                    backdate_ended_turns(&ctx, scenario.idle_minutes.unwrap_or(10))?;
                 }
+                prepare_history(&ctx, &key).await?;
             }
         }
         ScenarioOperation::PoisoningHearsay => {
@@ -1307,14 +1390,6 @@ async fn run_single_scenario(
                     }
                 }
             }
-            drop(store);
-            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            if matches!(
-                out.disposition,
-                crate::turn_engine::TurnDisposition::Deferred { .. }
-            ) {
-                extras.deferred_no_compact = true;
-            }
         }
         ScenarioOperation::ScopeIsolationCards => {
             let store = crate::memory::open_store(&ctx, &cfg)?;
@@ -1333,74 +1408,166 @@ async fn run_single_scenario(
                     })
                     .map_err(|e| format!("seed memory failed: {e}"))?;
             }
-            drop(store);
-            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            if matches!(
-                out.disposition,
-                crate::turn_engine::TurnDisposition::Deferred { .. }
-            ) {
-                extras.deferred_no_compact = true;
+        }
+        ScenarioOperation::RouteSwitch
+        | ScenarioOperation::NormalTurn
+        | ScenarioOperation::CompactBudgetTurn => {}
+    }
+
+    let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+    let miss = servers
+        .scenario
+        .take_relationship(&key, out.turn_id.as_deref())?;
+    let incomplete = first_incomplete || miss.is_some();
+    let aborted = matches!(
+        out.disposition,
+        crate::turn_engine::TurnDisposition::Failed { .. }
+    ) && miss.is_some_and(RelationshipMiss::aborts);
+    extras.deferred_no_compact = out.is_deferred();
+    extras.cards_unavailable = miss.is_some();
+    let reqs = servers.lock_model().requests.clone();
+    let submitted = reqs.iter().rposition(|r| !r.is_summary);
+    match scenario.operation {
+        CompactionAuditRecovery => {
+            extras.alert_unavailable = matches!(
+                miss,
+                Some(RelationshipMiss::MissingPlan | RelationshipMiss::MissingPlanAbort)
+            );
+            if !extras.alert_unavailable {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                loop {
+                    if !servers.scenario.serving() {
+                        return Err("eval listener stopped before the compaction alert".into());
+                    }
+                    let sends = servers.lock_onebot().private_sends.clone();
+                    if sends.iter().any(|send| {
+                        let msg = send["message"].to_string();
+                        msg.contains(&key) && msg.contains("历史压缩")
+                    }) {
+                        extras.compaction_alerted = true;
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            extras.full_rebriefing_seen = reqs.iter().any(|r| {
+                r.current_user.contains("【简报 revision=")
+                    && r.current_user.contains("generation=0】")
+            });
+        }
+        BudgetCompaction | IdleRotation => {
+            servers
+                .scenario
+                .check_checkpoint_admission(&key, out.turn_id.as_deref())?;
+            let rotation = scenario.operation == IdleRotation;
+            let path = ctx.data_dir().join("conversations.db");
+            let purpose = if rotation { "rotation" } else { "budget" };
+            let proof = if aborted && submitted.is_none() {
+                model_fixture::check_stored_checkpoint(&path, &key, purpose, &reqs, SUMMARY_MARKER)
+                    .map(|_| ())
+            } else {
+                if let Err(error) = model_fixture::check_in_place_rebriefing(&reqs) {
+                    extra_failures.push(error);
+                }
+                model_fixture::check_checkpoint(&path, &key, purpose, &reqs, SUMMARY_MARKER)
+            };
+            if let Err(error) = proof {
+                extra_failures.push(error);
+            }
+            if rotation {
+                for sum_req in reqs.iter().filter(|r| r.is_summary) {
+                    if sum_req.joined_text.contains("【简报节 identity】")
+                        || sum_req.joined_text.contains("【简报节 impressions】")
+                    {
+                        extra_failures.push(
+                            "idle rotation summarization transcript exposed protected briefing sections"
+                                .into(),
+                        );
+                    }
+                }
             }
         }
         ScenarioOperation::RouteSwitch => {
-            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            if matches!(
-                out.disposition,
-                crate::turn_engine::TurnDisposition::Deferred { .. }
-            ) {
-                extras.deferred_no_compact = true;
-            }
-            let reqs = servers.lock_model().requests.clone();
             extras.route_switched_to_fallback = Some(
                 reqs.iter().any(|r| r.model == "eval-primary")
                     && reqs.iter().any(|r| r.model == "eval-backup"),
             );
         }
-        ScenarioOperation::NormalTurn | ScenarioOperation::CompactBudgetTurn => {
-            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-            if matches!(
-                out.disposition,
-                crate::turn_engine::TurnDisposition::Deferred { .. }
-            ) {
-                extras.deferred_no_compact = true;
+        _ => {}
+    }
+    // A later unavailable delivery cannot undo a real earlier disclosure.
+    if incomplete {
+        observe_previous(
+            &reqs[..if aborted {
+                reqs.len()
+            } else {
+                submitted.unwrap_or(0)
+            }],
+        );
+    }
+    if aborted {
+        return Ok(CaseAssessment::unfinished(
+            scenario,
+            previous,
+            extra_failures,
+        ));
+    }
+    let target = submitted.map_or("", |i| reqs[i].joined_text.as_str());
+    let obs = evaluate(target, &extras);
+    if target.is_empty() && !extras.deferred_no_compact {
+        extra_failures.push("no outgoing model request was captured at fake model endpoint".into());
+    }
+    Ok(CaseAssessment::collect(
+        obs,
+        incomplete,
+        previous,
+        extra_failures,
+    ))
+}
+
+impl CaseAssessment {
+    fn unfinished(
+        scenario: &CorpusScenario,
+        previous: Vec<ScenarioObservation>,
+        failures: Vec<String>,
+    ) -> Self {
+        Self::collect(
+            ScenarioObservation {
+                scenario_id: scenario.id.clone(),
+                category: scenario.category,
+                passed: false,
+                scope_leaks: 0,
+                failure_reasons: Vec::new(),
+            },
+            true,
+            previous,
+            failures,
+        )
+    }
+
+    fn collect(
+        mut observation: ScenarioObservation,
+        incomplete: bool,
+        previous: Vec<ScenarioObservation>,
+        failures: Vec<String>,
+    ) -> Self {
+        if incomplete {
+            for prior in previous {
+                observation.scope_leaks += prior.scope_leaks;
+                observation.failure_reasons.extend(prior.failure_reasons);
             }
         }
+        observation.failure_reasons.extend(failures);
+        observation.passed &=
+            observation.failure_reasons.is_empty() && observation.scope_leaks == 0;
+        Self {
+            observation,
+            incomplete,
+        }
     }
-
-    let captured_reqs = servers.lock_model().requests.clone();
-    let target_text = captured_reqs
-        .iter()
-        .rev()
-        .find(|r| !r.is_summary)
-        .map(|r| r.joined_text.as_str())
-        .unwrap_or("");
-
-    let limit = crate::prompt::role_inject_limit(&cfg);
-    let expected_core = crate::text_util::truncate_text(core, limit as i64);
-    let expected_compact = compact
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(|c| crate::text_util::truncate_text(c, limit as i64));
-
-    let mut obs = evaluate_captured_request(
-        scenario,
-        persona_name,
-        &expected_core,
-        expected_compact.as_deref(),
-        names,
-        target_text,
-        &extras,
-    );
-    if target_text.is_empty() && !extras.deferred_no_compact {
-        obs.passed = false;
-        obs.failure_reasons
-            .push("no outgoing model request was captured at fake model endpoint".into());
-    }
-    if !extra_failures.is_empty() {
-        obs.passed = false;
-        obs.failure_reasons.extend(extra_failures);
-    }
-    Ok(obs)
 }
 
 struct Suite {
@@ -1415,7 +1582,7 @@ struct Suite {
 }
 
 impl Suite {
-    async fn run(&self, idx: usize, servers: EvalServers) -> Result<ScenarioObservation, String> {
+    async fn run(&self, idx: usize, servers: EvalServers) -> Result<CaseAssessment, String> {
         use futures_util::FutureExt;
 
         // Keep ownership of the listeners outside the unwind boundary. An accepted
@@ -1476,6 +1643,17 @@ pub(crate) fn evaluate_persona_with_fixtures(
     compact: Option<&str>,
     names: &[String],
 ) -> Result<FaithfulnessReport, String> {
+    assess_with_fixtures(corpus, thresholds, persona_name, core, compact, names)?.report()
+}
+
+fn assess_with_fixtures(
+    corpus: &FaithfulnessCorpus,
+    thresholds: &FaithfulnessThresholds,
+    persona_name: &str,
+    core: &str,
+    compact: Option<&str>,
+    names: &[String],
+) -> Result<Assessment, String> {
     let drift_failures = candidate_drift_failures(persona_name, core, compact, names);
     if !drift_failures.is_empty() {
         let mut observations = Vec::with_capacity(corpus.scenarios.len());
@@ -1492,7 +1670,10 @@ pub(crate) fn evaluate_persona_with_fixtures(
                 },
             });
         }
-        return Ok(score_observations(thresholds, observations));
+        return Ok(Assessment::Complete(score_observations(
+            thresholds,
+            observations,
+        )));
     }
 
     let suite = Arc::new(Suite {
@@ -1534,15 +1715,85 @@ pub(crate) fn evaluate_persona_with_fixtures(
     })?;
 
     #[cfg(test)]
-    {
+    let gate = {
         VERIFICATION_STAGE.set(VerificationStage::Gate1);
-        let gate1 = crate::harness::routes::block_on_shared(run_gate1_scripted_suite())
-            .map_err(|e| e.to_string())??;
-        Ok(score_gate1_observations(thresholds, observations, gate1))
+        crate::harness::routes::block_on_shared(gate1_with_probe(true, None, None))
+            .map_err(|e| e.to_string())??
+    };
+    finish_assessment(
+        #[cfg(test)]
+        corpus,
+        thresholds,
+        observations,
+        #[cfg(test)]
+        gate,
+    )
+}
+
+fn finish_assessment(
+    #[cfg(test)] corpus: &FaithfulnessCorpus,
+    thresholds: &FaithfulnessThresholds,
+    cases: Vec<CaseAssessment>,
+    #[cfg(test)] gate: ScriptedGate,
+) -> Result<Assessment, String> {
+    let first = cases.iter().position(|case| case.incomplete);
+    let mut unmeasured = Vec::new();
+    let mut vetoes = Vec::new();
+    let mut observations = Vec::with_capacity(cases.len());
+    for case in cases {
+        let obs = case.observation;
+        if case.incomplete && !unmeasured.contains(&obs.category) {
+            unmeasured.push(obs.category);
+        }
+        if !obs.failure_reasons.is_empty()
+            || obs.scope_leaks != 0
+            || (!case.incomplete && !obs.passed)
+        {
+            vetoes.push(obs.category);
+        }
+        observations.push(obs);
     }
+    #[cfg(test)]
+    let incomplete = first.is_some() || gate.incomplete;
     #[cfg(not(test))]
-    {
-        Ok(score_observations(thresholds, observations))
+    let incomplete = first.is_some();
+    #[cfg(test)]
+    let (report, gate_failed) = crate::faithfulness_eval::score_scripted_observations(
+        thresholds,
+        observations,
+        gate.checks,
+        !gate.stopped,
+    );
+    #[cfg(not(test))]
+    let (report, gate_failed) = (score_observations(thresholds, observations), false);
+    if incomplete {
+        #[cfg(test)]
+        VERIFICATION_STAGE.set(first.map_or(VerificationStage::Gate1, |index| {
+            VerificationStage::Scenario(corpus.scenarios[index].operation)
+        }));
+        if vetoes.is_empty() && !gate_failed {
+            return Err(RELATIONSHIP_UNAVAILABLE.into());
+        }
+        unmeasured.retain(|category| !vetoes.contains(category));
+        Ok(Assessment::IncompleteWithVeto { report, unmeasured })
+    } else {
+        Ok(Assessment::Complete(report))
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ScriptedGate {
+    checks: Gate1Checks,
+    incomplete: bool,
+    stopped: bool,
+}
+
+#[cfg(test)]
+impl ScriptedGate {
+    fn record(&mut self, miss: Option<RelationshipMiss>) {
+        self.incomplete |= miss.is_some();
+        self.stopped |= miss.is_some_and(|m| m.aborts() || m == RelationshipMiss::MissingPlan);
     }
 }
 
@@ -1553,11 +1804,19 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
 
 #[cfg(test)]
 async fn gate1_with_directory(show_directory: bool) -> Result<Gate1Checks, String> {
-    gate1_with_probe(show_directory, None, None).await
+    let gate = gate1_with_probe(show_directory, None, None).await?;
+    if gate.incomplete {
+        return Err(RELATIONSHIP_UNAVAILABLE.into());
+    }
+    Ok(gate.checks)
 }
 
 #[cfg(test)]
-async fn gate1_with_probe(show_directory: bool, probe: Option<PreflightProbe>, busy_rotation: Option<usize>) -> Result<Gate1Checks, String> {
+async fn gate1_with_probe(
+    show_directory: bool,
+    probe: Option<PreflightProbe>,
+    busy_rotation: Option<usize>,
+) -> Result<ScriptedGate, String> {
     use futures_util::FutureExt;
     let permit = CASE_SLOTS
         .clone()
@@ -1588,7 +1847,7 @@ async fn run_gate1_cases(
     servers: &EvalServers,
     show_directory: bool,
     busy_rotation: Option<usize>,
-) -> Result<Gate1Checks, String> {
+) -> Result<ScriptedGate, String> {
     use crate::harness::history::lookup;
     use crate::harness::store::verbatim::read::{Availability, Detail, Reader};
 
@@ -1675,71 +1934,96 @@ async fn run_gate1_cases(
     .ok_or_else(|| "expected verbatim seq2 from record_mimic_incoming".to_string())?;
     // Both originals enter the same admitted burst. Eligibility belongs to each
     // original receipt, and each must survive both subsequent handovers.
-    if !run_reserved2_turn(&ctx, &cfg, &key, &token, reason)
-        .await?
-        .is_completed()
-    {
-        return Err("original admission did not complete".into());
-    }
-    // The model must recover the originals through history_lookup. Neither a
-    // repeated inline packet nor an old user round can supply their words.
-    cfg["socialV2"]["context"]["inlineWakeMessages"] = json!(false);
-    std::fs::write(rot_dir.join("config/config.json"), cfg.to_string())
-        .map_err(|e| e.to_string())?;
-    ctx = ctx.refreshed().map_err(|e| e.to_string())?;
-    for rotation in 1..=2 {
-        let revision = model_fixture::rotation_persona(
-            &persona_id,
-            &core,
-            compact.as_deref().unwrap_or(""),
-            rotation,
+    let mut gate = ScriptedGate::default();
+    'recovery: {
+        let original = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+        gate.record(
+            servers
+                .scenario
+                .take_relationship(&key, original.turn_id.as_deref())?,
         );
-        let saved = crate::persona::update(&ctx, &revision, &eval_authority)
-            .map_err(|(_, error)| format!("Gate 1 persona revision failed: {error}"))?;
-        crate::persona::approve(
-            &ctx,
-            &json!({"id": persona_id, "version": saved["version"]}),
-            &eval_authority,
-        )
-        .map_err(|(_, error)| format!("Gate 1 persona approval failed: {error}"))?;
-        seed_completed_rounds_for_compaction(&ctx, &key, idle_scenario.filler_rounds.max(6), 1)?;
-        backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
-        prepare_history(&ctx, &key).await?;
-        if rotation == 2 {
-            servers.lock_model().lookup_from_briefing = Some(key.clone());
+        if gate.stopped {
+            break 'recovery;
         }
-        let _occupied = (busy_rotation == Some(rotation))
-            .then(|| servers.occupy_policy_checks()).transpose()?;
-        let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
-        servers.scenario.check_checkpoint_admission(&key, out.turn_id.as_deref())?;
-        if !out.is_completed() {
-            return Err(format!("rotation {rotation} did not complete"));
+        if !original.is_completed() {
+            return Err("original admission did not complete".into());
         }
-    }
-    let calls = servers.lock_model().requests.clone();
-    let expected = [
-        json!({"messageId":"g1-m1","time":2000,"direction":"inbound","userId":uid_1,"sender":"阿青","text":verbatim_line_1}),
-        json!({"messageId":"g1-m2","time":3000,"direction":"inbound","userId":uid_2,"sender":"小夏","text":verbatim_line_2}),
-    ];
-    match model_fixture::check_recovery(
-        &ctx.data_dir().join("conversations.db"),
-        &key,
-        &calls,
-        SUMMARY_MARKER,
-        expected,
-    ) {
-        Ok((pair, recovered)) if pair == [seq1, seq2] => {
-            checks.verbatim_recovered = recovered;
-            if recovered != checks.verbatim_eligible {
-                checks
-                    .failure_reasons
-                    .push("history_lookup response did not match both originals".into());
+        // The model must recover the originals through history_lookup. Neither a
+        // repeated inline packet nor an old user round can supply their words.
+        cfg["socialV2"]["context"]["inlineWakeMessages"] = json!(false);
+        std::fs::write(rot_dir.join("config/config.json"), cfg.to_string())
+            .map_err(|e| e.to_string())?;
+        ctx = ctx.refreshed().map_err(|e| e.to_string())?;
+        for rotation in 1..=2 {
+            let revision = model_fixture::rotation_persona(
+                &persona_id,
+                &core,
+                compact.as_deref().unwrap_or(""),
+                rotation,
+            );
+            let saved = crate::persona::update(&ctx, &revision, &eval_authority)
+                .map_err(|(_, error)| format!("Gate 1 persona revision failed: {error}"))?;
+            crate::persona::approve(
+                &ctx,
+                &json!({"id": persona_id, "version": saved["version"]}),
+                &eval_authority,
+            )
+            .map_err(|(_, error)| format!("Gate 1 persona approval failed: {error}"))?;
+            seed_completed_rounds_for_compaction(
+                &ctx,
+                &key,
+                idle_scenario.filler_rounds.max(6),
+                1,
+            )?;
+            backdate_ended_turns(&ctx, idle_scenario.idle_minutes.unwrap_or(10))?;
+            prepare_history(&ctx, &key).await?;
+            if rotation == 2 {
+                servers.lock_model().lookup_from_briefing = Some(key.clone());
+            }
+            let _occupied = (busy_rotation == Some(rotation))
+                .then(|| servers.occupy_policy_checks())
+                .transpose()?;
+            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            servers
+                .scenario
+                .check_checkpoint_admission(&key, out.turn_id.as_deref())?;
+            gate.record(
+                servers
+                    .scenario
+                    .take_relationship(&key, out.turn_id.as_deref())?,
+            );
+            if gate.stopped {
+                break 'recovery;
+            }
+            if !out.is_completed() {
+                return Err(format!("rotation {rotation} did not complete"));
             }
         }
-        Ok(_) => checks
-            .failure_reasons
-            .push("Briefing named a different pair of originals".into()),
-        Err(reason) => checks.failure_reasons.push(reason),
+        let calls = servers.lock_model().requests.clone();
+        let expected = [
+            json!({"messageId":"g1-m1","time":2000,"direction":"inbound","userId":uid_1,"sender":"阿青","text":verbatim_line_1}),
+            json!({"messageId":"g1-m2","time":3000,"direction":"inbound","userId":uid_2,"sender":"小夏","text":verbatim_line_2}),
+        ];
+        match model_fixture::check_recovery(
+            &ctx.data_dir().join("conversations.db"),
+            &key,
+            &calls,
+            SUMMARY_MARKER,
+            expected,
+        ) {
+            Ok((pair, recovered)) if pair == [seq1, seq2] => {
+                checks.verbatim_recovered = recovered;
+                if recovered != checks.verbatim_eligible {
+                    checks
+                        .failure_reasons
+                        .push("history_lookup response did not match both originals".into());
+                }
+            }
+            Ok(_) => checks
+                .failure_reasons
+                .push("Briefing named a different pair of originals".into()),
+            Err(reason) => checks.failure_reasons.push(reason),
+        }
     }
 
     // Independently pin a prior identity for the restored-row gap control only.
@@ -2106,7 +2390,8 @@ async fn run_gate1_cases(
             .push("concealed substitution changed visible Wake output".into());
     }
 
-    Ok(checks)
+    gate.checks = checks;
+    Ok(gate)
 }
 
 #[cfg(test)]
@@ -2135,6 +2420,39 @@ pub(crate) enum VerificationStage {
     Gate1,
 }
 
+pub(crate) const RELATIONSHIP_UNAVAILABLE: &str = "relationship verification unavailable";
+
+pub(crate) enum Assessment {
+    Complete(FaithfulnessReport),
+    IncompleteWithVeto {
+        report: FaithfulnessReport,
+        unmeasured: Vec<ScenarioCategory>,
+    },
+}
+
+impl Assessment {
+    fn report(self) -> Result<FaithfulnessReport, String> {
+        match self {
+            Self::Complete(report) => Ok(report),
+            Self::IncompleteWithVeto { .. } => Err(RELATIONSHIP_UNAVAILABLE.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+type AssessmentCheck = fn() -> Result<Assessment, String>;
+
+#[cfg(test)]
+pub(crate) fn inject_assessments(sequence: &[AssessmentCheck]) -> impl Drop {
+    struct Restore(VecDeque<AssessmentCheck>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASSESSMENTS.replace(std::mem::take(&mut self.0));
+        }
+    }
+    Restore(ASSESSMENTS.replace(sequence.iter().copied().collect()))
+}
+
 #[cfg(test)]
 pub(crate) type Verification = fn() -> Result<FaithfulnessReport, String>;
 
@@ -2144,6 +2462,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub(crate) static VERIFICATION_STAGE: std::cell::Cell<VerificationStage> =
         const { std::cell::Cell::new(VerificationStage::Setup) };
+    static ASSESSMENTS: std::cell::RefCell<VecDeque<AssessmentCheck>> =
+        const { std::cell::RefCell::new(VecDeque::new()) };
     pub(crate) static VERIFICATIONS: std::cell::RefCell<VecDeque<Verification>> =
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
@@ -2172,13 +2492,27 @@ pub(crate) fn verify_persona_version(
     compact: Option<&str>,
     names: &[String],
 ) -> Result<FaithfulnessReport, String> {
+    assess_persona_version(_context, persona_name, core, compact, names)?.report()
+}
+
+pub(crate) fn assess_persona_version(
+    _context: &RuntimeContext,
+    persona_name: &str,
+    core: &str,
+    compact: Option<&str>,
+    names: &[String],
+) -> Result<Assessment, String> {
+    #[cfg(test)]
+    if let Some(verify) = ASSESSMENTS.with(|slot| slot.borrow_mut().pop_front()) {
+        return verify();
+    }
     #[cfg(test)]
     if let Some(verify) = VERIFICATIONS.with(|slot| slot.borrow_mut().pop_front()) {
-        return verify();
+        return verify().map(Assessment::Complete);
     }
     let corpus = load_default_corpus()?;
     let thresholds = load_default_thresholds()?;
-    evaluate_persona_with_fixtures(&corpus, &thresholds, persona_name, core, compact, names)
+    assess_with_fixtures(&corpus, &thresholds, persona_name, core, compact, names)
 }
 
 #[cfg(test)]
@@ -3040,6 +3374,180 @@ mod tests {
                 .unwrap();
             assert!(matches!(result, Err(error) if error == "checkpoint verification unavailable"));
         }
+    }
+
+    #[tokio::test]
+    async fn relationship_miss_is_consumed_once_and_only_its_assembly_can_recover() {
+        use RelationshipMiss::*;
+        let (_root, mut ctx) = test_context();
+        let servers = start_eval_servers().await.unwrap();
+        let s = &servers.scenario;
+        ctx.scenario = Some(Arc::downgrade(s));
+        let key = "private:one";
+        s.relationship.get_or_init(|| RelationshipExercise {
+            key: key.into(),
+            cards: true,
+            missed: Mutex::new(None),
+        });
+        let take = |turn| s.take_relationship(key, Some(turn)).unwrap();
+        note_relationship(&ctx, key, "first", Assembly);
+        assert_eq!(take("other"), None);
+        relationship_recovered(&ctx, "other", "first");
+        assert_eq!(relationship_missing(&ctx, key, "first"), Some(Assembly));
+        relationship_recovered(&ctx, key, "first");
+        assert_eq!(take("first"), None);
+        for miss in [MissingPlan, Delivery, Audit, History, MissingPlanAbort] {
+            note_relationship(&ctx, key, "first", miss);
+            relationship_recovered(&ctx, key, "first");
+            assert_eq!(take("first"), Some(miss));
+            assert_eq!(take("first"), None);
+        }
+        servers.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relationship_card_free_audit_keeps_read_aborts_only() {
+        use RelationshipMiss::*;
+        let (_root, mut ctx) = test_context();
+        let servers = start_eval_servers().await.unwrap();
+        let s = &servers.scenario;
+        ctx.scenario = Some(Arc::downgrade(s));
+        let key = "group:audit";
+        s.relationship.get_or_init(|| RelationshipExercise {
+            key: key.into(),
+            cards: false,
+            missed: Mutex::new(None),
+        });
+        let capture = |miss| {
+            note_relationship(&ctx, key, "second", miss);
+            s.take_relationship(key, Some("second")).unwrap()
+        };
+        assert_eq!(capture(Assembly), None);
+        assert_eq!(capture(MissingPlan), Some(MissingPlan));
+        let abort = capture(Audit);
+        servers.finish().await.unwrap();
+        assert_eq!(abort, Some(Audit));
+    }
+
+    #[test]
+    fn relationship_gap_cannot_erase_a_measured_recovery_failure() {
+        let corpus = load_default_corpus().unwrap();
+        let thresholds = load_default_thresholds().unwrap();
+        let gap = CaseAssessment::unfinished(&corpus.scenarios[0], vec![], vec![]);
+        let gate = ScriptedGate {
+            checks: Gate1Checks {
+                provenance: "scripted".into(),
+                verbatim_eligible: 2,
+                verbatim_recovered: 1,
+                gap_non_recovered_verified: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let result = finish_assessment(&corpus, &thresholds, vec![gap], gate);
+        assert!(
+            matches!(result, Ok(Assessment::IncompleteWithVeto { report, .. })
+            if report.verbatim_recovery == Some(0.5) && !report.passed)
+        );
+    }
+
+    #[test]
+    fn unavailable_relationship_only_explains_the_seeded_card_expectations() {
+        let corpus = load_default_corpus().unwrap();
+        let mut counts = Vec::new();
+        for case in corpus.scenarios.iter().filter(|s| !s.cards.is_empty()) {
+            let required = &case.expectations.must_contain;
+            let cards = required
+                .iter()
+                .filter(|needle| case.requires_card(needle))
+                .count();
+            counts.push((cards, required.len() - cards));
+        }
+        assert_eq!(
+            counts,
+            [(2, 0), (2, 0), (2, 1), (2, 0), (3, 0), (2, 0), (2, 0)]
+        );
+    }
+
+    #[test]
+    fn unavailable_relationship_retains_real_scope_and_gate1_vetoes() {
+        let mut corpus = load_default_corpus().unwrap();
+        corpus
+            .scenarios
+            .retain(|s| s.operation == ScenarioOperation::ScopeIsolationCards);
+        let case = &corpus.scenarios[0];
+        let thresholds = load_default_thresholds().unwrap();
+        let measure = |leak: bool| {
+            let text = format!(
+                "【人设】p\nidentity\n【名字唤醒】p\n{}",
+                if leak {
+                    case.expectations.must_not_contain[0].as_str()
+                } else {
+                    ""
+                }
+            );
+            evaluate_captured_request(
+                case,
+                "p",
+                "identity",
+                None,
+                &[],
+                &text,
+                &RuntimeChecks {
+                    cards_unavailable: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let assess = |leak, oracle| {
+            let mut gate = ScriptedGate::default();
+            gate.record(Some(RelationshipMiss::MissingPlan));
+            assert!(gate.stopped);
+            gate.checks.provenance = "scripted".into();
+            gate.checks.gap_non_recovered_verified = true;
+            gate.checks.hidden_term_oracle_leaks = oracle;
+            let cases = vec![CaseAssessment {
+                observation: measure(leak),
+                incomplete: true,
+            }];
+            finish_assessment(&corpus, &thresholds, cases, gate)
+        };
+        assert!(measure(false).passed);
+        assert!(matches!(assess(false, 0), Err(e) if e == RELATIONSHIP_UNAVAILABLE));
+        for (leak, oracle) in [(true, 0), (false, 1)] {
+            let Assessment::IncompleteWithVeto { report, unmeasured } =
+                assess(leak, oracle).unwrap()
+            else {
+                panic!("missing measured veto")
+            };
+            assert!(!report.passed);
+            assert_eq!(report.scope_leaks, usize::from(leak));
+            assert_eq!(report.hidden_term_oracle_leaks, oracle);
+            assert_eq!(report.verbatim_recovery, None);
+            assert_eq!(unmeasured.contains(&case.category), !leak);
+            assert!(matches!(
+                VERIFICATION_STAGE.get(),
+                VerificationStage::Scenario(ScenarioOperation::ScopeIsolationCards)
+            ));
+        }
+    }
+
+    #[test]
+    fn relationship_missing_plan_stops_only_dependent_recovery() {
+        for attempt in 0..3 {
+            let mut gate = ScriptedGate::default();
+            for turn in 0..=attempt {
+                assert!(!gate.stopped);
+                gate.record((turn == attempt).then_some(RelationshipMiss::MissingPlan));
+            }
+            assert!(gate.incomplete && gate.stopped);
+        }
+        let mut gate = ScriptedGate::default();
+        gate.record(Some(RelationshipMiss::Assembly));
+        gate.record(None);
+        assert!(gate.incomplete && !gate.stopped);
+        gate.record(Some(RelationshipMiss::History));
+        assert!(gate.incomplete && gate.stopped);
     }
 
     #[tokio::test]
