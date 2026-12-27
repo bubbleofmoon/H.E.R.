@@ -1,0 +1,97 @@
+//! Synchronous test observations. Neither gate errors nor report strings enter the diagnostic.
+use super::GateOutcome;
+use crate::faithfulness::{FaithfulnessReport, VerificationStage, VERIFICATION_STAGE};
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct Observation {
+    gate: &'static str,
+    phase: &'static str,
+    stage: String,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Observation> = RefCell::default();
+}
+
+struct Restore(Observation, VerificationStage);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        CURRENT.replace(std::mem::take(&mut self.0));
+        VERIFICATION_STAGE.set(self.1);
+    }
+}
+
+fn scoped<T>(run: impl FnOnce() -> T) -> (T, Observation) {
+    let _restore = Restore(CURRENT.take(), VERIFICATION_STAGE.get());
+    (run(), CURRENT.take())
+}
+
+pub(crate) fn capture<T>(run: impl FnOnce() -> T) -> (T, String) {
+    let (result, trace) = scoped(run);
+    if trace.gate.is_empty() {
+        return (result, "gate=not-run".into());
+    }
+    let mut detail = format!("gate={}", trace.gate);
+    if matches!(trace.gate, "error" | "faithfulness") {
+        detail.push_str(&format!(" phase={} stage={}", trace.phase, trace.stage));
+    }
+    (result, detail)
+}
+
+pub(super) fn start(phase: &'static str) {
+    VERIFICATION_STAGE.set(VerificationStage::Setup);
+    CURRENT.with_borrow_mut(|trace| {
+        trace.phase = phase;
+        trace.stage.clear();
+    });
+}
+
+pub(super) fn failed_report(report: &FaithfulnessReport, categories_passed: bool) {
+    let failed = report
+        .scenarios
+        .iter()
+        .find(|obs| !obs.passed || !obs.failure_reasons.is_empty());
+    let code = if let Some(obs) = failed {
+        format!("{:?}", obs.category)
+    } else if categories_passed && report.verbatim_recovery.is_some() {
+        "gate1".to_owned()
+    } else {
+        "threshold".to_owned()
+    };
+    CURRENT.with_borrow_mut(|trace| trace.stage = code);
+}
+
+pub(super) fn evaluate(
+    run: impl FnOnce() -> Result<GateOutcome, String>,
+) -> Result<GateOutcome, String> {
+    // The early checker probe and authoritative evaluation each start fresh.
+    let (result, mut trace) = scoped(|| {
+        let result = run();
+        if result.is_err() {
+            CURRENT.with_borrow_mut(|trace| {
+                trace.stage = match VERIFICATION_STAGE.get() {
+                    VerificationStage::Setup => "setup".to_owned(),
+                    VerificationStage::Scenario(op) => format!("{op:?}"),
+                    VerificationStage::Gate1 => "gate1".to_owned(),
+                };
+            });
+        }
+        result
+    });
+    trace.gate = match result.as_ref().map(|out| &out.summary) {
+        Err(_) => "error",
+        Ok(s) if s.passed => "passed",
+        Ok(s) if s.deduplicated_rejection => "dedup",
+        Ok(s) if !s.layer1_failures.is_empty() => "layer1",
+        Ok(s) if !s.leakage_ok => "leakage",
+        Ok(s) if s.faithfulness_passed == Some(false) => "faithfulness",
+        Ok(s) if s.model_l2_passed == Some(false) => "model-l2",
+        Ok(s) if s.delta_gain <= s.delta_hurt => "soft-hurt",
+        Ok(s) if !s.cost_ok => "cost",
+        Ok(_) => "rejected",
+    };
+    CURRENT.replace(trace);
+    result
+}

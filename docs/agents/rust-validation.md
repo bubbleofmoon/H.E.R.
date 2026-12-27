@@ -62,3 +62,9 @@
 ## Crate contracts
 
 Fixtures use `tests/fixtures/`, `../scripts/` fakes (no JS bridge/`memory/`), and `tests/support/mod.rs` (`support::ports::reserve()` -> `into_listener()`, `ports::start_console`, `Reserved::release()`, `ports::hold`/`release_held()`, `ports::OwnedChild`, `FakeGateway`, `RuntimeRoot`, `write_dependencies`, `hide_window`; `support/selftest.rs` via `config_runtime`; never bind-and-drop port 0). `tests/support/console.rs` handles console startup retries (<=3 ports) and drop cleanup. With `parity-clock`, `HER_PARITY_ADVANCE_FILE` advances fixed epochs on rename after witnessing active locks/responses; `rbridge-live` phase ring keeps latest 128 entries for failure dumps. Parallel wait fixtures use distinct conversation keys.
+
+## Preview and evaluation test diagnostics
+
+The intervening Wake preview test reports the requested phase and HTTP status. The phase identifies the scheduled mutation window. Persona approval tests separate an evaluator error from a gate verdict and the outcome of settlement. A rejected proposal can still encounter a stale approval budget.
+
+For paired synthetic fixture tests, debug `parity-clock` builds accept `HER_TEST_PAIRED_TRACE=1` on the child process. The trace uses fixed stderr codes for read stages, admitted alerts and denied sends. Stages describe an arm, since a reader may finish late. Both action sources count toward `qqSends`. Neither implies delivery. Missing or contradictory evidence is shown as `?`. Never paste raw child output, identifiers, paths or preview content into assertion messages.

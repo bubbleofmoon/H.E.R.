@@ -2300,6 +2300,81 @@ mod tests {
             .contains("燕麦奶"));
     }
 
+    struct PreviewHooks;
+
+    impl Drop for PreviewHooks {
+        fn drop(&mut self) {
+            AFTER_PREVIEW_RECALL_HOOK.with(|slot| drop(slot.borrow_mut().take()));
+            crate::memory::AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum PreviewPhase {
+        Initial,
+        AfterSelection,
+        ReaderOpen,
+        FollowUp,
+    }
+
+    impl PreviewPhase {
+        fn code(self) -> &'static str {
+            match self {
+                Self::Initial => "initial",
+                Self::AfterSelection => "after-selection",
+                Self::ReaderOpen => "reader-open",
+                Self::FollowUp => "follow-up",
+            }
+        }
+    }
+
+    fn preview_status(result: &Result<Value, (u16, String)>) -> u16 {
+        result.as_ref().map_or_else(|(status, _)| *status, |_| 200)
+    }
+
+    fn preview_check(
+        result: &Result<Value, (u16, String)>,
+        phase: PreviewPhase,
+        expected: u16,
+        valid: impl FnOnce(&str) -> bool,
+    ) -> Result<(), String> {
+        let matches = match result {
+            Err((status, _)) => expected != 200 && *status == expected,
+            Ok(body) => expected == 200 && body["block"].as_str().is_some_and(valid),
+        };
+        matches
+            .then_some(())
+            .ok_or_else(|| format!("preview phase={} status={}", phase.code(), preview_status(result)))
+    }
+
+    #[test]
+    fn preview_diagnostics_report_only_phase_and_status() {
+        let (_fixture, context) = seeded_preview();
+        let held = PREVIEW_READS.try_acquire_many(2).unwrap();
+        let busy = request_preview(&context);
+        drop(held);
+        let visible = request_preview(&context);
+        let _hooks = PreviewHooks;
+        after_preview(&context, |ctx| {
+            ctx.write_atomic(
+                crate::runtime::RuntimeArea::Config,
+                "model-text-blacklist.json",
+                json!({"strip": ["燕麦奶"]}).to_string().as_bytes(),
+            )
+            .unwrap();
+        });
+        let changed = request_preview(&context);
+        for (result, phase, message) in [
+            (busy, PreviewPhase::ReaderOpen, "preview phase=reader-open status=503"),
+            (visible, PreviewPhase::FollowUp, "preview phase=follow-up status=200"),
+            (changed, PreviewPhase::AfterSelection, "preview phase=after-selection status=409"),
+            (Err((200, "private reason".into())), PreviewPhase::Initial, "preview phase=initial status=200"),
+        ] {
+            let check = preview_check(&result, phase, 200, str::is_empty);
+            assert!(check.as_ref().map_err(String::as_str) == Err(message), "missing safe preview diagnostic");
+        }
+    }
+
     #[test]
     fn preview_rejects_an_item_confirmed_by_an_intervening_wake() {
         for during_open in [false, true] {
@@ -2311,7 +2386,7 @@ mod tests {
         let (_fixture, context) = seeded_preview();
         let wake = crate::prompt::prepare_test_wake(
             &context,
-            &context.load_config().unwrap(),
+            &context.load_config().unwrap_or_else(|_| panic!("preview configuration unavailable")),
             PREVIEW_KEY,
             "preview-session",
             "preview-token",
@@ -2319,32 +2394,33 @@ mod tests {
             "intervening-wake",
             "",
         )
-        .unwrap();
+        .unwrap_or_else(|_| panic!("preview Wake setup failed"));
         assert_eq!(wake.recalled.len(), 1);
-        let before = request_preview(&context).unwrap();
-        assert!(before["block"].as_str().unwrap().contains("燕麦奶"));
+        preview_check(&request_preview(&context), PreviewPhase::Initial, 200, |block| block.contains("燕麦奶"))
+            .unwrap_or_else(|safe| panic!("{safe}"));
         let setup = std::time::Instant::now();
-        let db = crate::harness::store::open_write_connection(&context).unwrap();
-        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let db = crate::harness::store::open_write_connection(&context)
+            .unwrap_or_else(|_| panic!("preview writer unavailable"));
+        db.busy_timeout(std::time::Duration::ZERO)
+            .unwrap_or_else(|_| panic!("preview writer configuration failed"));
         let writer = std::rc::Rc::new(std::cell::RefCell::new(db));
         let commit = std::rc::Rc::clone(&writer);
         eprintln!("preview briefing setup={:?}", setup.elapsed());
         let commit =
             move || crate::prompt::deliver_test_wake_on(&mut commit.borrow_mut(), &wake, 1);
+        let hooks = PreviewHooks;
         if during_open {
             during_preview_open(&context, commit);
         } else {
             after_preview(&context, move |_| commit());
         }
         let result = request_preview(&context);
-        crate::memory::AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
+        drop(hooks);
         drop(writer);
-        let after = request_preview(&context).unwrap();
-        assert_eq!(after["block"], "", "the completed wake now holds this item");
-        assert!(
-            matches!(result, Err((409, _))),
-            "a preview must withhold items delivered while it was in flight"
-        );
+        let phase = if during_open { PreviewPhase::ReaderOpen } else { PreviewPhase::AfterSelection };
+        preview_check(&request_preview(&context), PreviewPhase::FollowUp, 200, str::is_empty)
+            .unwrap_or_else(|safe| panic!("{safe} in-flight phase={} status={}", phase.code(), preview_status(&result)));
+        preview_check(&result, phase, 409, |_| false).unwrap_or_else(|safe| panic!("{safe}"));
     }
 
     #[test]

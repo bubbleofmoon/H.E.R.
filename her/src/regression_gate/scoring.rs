@@ -575,7 +575,10 @@ fn faithfulness_category_passes(
 fn run_faithfulness_categories(
     context: &RuntimeContext,
     ver: &Value,
+    #[cfg(test)] phase: &'static str,
 ) -> Result<FaithfulnessCache, String> {
+    #[cfg(test)]
+    super::diagnostics::start(phase);
     let name = ver["name"].as_str().unwrap_or("");
     let core = ver["core"].as_str().unwrap_or("");
     let compact = ver["compact"]
@@ -586,6 +589,10 @@ fn run_faithfulness_categories(
     let thresholds = crate::faithfulness_eval::load_default_thresholds()?;
     let report = crate::faithfulness::verify_persona_version(context, name, core, compact, &names)?;
     let cats = faithfulness_category_passes(&report, &thresholds);
+    #[cfg(test)]
+    if !report.passed {
+        super::diagnostics::failed_report(&report, cats == (true, true, true, true));
+    }
     Ok((report.passed, cats))
 }
 
@@ -713,6 +720,7 @@ pub(crate) fn evaluate_persona_layer2(
     candidate_version: &Value,
     cached_baseline_faithfulness: Option<FaithfulnessCache>,
     model_l2: &ModelLayer2Check,
+    #[cfg(test)] phase: &'static str,
 ) -> Result<(PersonaLayer2Eval, Option<FaithfulnessCache>), String> {
     let baseline_version = cand.baseline_version;
     let base_combined = format!(
@@ -827,14 +835,22 @@ pub(crate) fn evaluate_persona_layer2(
         let base_faith = match cached_baseline_faithfulness {
             Some(cached) => cached,
             None => {
-                let res = run_faithfulness_categories(context, baseline_version)?;
+                let res = run_faithfulness_categories(
+                    context, baseline_version,
+                    #[cfg(test)]
+                    "baseline",
+                )?;
                 updated_cache = Some(res);
                 res
             }
         };
         let prompt_relevant_changed = matches!(cand.part, "core" | "compact" | "names");
         let (cand_passed, cand_cats) = if prompt_relevant_changed {
-            run_faithfulness_categories(context, candidate_version)?
+            run_faithfulness_categories(
+                context, candidate_version,
+                #[cfg(test)]
+                phase,
+            )?
         } else {
             base_faith
         };

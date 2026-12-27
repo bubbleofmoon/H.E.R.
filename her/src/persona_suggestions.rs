@@ -1509,7 +1509,10 @@ pub(crate) fn submit_from_tool_with_route(
             return Err(error);
         }
     };
-    let item = match automatic::settle(context, &original, &active_ver, gate, authority) {
+    let settled = automatic::settle(context, &original, &active_ver, gate, authority);
+    #[cfg(test)]
+    tests::diagnostics::automatic(&settled);
+    let item = match settled {
         Ok(item) => item,
         Err((409, error)) => {
             // Only a pre-publication conflict can hand back the same proposal.
@@ -1882,9 +1885,9 @@ mod tests {
             }),
             open,
         )
-        .unwrap()["id"]
+        .unwrap_or_else(|_| panic!("persona fixture creation failed"))["id"]
             .clone();
-        crate::persona::approve(ctx, &json!({"id":id,"version":1}), open).unwrap();
+        crate::persona::approve(ctx, &json!({"id":id,"version":1}), open).unwrap_or_else(|_| panic!("persona fixture setup failed"));
         let mut item = json!({
             "personaId":id, "conversation":"group:420042", "baseVersion":1,
             "part":"notes", "proposedText":"喜欢大海、白米饭和夜聊。",
@@ -1895,13 +1898,13 @@ mod tests {
             item["checkerDecision"] = json!({"approved":false,"reason":"rejected in fixture"});
         }
         let item =
-            mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, item)).unwrap();
+            mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, item)).unwrap_or_else(|_| panic!("missing pending proposal"));
         (fix, item)
     }
 
     fn manual_outcomes(ctx: &RuntimeContext) -> Vec<crate::evolution_ledger::LedgerEntry> {
         crate::evolution_ledger::query_entries(ctx, &Default::default())
-            .unwrap()
+            .unwrap_or_else(|_| panic!("ledger query failed"))
             .0
     }
 
@@ -2105,6 +2108,7 @@ mod tests {
     }
 
     mod automatic_recovery;
+    pub(super) mod diagnostics;
     mod undo_recovery;
 
     struct EvalHookGuard;
@@ -2776,35 +2780,38 @@ mod tests {
             other.as_object_mut().unwrap().remove("checkerDecision");
             other["proposedText"] = json!("喜欢大海、白米饭、夜聊和星星。");
             let other =
-                mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, other)).unwrap();
+                mutate_persona_suggestions(ctx, |tx| insert_new_suggestion_tx(tx, other))
+                    .unwrap_or_else(|_| panic!("competing proposal unavailable"));
             let second = std::cell::Cell::new(false);
             let check = || {
                 if second.replace(true) {
-                    let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+                    let db = Connection::open(fix.root.join("data/evolution.db"))
+                        .unwrap_or_else(|_| panic!("ledger unavailable"));
                     db.execute_batch(
                         "CREATE TRIGGER stop_commit BEFORE UPDATE ON persona_suggestions
                          WHEN NEW.status='approved' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
                     )
-                    .unwrap();
-                    assert_eq!(approve(ctx, &other, open).unwrap_err().0, 503);
-                    db.execute_batch("DROP TRIGGER stop_commit").unwrap();
+                    .unwrap_or_else(|_| panic!("ledger trigger unavailable"));
+                    diagnostics::approval(|| approve(ctx, &other, open), 503, "gate=passed");
+                    db.execute_batch("DROP TRIGGER stop_commit")
+                        .unwrap_or_else(|_| panic!("ledger trigger cleanup failed"));
                     crate::persona::approve(ctx, &json!({"id":"p1","version":1}), open)?;
                 }
                 Ok(None)
             };
-            assert_eq!(approve(ctx, &item, &check).unwrap_err().0, 409);
-            assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
-            assert_eq!(
-                find_persona_suggestion(ctx, "ps2").unwrap().unwrap()["status"],
-                "approved"
-            );
+            let expected = if blocked {
+                "gate=model-l2 settlement=stale-budget"
+            } else {
+                "gate=passed settlement=stale-budget"
+            };
+            diagnostics::approval(|| approve(ctx, &item, &check), 409, expected);
+            let suggestion = |id| find_persona_suggestion(ctx, id).ok().flatten().expect("missing proposal");
+            assert!(suggestion("ps1") == item, "stale proposal changed");
+            assert!(suggestion("ps2")["status"] == "approved");
             assert_eq!(manual_outcomes(ctx).len(), 1);
-            let doc = crate::persona::load(ctx).unwrap();
-            assert_eq!(doc["personas"]["p1"]["activeVersion"], 1);
-            assert_eq!(
-                doc["personas"]["p1"]["versions"].as_array().unwrap().len(),
-                2
-            );
+            let doc = crate::persona::load(ctx).unwrap_or_else(|_| panic!("persona unavailable"));
+            assert!(doc["personas"]["p1"]["activeVersion"] == 1);
+            assert!(doc["personas"]["p1"]["versions"].as_array().is_some_and(|v| v.len() == 2));
         }
     }
 
@@ -3748,18 +3755,18 @@ mod tests {
             }),
             open,
         )
-        .unwrap()["id"]
+        .unwrap_or_else(|_| panic!("persona fixture creation failed"))["id"]
             .as_str()
             .unwrap()
             .to_string();
-        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
-        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap_or_else(|_| panic!("persona fixture setup failed"));
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap_or_else(|_| panic!("persona fixture setup failed"));
         update_auto_rules(
             &fix.context,
             &json!({"id": p1, "editMode": "auto", "autoRules": {"parts": ["core", "notes"], "perWeek": 5}}),
             open,
         )
-        .unwrap();
+        .unwrap_or_else(|_| panic!("persona fixture setup failed"));
         std::fs::write(
             fix.root.join("data/social-v2.json"),
             json!({
@@ -3773,7 +3780,7 @@ mod tests {
             })
             .to_string(),
         )
-        .unwrap();
+        .unwrap_or_else(|_| panic!("persona fixture setup failed"));
 
         one_shot::install_test_model(
             &fix.context,
@@ -3823,19 +3830,20 @@ mod tests {
     #[test]
     fn regression_gate_auto_iff_narrowing_and_manual_approve_gate_summary() {
         let (fix, p1, args) = automatic_fixture("gate-auto-manual");
-        let cfg = fix.context.load_config().unwrap();
+        let cfg = fix.context.load_config().unwrap_or_else(|_| panic!("persona fixture unavailable"));
         let open = &crate::persona::open_authority;
-        let auto_res = submit_from_tool(&fix.context, &cfg, "private:8808", &args).unwrap();
-        assert_eq!(auto_res["status"], "applied", "{auto_res}");
-        let page = list(&fix.context, Some(&p1), Some("applied")).unwrap();
-        assert_eq!(page["suggestions"][0]["applicationOrigin"], "narrowed");
-        assert_eq!(page["suggestions"][0]["undoState"], "eligible");
+        let (result, detail) = diagnostics::observe(|| submit_from_tool(&fix.context, &cfg, "private:8808", &args));
+        let auto_res = result.unwrap_or_else(|_| panic!("{detail}"));
+        assert!(auto_res["status"] == "applied", "{detail}");
+        let page = list(&fix.context, Some(&p1), Some("applied")).unwrap_or_else(|_| panic!("persona fixture unavailable"));
+        assert!(page["suggestions"][0]["applicationOrigin"] == "narrowed", "{detail}");
+        assert!(page["suggestions"][0]["undoState"] == "eligible", "{detail}");
 
-        let doc = crate::persona::load(&fix.context).unwrap();
+        let doc = crate::persona::load(&fix.context).unwrap_or_else(|_| panic!("persona fixture unavailable"));
         let active_ver = crate::persona::active_version_record(&doc, &p1).unwrap();
         assert!(
             active_ver["core"].as_str().unwrap_or("").contains("[iff "),
-            "narrowed [iff ...] clause must be persisted in active persona core: {active_ver}"
+            "narrowed [iff ...] clause must be persisted in active persona core"
         );
 
         let (entries, _, _) = crate::evolution_ledger::query_entries(
@@ -3846,20 +3854,20 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap_or_else(|_| panic!("persona fixture unavailable"));
         assert_eq!(entries.len(), 1);
         let gs = entries[0].gate_summary.as_ref().expect("gate_summary");
-        assert_eq!(gs["narrowed"], true, "{gs}");
-        assert_eq!(gs["deltaHurt"], 0, "{gs}");
-        assert!(gs["deltaGain"].as_u64().unwrap_or(0) >= 1, "{gs}");
-        assert!(gs["pinnedCount"].as_u64().unwrap_or(0) >= 1, "{gs}");
+        assert!(gs["narrowed"] == true, "{detail}");
+        assert!(gs["deltaHurt"] == 0, "{detail}");
+        assert!(gs["deltaGain"].as_u64().unwrap_or(0) >= 1, "{detail}");
+        assert!(gs["pinnedCount"].as_u64().unwrap_or(0) >= 1, "{detail}");
 
-        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap_or_else(|_| panic!("persona fixture unavailable"));
         let id = auto_res["id"].as_str().unwrap();
-        let accepted = find_persona_suggestion(&reopened, id).unwrap().unwrap();
-        assert_eq!(accepted["applicationOrigin"], "narrowed");
-        let restored = undo(&reopened, &undo_target(&reopened, id), open).unwrap();
-        assert_eq!(restored["activeVersion"], accepted["previousActiveVersion"]);
+        let accepted = find_persona_suggestion(&reopened, id).unwrap_or_else(|_| panic!("persona fixture unavailable")).unwrap();
+        assert!(accepted["applicationOrigin"] == "narrowed");
+        let restored = undo(&reopened, &undo_target(&reopened, id), open).unwrap_or_else(|_| panic!("persona fixture unavailable"));
+        assert!(restored["activeVersion"] == accepted["previousActiveVersion"]);
 
         // Manual approve also runs Regression Gate and refuses fabricated/contradictory edits
         update_auto_rules(
@@ -3867,7 +3875,7 @@ mod tests {
             &json!({"id": p1, "editMode": "manual"}),
             open,
         )
-        .unwrap();
+        .unwrap_or_else(|_| panic!("persona fixture unavailable"));
         let bad_manual = submit_from_tool(
             &fix.context,
             &cfg,
@@ -3879,10 +3887,10 @@ mod tests {
                 "evidenceMessageIds": ["m-priv-1"]
             }),
         )
-        .unwrap();
+        .unwrap_or_else(|_| panic!("persona fixture unavailable"));
         let bad_id = bad_manual["id"].as_str().unwrap().to_string();
-        let approve_err = approve(&fix.context, &json!({"id": bad_id}), open).unwrap_err();
-        assert_eq!(approve_err.0, 409, "{approve_err:?}");
+        let (denied, detail) = diagnostics::observe(|| approve(&fix.context, &json!({"id": bad_id}), open));
+        assert!(matches!(denied, Err((409, _))) && detail.ends_with("settlement=rejected"), "{detail}");
     }
 
     #[test]

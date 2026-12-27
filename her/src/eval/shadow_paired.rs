@@ -888,6 +888,10 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         _ => replay_id,
     };
 
+    #[cfg(all(debug_assertions, feature = "parity-clock"))]
+    let trace = opts.provenance == "synthetic"
+        && synthetic_model.is_some()
+        && std::env::var("HER_TEST_PAIRED_TRACE").as_deref() == Ok("1");
     let base_run = run_arm(ArmSpec {
         runtime_root: &frozen_source.path,
         selected_turns: &selected_turns,
@@ -898,6 +902,8 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         model_resources: None,
         recall_config: her_memory::RecallConfig::default(),
         capture_spot_checks: spot_check_path.is_some(),
+        #[cfg(all(debug_assertions, feature = "parity-clock"))]
+        trace,
     })?;
 
     let cand_rc = her_memory::RecallConfig {
@@ -917,6 +923,8 @@ pub fn run_paired_shadow(opts: &PairedShadowOptions) -> Result<Gate3PairedReport
         model_resources: cand_resources,
         recall_config: cand_rc,
         capture_spot_checks: spot_check_path.is_some(),
+        #[cfg(all(debug_assertions, feature = "parity-clock"))]
+        trace,
     })?;
 
     let baseline = summarize_arm("baseline", "sparse-only", &base_run, &gold_entries)?;

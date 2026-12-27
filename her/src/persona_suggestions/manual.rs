@@ -289,6 +289,8 @@ pub(super) fn require_current(
     if gate.cost_budget_tokens
         != crate::regression_gate::scoring::annealed_cost_budget(rounds, gain)
     {
+        #[cfg(test)]
+        super::tests::diagnostics::settlement("stale-budget");
         return Err(fail(409, "persona approval history changed concurrently"));
     }
     Ok(())
@@ -460,6 +462,8 @@ pub(super) fn settle(
                 require_current(tx, original, &gate.summary)?;
                 finalize(tx, &item, None, ledger, i64::MAX)
             })?;
+            #[cfg(test)]
+            super::tests::diagnostics::settlement("rejected");
             return Err(fail(409, reason));
         }
         publish(writer, &mut store, original, item, ledger, &gate.summary)
