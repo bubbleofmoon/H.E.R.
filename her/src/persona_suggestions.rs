@@ -1727,7 +1727,10 @@ pub(crate) fn approve(
             },
         ),
     )
-    .map_err(|e| fail(500, &e))?;
+    .or_else(|error| {
+        manual::check_pending(context, &suggestion, &active_ver, authority)?;
+        Err(fail(500, &error))
+    })?;
 
     manual::settle(context, &suggestion, &active_ver, gate, authority)
 }

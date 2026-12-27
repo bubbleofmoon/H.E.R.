@@ -124,7 +124,7 @@ fn scored(control: Control) -> Result<FaithfulnessReport, String> {
 fn missing_budget_checkpoint_does_not_reject_a_manual_proposal() {
     let (fix, item) = pending_manual("manual-busy", false);
     let before = crate::persona::load(&fix.context).unwrap();
-    BUSY_CHECKPOINT.set(Some(ScenarioOperation::BudgetCompaction));
+    let _busy = occupy_checkpoint(ScenarioOperation::BudgetCompaction);
     let (result, detail) =
         observe(|| approve(&fix.context, &item, &crate::persona::open_authority));
     let reopened = RuntimeContext::from_root(&fix.root).unwrap();
@@ -132,7 +132,11 @@ fn missing_budget_checkpoint_does_not_reject_a_manual_proposal() {
         find_persona_suggestion(&reopened, "ps1").unwrap().as_ref() == Some(&item),
         "unmeasured checkpoint changed the pending proposal: {detail}"
     );
-    assert!(matches!(result, Err((500, _))));
+    let Err((status, message)) = result else {
+        panic!("missing checkpoint returned success");
+    };
+    assert_eq!(status, 500);
+    assert_safe_checkpoint_error(&message);
     assert_eq!(detail, "gate=error phase=baseline stage=BudgetCompaction");
     assert!(crate::persona::load(&reopened).unwrap() == before);
     assert!(manual_outcomes(&reopened).is_empty());
@@ -143,7 +147,7 @@ fn missing_idle_checkpoint_cannot_make_an_automatic_edit_look_better() {
     let (fix, _, args) = automatic_fixture("auto-busy");
     let before = crate::persona::load(&fix.context).unwrap();
     let cfg = fix.context.load_config().unwrap();
-    BUSY_CHECKPOINT.set(Some(ScenarioOperation::IdleRotation));
+    let _busy = occupy_checkpoint(ScenarioOperation::IdleRotation);
     let (result, detail) = observe(|| submit_from_tool(&fix.context, &cfg, "private:8808", &args));
     let reopened = RuntimeContext::from_root(&fix.root).unwrap();
     let row = find_persona_suggestion(&reopened, "ps1").unwrap().unwrap();
@@ -151,10 +155,20 @@ fn missing_idle_checkpoint_cannot_make_an_automatic_edit_look_better() {
         row["status"] == "pending" && row["queueReason"] == "interrupted-evaluation",
         "unmeasured baseline settled an automatic edit: {detail}"
     );
-    assert!(result.is_err() && row.get("applicationId").is_none());
+    assert!(row.get("applicationId").is_none());
+    let Err(message) = result else {
+        panic!("missing baseline returned success");
+    };
+    assert_safe_checkpoint_error(&message);
     assert_eq!(detail, "gate=error phase=baseline stage=IdleRotation");
     assert!(crate::persona::load(&reopened).unwrap() == before);
     assert!(manual_outcomes(&reopened).is_empty());
+}
+
+fn assert_safe_checkpoint_error(message: &str) {
+    assert!(message == "checkpoint verification unavailable");
+    assert!(crate::model_text_policy::denied_terms(message).is_empty());
+    assert!(crate::model_text_policy::denied_provider_terms(message).is_empty());
 }
 
 #[test]

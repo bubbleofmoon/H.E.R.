@@ -514,6 +514,108 @@ fn automatic_recovery_browser_contention_does_not_hold_social_gate() {
 }
 
 #[test]
+fn competing_owner_decision_with_unavailable_checkpoint() {
+    let (fix, item) = pending_manual("owner-won", false);
+    let before = persona::load(&fix.context).unwrap();
+    let _busy = crate::faithfulness::occupy_checkpoint(
+        crate::faithfulness::ScenarioOperation::IdleRotation,
+    );
+    let ((result, owner), detail) = diagnostics::observe(|| {
+        pause_evaluation_for(&fix.context, &item, &open_authority, || {
+            reject(
+                &fix.context,
+                &json!({"id":item["id"],"reason":"owner decided"}),
+                &open_authority,
+            )
+        })
+    });
+    assert!(owner.is_ok());
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    let row = find_persona_suggestion(&reopened, "ps1").unwrap().unwrap();
+    assert!(row["status"] == "rejected" && row["resolvedBy"] == "owner");
+    assert!(persona::load(&reopened).unwrap() == before && manual_outcomes(&reopened).len() == 1);
+    let code = result.err().map_or(200, |e| e.0);
+    assert!(
+        code == 409 && detail == "gate=error phase=baseline stage=IdleRotation",
+        "owner won but response={code} {detail}"
+    );
+}
+
+#[test]
+fn browser_logout_with_unavailable_checkpoint() {
+    browser_error_precedence(true, false, 401);
+}
+
+#[test]
+fn revoked_browser_and_unreadable_store_with_unavailable_checkpoint() {
+    browser_error_precedence(true, true, 401);
+}
+
+#[test]
+fn authorized_browser_and_unreadable_store_with_unavailable_checkpoint() {
+    browser_error_precedence(false, true, 503);
+}
+
+fn browser_error_precedence(logout: bool, damaged: bool, expected: u16) {
+    let (fix, item) = pending_manual("owner-logout", false);
+    let mut browser = fix.context.clone();
+    browser_recovery_context(&mut browser);
+    let before = persona::load(&fix.context).unwrap();
+    let proof = browser.console_authority.clone();
+    let path = fix.root.clone();
+    let db = Connection::open(path.join("data/evolution.db")).unwrap();
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    let _guard = EvalHookGuard;
+    crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            if logout {
+                let ctx = RuntimeContext::from_root(&path).unwrap();
+                assert!(crate::console_auth::auth_logout(&ctx, proof.as_ref())
+                    .unwrap()
+                    .is_some());
+            }
+            if damaged {
+                let conn = Connection::open(path.join("data/evolution.db")).unwrap();
+                conn.pragma_update(None, "user_version", version + 1)
+                    .unwrap();
+            }
+            None
+        }));
+    });
+    let _busy = crate::faithfulness::occupy_checkpoint(
+        crate::faithfulness::ScenarioOperation::BudgetCompaction,
+    );
+    let (code, detail) = diagnostics::observe(|| {
+        crate::console_persona::route(
+            crate::console_front::AdminCaller::new(&browser),
+            "POST",
+            "/api/personas/suggestions/approve",
+            &Default::default(),
+            &item.to_string(),
+        )
+        .0
+    });
+    if damaged {
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            version + 1
+        );
+        db.pragma_update(None, "user_version", version).unwrap();
+    }
+    drop(db);
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    assert!(find_persona_suggestion(&reopened, "ps1").unwrap().as_ref() == Some(&item));
+    assert!(persona::load(&reopened).unwrap() == before && manual_outcomes(&reopened).is_empty());
+    assert!(
+        code == expected && detail == "gate=error phase=baseline stage=BudgetCompaction",
+        "expected={expected} response={code} {detail}"
+    );
+}
+
+#[test]
 fn automatic_recovery_logout_rejects_stale_browser_session_without_modifying_suggestion() {
     let (fix, item, _) = setup("browser-logout");
     let mut ctx = fix.context.clone();

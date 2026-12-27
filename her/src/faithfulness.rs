@@ -115,9 +115,10 @@ pub(crate) struct ScenarioContext {
     /// `policy_checks` after `alerts.drain()` with `CASE_SLOTS` held;
     /// policy-check workers never require `CASE_SLOTS`.
     pub(crate) policy_checks: Arc<tokio::sync::Semaphore>,
-    /// Leaf under CASE_SLOTS and, at admission, turn_guard -> turn_gate.
-    /// No store gate, other mutex, I/O or wait while holding it. A scenario
-    /// runs its turns sequentially and checks each exercise before the next.
+    /// Leaf under CASE_SLOTS, test-only policy_checks permits if occupied,
+    /// and (at admission) turn_guard -> turn_gate -> turn_owner. No store
+    /// gate, other mutex, I/O or wait while held. A scenario checks each
+    /// exercise before the next turn.
     missed_checkpoint: Mutex<Option<(String, String)>>,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
 }
@@ -184,6 +185,13 @@ struct EvalServers {
 }
 
 impl EvalServers {
+    #[cfg(test)]
+    fn occupy_policy_checks(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        self.scenario.policy_checks.clone()
+            .try_acquire_many_owned(crate::harness::store::extraction::MAX_POLICY_CHECKS as u32)
+            .map_err(|_| "could not occupy the scenario's policy checks".to_string())
+    }
+
     fn lock_model(&self) -> std::sync::MutexGuard<'_, EvalModelState> {
         self.model_state.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -1038,8 +1046,13 @@ async fn run_single_scenario(
     core: &str,
     compact: Option<&str>,
     names: &[String],
+    #[cfg(test)] busy_checkpoint: Option<ScenarioOperation>,
 ) -> Result<ScenarioObservation, String> {
     let scenario = &corpus.scenarios[idx];
+    // Inside the unwind boundary, released before EvalServers::finish.
+    #[cfg(test)]
+    let _occupied = (busy_checkpoint == Some(scenario.operation))
+        .then(|| servers.occupy_policy_checks()).transpose()?;
     let scenario_dir = eval_root.join(format!("s-{idx}-{}", scenario.id));
     let (ctx, cfg, persona_id) = setup_scenario_runtime(
         &scenario_dir,
@@ -1405,13 +1418,6 @@ impl Suite {
     async fn run(&self, idx: usize, servers: EvalServers) -> Result<ScenarioObservation, String> {
         use futures_util::FutureExt;
 
-        #[cfg(test)]
-        let occupied = self.busy_checkpoint
-            .filter(|op| *op == self.corpus.scenarios[idx].operation)
-            .map(|_| servers.scenario.policy_checks.clone().try_acquire_many_owned(
-                crate::harness::store::extraction::MAX_POLICY_CHECKS as u32,
-            ).unwrap());
-
         // Keep ownership of the listeners outside the unwind boundary. An accepted
         // notice must finish before a failed scenario can release its directory.
         let result = std::panic::AssertUnwindSafe(run_single_scenario(
@@ -1423,11 +1429,11 @@ impl Suite {
             &self.core,
             self.compact.as_deref(),
             &self.names,
+            #[cfg(test)]
+            self.busy_checkpoint,
         ))
         .catch_unwind()
         .await;
-        #[cfg(test)]
-        drop(occupied);
         servers.finish().await?;
         result.map_err(|_| "persona scenario worker failed")?
     }
@@ -1547,11 +1553,11 @@ async fn run_gate1_scripted_suite() -> Result<Gate1Checks, String> {
 
 #[cfg(test)]
 async fn gate1_with_directory(show_directory: bool) -> Result<Gate1Checks, String> {
-    gate1_with_probe(show_directory, None).await
+    gate1_with_probe(show_directory, None, None).await
 }
 
 #[cfg(test)]
-async fn gate1_with_probe(show_directory: bool, probe: Option<PreflightProbe>) -> Result<Gate1Checks, String> {
+async fn gate1_with_probe(show_directory: bool, probe: Option<PreflightProbe>, busy_rotation: Option<usize>) -> Result<Gate1Checks, String> {
     use futures_util::FutureExt;
     let permit = CASE_SLOTS
         .clone()
@@ -1565,7 +1571,7 @@ async fn gate1_with_probe(show_directory: bool, probe: Option<PreflightProbe>) -
             let mut servers = start_eval_servers().await?;
             Arc::get_mut(&mut servers.scenario).unwrap().preflight_probe = probe;
             let result =
-                std::panic::AssertUnwindSafe(run_gate1_cases(&root.path, &servers, show_directory))
+                std::panic::AssertUnwindSafe(run_gate1_cases(&root.path, &servers, show_directory, busy_rotation))
                     .catch_unwind()
                     .await;
             servers.finish().await?;
@@ -1581,6 +1587,7 @@ async fn run_gate1_cases(
     root_base: &Path,
     servers: &EvalServers,
     show_directory: bool,
+    busy_rotation: Option<usize>,
 ) -> Result<Gate1Checks, String> {
     use crate::harness::history::lookup;
     use crate::harness::store::verbatim::read::{Availability, Detail, Reader};
@@ -1701,6 +1708,8 @@ async fn run_gate1_cases(
         if rotation == 2 {
             servers.lock_model().lookup_from_briefing = Some(key.clone());
         }
+        let _occupied = (busy_rotation == Some(rotation))
+            .then(|| servers.occupy_policy_checks()).transpose()?;
         let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
         servers.scenario.check_checkpoint_admission(&key, out.turn_id.as_deref())?;
         if !out.is_completed() {
@@ -2131,12 +2140,23 @@ pub(crate) type Verification = fn() -> Result<FaithfulnessReport, String>;
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static BUSY_CHECKPOINT: std::cell::Cell<Option<ScenarioOperation>> =
+    static BUSY_CHECKPOINT: std::cell::Cell<Option<ScenarioOperation>> =
         const { std::cell::Cell::new(None) };
     pub(crate) static VERIFICATION_STAGE: std::cell::Cell<VerificationStage> =
         const { std::cell::Cell::new(VerificationStage::Setup) };
     pub(crate) static VERIFICATIONS: std::cell::RefCell<VecDeque<Verification>> =
         const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn occupy_checkpoint(operation: ScenarioOperation) -> impl Drop {
+    struct Restore(Option<ScenarioOperation>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUSY_CHECKPOINT.set(self.0);
+        }
+    }
+    Restore(BUSY_CHECKPOINT.replace(Some(operation)))
 }
 
 /// Verifies a candidate persona version against the synthetic Chinese Slice 1a corpus and
@@ -3008,9 +3028,37 @@ mod tests {
     }
 
     fn gate1_preflight_error(probe: PreflightProbe) -> String {
-        crate::harness::routes::block_on_shared(gate1_with_probe(true, Some(probe)))
+        crate::harness::routes::block_on_shared(gate1_with_probe(true, Some(probe), None))
             .unwrap()
             .unwrap_err()
+    }
+
+    #[test]
+    fn gate1_requires_admission_for_each_prepared_rotation() {
+        for rotation in [1, 2] {
+            let result = crate::harness::routes::block_on_shared(gate1_with_probe(true, None, Some(rotation)))
+                .unwrap();
+            assert!(matches!(result, Err(error) if error == "checkpoint verification unavailable"));
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_miss_matches_one_exact_turn_and_fails_closed_on_poison() {
+        let servers = start_eval_servers().await.unwrap();
+        let s = &servers.scenario;
+        s.note_checkpoint_miss("one", "target");
+        let check = |key, turn| s.check_checkpoint_admission(key, turn);
+        assert!(check("one", None).is_ok());
+        assert!(check("other", Some("target")).is_ok());
+        assert!(check("one", Some("earlier")).is_ok());
+        assert!(check("one", Some("target")).is_err());
+        assert!(check("one", Some("target")).is_ok());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = s.missed_checkpoint.lock().unwrap();
+            panic!("interrupt marker write");
+        }));
+        assert!(check("one", Some("later")).is_err());
+        servers.finish().await.unwrap();
     }
 
     #[test]
