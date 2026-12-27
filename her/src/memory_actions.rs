@@ -665,7 +665,13 @@ std::thread_local! {
     pub(crate) static AFTER_SCOPED_LEARNING_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 
-    static BEFORE_PREVIEW_PUBLICATION: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+    static BEFORE_PREVIEW_READER: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> =
+        const { std::cell::Cell::new(None) };
+    static AFTER_PREVIEW_READER: std::cell::Cell<Option<Box<dyn FnOnce(std::time::Instant)>>> =
+        const { std::cell::Cell::new(None) };
+    static BEFORE_PREVIEW_PUBLICATION: std::cell::Cell<Option<Box<dyn FnOnce(
+        std::time::Instant, &Result<crate::briefing::PreviewRecallResult, (u16, String)>,
+    )>>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -878,7 +884,7 @@ fn handle_preview(
 
     #[cfg(test)]
     if let Some(before_publication) = BEFORE_PREVIEW_PUBLICATION.take() {
-        before_publication();
+        before_publication(deadline, &preview);
     }
     let (current, restore) = read_conversation(&view, deadline)?;
     if current != conv {
@@ -890,9 +896,17 @@ fn handle_preview(
     // Resolve sidecar and reader contention before the final settings and plan
     // checks. Release the reader's restore lease before any settings wait.
     let credentials = if preview.memory_incarnation.is_some() && database_exists()? {
+        #[cfg(test)]
+        if let Some(before_open) = BEFORE_PREVIEW_READER.take() {
+            before_open(deadline);
+        }
         let ready = crate::memory::open_read_only_for_wake(context, &view, deadline)
             .map_err(|_| (503, "无法只读核验记忆库，请重试".to_string()))?;
         drop(ready);
+        #[cfg(test)]
+        if let Some(after_close) = AFTER_PREVIEW_READER.take() {
+            after_close(deadline);
+        }
         Some(
             crate::harness::store::verbatim::Credentials::load_within(context, deadline, None)
                 .map_err(|_| (503, "无法核验记忆预览凭据，请重试".to_string()))?,
@@ -2304,6 +2318,9 @@ mod tests {
 
     impl Drop for PreviewHooks {
         fn drop(&mut self) {
+            drop(BEFORE_PREVIEW_PUBLICATION.take());
+            drop(BEFORE_PREVIEW_READER.take());
+            drop(AFTER_PREVIEW_READER.take());
             AFTER_PREVIEW_RECALL_HOOK.with(|slot| drop(slot.borrow_mut().take()));
             crate::memory::AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
         }
@@ -2383,10 +2400,9 @@ mod tests {
         }
     }
 
-    fn verify_intervening_wake(during_open: bool) {
-        let (_fixture, context) = seeded_preview();
+    fn prepared_intervening_wake(context: &RuntimeContext) -> (crate::prompt::TestWake, rusqlite::Connection) {
         let wake = crate::prompt::prepare_test_wake(
-            &context,
+            context,
             &context.load_config().unwrap_or_else(|_| panic!("preview configuration unavailable")),
             PREVIEW_KEY,
             "preview-session",
@@ -2397,31 +2413,137 @@ mod tests {
         )
         .unwrap_or_else(|_| panic!("preview Wake setup failed"));
         assert_eq!(wake.recalled.len(), 1);
-        preview_check(&request_preview(&context), PreviewPhase::Initial, 200, |block| block.contains("燕麦奶"))
+        preview_check(&request_preview(context), PreviewPhase::Initial, 200, |block| block.contains("燕麦奶"))
             .unwrap_or_else(|safe| panic!("{safe}"));
         let setup = std::time::Instant::now();
-        let db = crate::harness::store::open_write_connection(&context)
+        let db = crate::harness::store::open_write_connection(context)
             .unwrap_or_else(|_| panic!("preview writer unavailable"));
         db.busy_timeout(std::time::Duration::ZERO)
             .unwrap_or_else(|_| panic!("preview writer configuration failed"));
-        let writer = std::rc::Rc::new(std::cell::RefCell::new(db));
-        let commit = std::rc::Rc::clone(&writer);
         eprintln!("preview briefing setup={:?}", setup.elapsed());
-        let commit =
-            move || crate::prompt::deliver_test_wake_on(&mut commit.borrow_mut(), &wake, 1);
+        (wake, db)
+    }
+
+    fn require_selected_wake<'a>(
+        wake: &crate::prompt::TestWake,
+        result: &'a Result<crate::briefing::PreviewRecallResult, (u16, String)>,
+    ) -> &'a crate::briefing::PreviewRecallResult {
+        let selected = result.as_ref().unwrap_or_else(|(status, _)| {
+            panic!("preview selection unavailable, status={status}")
+        });
+        assert!(
+            selected.ok && selected.recalled == wake.recalled
+                && matches!(selected.selected.as_slice(), [row] if row.id == wake.recalled[0])
+                && selected.memory_incarnation.as_deref().is_some_and(|tag| !tag.is_empty())
+                && selected.memory_incarnation == wake.memory_incarnation
+                && selected.block == wake.recall_block && selected.block.contains("燕麦奶"),
+            "wrong or unverified selection before intervening Wake"
+        );
+        selected
+    }
+
+    #[test]
+    fn preview_publication_expires_after_confirming_the_selected_wake() {
+        use std::time::Instant;
+
+        let (_fixture, context) = seeded_preview();
+        let (wake, mut db) = prepared_intervening_wake(&context);
+        let ctx = context.clone();
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let witness = ran.clone();
         let hooks = PreviewHooks;
-        if during_open {
-            during_preview_open(&context, commit);
-        } else {
-            after_preview(&context, move |_| commit());
-        }
+        BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move |deadline, result| {
+            let selected = require_selected_wake(&wake, result);
+            let id = wake.recalled[0];
+            crate::prompt::deliver_test_wake_on(&mut db, &wake, 1);
+            assert!(Instant::now() < deadline, "delivery missed the verification deadline");
+            drop(db);
+            let (record, mut plan, _) = crate::briefing::preview_plan_within(
+                &ctx, PREVIEW_KEY, "preview-token", deadline,
+            ).unwrap_or_else(|_| panic!("cannot verify intervening delivery"));
+            crate::briefing_delivery::filter_held_for_incarnation(
+                &record, &mut plan.held, selected.memory_incarnation.as_deref(),
+            );
+            assert!(plan.held == [id] && plan.generation == selected.generation,
+                "committed Wake must hold the selected item");
+            assert!(Instant::now() < deadline, "fixture missed pre-expiry confirmation");
+            // The writer is closed, the plan read has returned, and no lease is held.
+            while Instant::now() < deadline {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            witness.set(true);
+        })));
         let result = request_preview(&context);
         drop(hooks);
-        drop(writer);
+        assert!(ran.get(), "preview did not reach publication");
+        assert!(matches!(&result, Err((503, reason)) if reason == "记忆预览超时，请重试"),
+            "expected publication timeout with no payload, status={}", preview_status(&result));
+        preview_check(&request_preview(&context), PreviewPhase::FollowUp, 200, str::is_empty)
+            .unwrap_or_else(|safe| panic!("{safe}"));
+    }
+
+    fn verify_intervening_wake(during_open: bool) {
+        use std::{sync::{mpsc, Arc}, time::Instant};
+
+        let (_fixture, context) = seeded_preview();
+        let (wake, mut db) = prepared_intervening_wake(&context);
+        let wake = Arc::new(wake);
+        let completed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let confirmed = completed.clone();
+        let result = std::thread::scope(|scope| {
+            // Drop any unconsumed signal before joining the worker, including on unwind.
+            let hooks = PreviewHooks;
+            let (ready, waiting) = mpsc::sync_channel(0);
+            let (signal, start) = mpsc::sync_channel(1);
+            let (sent, committed) = mpsc::channel();
+            let writer = &mut db;
+            let delivery = wake.clone();
+            scope.spawn(move || {
+                ready.send(()).unwrap();
+                if start.recv().is_ok() {
+                    crate::prompt::deliver_test_wake_on(writer, &delivery, 1);
+                    // The caller may have failed before reaching its observation point.
+                    let _ = sent.send(Instant::now());
+                }
+            });
+            waiting.recv().unwrap();
+            BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move |_, selection| {
+                require_selected_wake(&wake, selection);
+                if !during_open {
+                    signal.try_send(()).unwrap();
+                    return;
+                }
+                let mut trigger = Some(signal);
+                crate::memory::AFTER_WAKE_OPEN.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |_, error| {
+                        if error.is_some() {
+                            return;
+                        }
+                        if let Some(tx) = trigger.take() {
+                            tx.try_send(()).unwrap();
+                        }
+                    }));
+                });
+            })));
+            // The successful open hook owns a reader and restore lease. Neither
+            // acknowledgement point holds either, or a social or credential gate.
+            let barrier = if during_open { &AFTER_PREVIEW_READER } else { &BEFORE_PREVIEW_READER };
+            barrier.set(Some(Box::new(move |deadline| {
+                confirmed.set(committed.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_ok_and(|at| at < deadline));
+            })));
+            let result = request_preview(&context);
+            drop(hooks);
+            result
+        });
+        drop(db);
         let phase = if during_open { PreviewPhase::ReaderOpen } else { PreviewPhase::AfterSelection };
         preview_check(&request_preview(&context), PreviewPhase::FollowUp, 200, str::is_empty)
             .unwrap_or_else(|safe| panic!("{safe} in-flight phase={} status={}", phase.code(), preview_status(&result)));
         preview_check(&result, phase, 409, |_| false).unwrap_or_else(|safe| panic!("{safe}"));
+        assert!(completed.get() && matches!(&result, Err((409, reason))
+            if reason == "预览期间会话简报已更新，请重试"),
+            "expected confirmed delivery before plan rejection, phase={}", phase.code());
     }
 
     #[test]
@@ -2594,7 +2716,7 @@ mod tests {
             let target = crate::memory::db_path_for_runtime(&context).unwrap();
             let destination = target.clone();
             let ctx = context.clone();
-            BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move || {
+            BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move |_, _| {
                 let _credential = crate::console_auth::credential_mutation_gate(&ctx).unwrap();
                 let _restore = ctx
                     .open_locked_file(
@@ -2639,7 +2761,7 @@ mod tests {
         for change_policy in [false, true] {
             let (_fixture, context) = seeded_preview();
             let ctx = context.clone();
-            BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move || {
+            BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move |_, _| {
                 let social = crate::conversation_state::try_acquire(&ctx).unwrap();
                 crate::conversation_state::on_gate_contention(move || {
                     if change_policy {

@@ -405,6 +405,51 @@ pub(super) fn publish_decision(
     Ok(claim.decision)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAILED_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The caller has checked and released authority. Opening may wait, so
+/// check again before disclosing an error. Success is guarded at use.
+pub(super) fn open_after_check(
+    context: &RuntimeContext,
+    authority: Authority<'_>,
+) -> Result<ManualDecisions, Failure> {
+    let store = ManualDecisions::open(context);
+    if store.is_err() {
+        #[cfg(test)]
+        if let Some(hook) = FAILED_OPEN.take() {
+            hook();
+        }
+        drop(authority()?);
+    }
+    store
+}
+
+/// An evaluator error is relevant only to the unchanged pending decision.
+/// Never finish another caller's interrupted publication while reporting it.
+pub(super) fn check_pending(
+    context: &RuntimeContext,
+    original: &Value,
+    base: &Value,
+    authority: Authority<'_>,
+) -> Result<(), Failure> {
+    drop(authority()?);
+    if original["status"] != "pending" {
+        return Err(retry());
+    }
+    let id = original["personaId"].as_str().ok_or_else(retry)?;
+    let mut store = open_after_check(context, authority)?;
+    persona::with_library_writer(context, authority, |writer| {
+        if persona::active_version_record(&writer.doc, id).as_ref() != Some(base) {
+            return Err(fail(409, "persona active version changed concurrently"));
+        }
+        store.inspect(|tx| require_exact(tx, original))
+    })
+}
+
 pub(super) fn settle(
     context: &RuntimeContext,
     original: &Value,

@@ -2288,6 +2288,18 @@ impl ManualDecisions {
         has_publication(&self.0).map_err(|e| db_err(503, STORAGE_ERROR, e))
     }
 
+    /// Read the current decision without reserving a writer or committing.
+    pub(crate) fn inspect(
+        &mut self,
+        check: impl FnOnce(&Transaction<'_>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
+        check(&tx)
+    }
+
     pub(crate) fn commit<T>(
         &mut self,
         change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,

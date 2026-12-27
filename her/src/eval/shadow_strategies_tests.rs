@@ -11,12 +11,22 @@ pub(super) struct Probe {
     previous: Vec<Value>,
     seq: i64,
     sink: mpsc::Sender<Vec<String>>,
+    expire_sparse_on: Option<i64>,
 }
 
 impl Probe {
-    pub(super) fn resume(&self, recent: &mut Vec<Value>) -> i64 {
-        recent.clone_from(&self.previous);
-        self.seq
+    pub(super) fn resume(&self, recent: &mut Vec<Value>, seq: i64, ctx: &RuntimeContext) -> i64 {
+        if seq == 1 {
+            recent.clone_from(&self.previous);
+        }
+        if self.expire_sparse_on == Some(seq) {
+            ctx.shadow
+                .as_ref()
+                .unwrap()
+                .expire_sparse
+                .store(true, Ordering::Relaxed);
+        }
+        self.seq + seq - 1
     }
 
     pub(super) fn observe(&self, requests: &[ShadowRequest]) {
@@ -180,6 +190,7 @@ fn sample(plan: &Value, story: &Value, lang: &str, horizon: i64, phase: &str, ar
         previous,
         seq: horizon,
         sink,
+        expire_sparse_on: None,
     };
     let run = with_arm_root(|root| {
         run_arm_in_root(
@@ -244,6 +255,128 @@ fn plan() -> Value {
     assert_eq!(plan["hybrid"]["min_gap"], paired::FROZEN_DENSE_ONLY_MIN_GAP);
     assert_eq!(plan["request_budget"], 128_000);
     plan
+}
+
+fn check_owner_relationship(mode: ArmMode, expire_sparse_on: Option<i64>) {
+    const OWNER: &str = "private:8808";
+    let cfg = prepare_disposable_config(&json!({"ownerQQ":8808,"allow":{"private":[8808]}}));
+    let source = crate::runtime::tests::runtime_fixture(
+        std::env::temp_dir().join(crate::turn_ledger::mint_id("her-owner-replay-")),
+        &cfg,
+        &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+    );
+    let ctx = RuntimeContext::from_root(&source.0).unwrap();
+    let now = crate::prompt::now_ms();
+    let store = crate::memory::open_store(&ctx, &cfg).unwrap();
+    let fact = evidence(store.conn(), false, "meteorite", "obsidian", now);
+    store
+        .correct_card_line("8808", OWNER, None, "orchard marker", Some("owner:console"))
+        .unwrap();
+    store
+        .for_reader(OWNER)
+        .write_dated_event(&crate::memory::NewDatedEvent {
+            occurred_at: "2026-01-01",
+            saved_at: Some(1),
+            participants: &[],
+            summary: "river marker",
+            sources: &[],
+            provenance: "inference",
+            source_kind: "live_note",
+        })
+        .unwrap();
+    drop(store);
+
+    // First Wake, same-generation delta, then a fresh read of the same cue.
+    let turns: Vec<_> = (1..=3)
+        .map(|n| HistoryTurn {
+            line_idx: n,
+            mid: Some(format!("owner-{n}")),
+            conv: OWNER.to_owned(),
+            is_private: true,
+            sender_id: "8808".into(),
+            sender_name: "Sam".into(),
+            time_ms: now + n as i64,
+            plain: "meteorite".into(),
+        })
+        .collect();
+    let (sink, received) = mpsc::channel();
+    let probe = Probe {
+        previous: Vec::new(),
+        seq: 1,
+        sink,
+        expire_sparse_on,
+    };
+    let run = with_arm_root(|root| {
+        run_arm_in_root(
+            ArmSpec {
+                runtime_root: &source.0,
+                selected_turns: &turns,
+                disposable_cfg: &cfg,
+                persona_doc: &load_persona_doc(None)?,
+                mode,
+                synthetic_model: (mode == ArmMode::Candidate)
+                    .then(|| vectors(["meteorite".into(), "stone".into()])),
+                model_resources: None,
+                recall_config: RecallConfig::default(),
+                capture_spot_checks: false,
+                #[cfg(all(debug_assertions, feature = "parity-clock"))]
+                trace: true,
+            },
+            root,
+            Some(probe),
+        )
+    })
+    .unwrap();
+    assert_eq!(run.turns.len(), turns.len());
+    assert_eq!(run.in_process_model_requests, turns.len());
+    let first_delivery = usize::from(expire_sparse_on == Some(1));
+    for (i, row) in run.turns.iter().enumerate() {
+        let requests = received.recv().unwrap();
+        assert!(!row.deferred && row.gap.is_none() && requests.len() == 1);
+        assert!(row.wake_elapsed_ns.is_some_and(|elapsed| elapsed > 0));
+        assert!(row.extra_wake_latencies.is_empty() && !row.wake_deadline_exceeded);
+        if Some(i as i64 + 1) == expire_sparse_on {
+            assert_eq!(row.recall_path, Some(her_memory::RecallPath::SparseTimeout));
+            assert_eq!(row.material_tokens, [0]);
+        } else {
+            assert!(!matches!(
+                row.recall_path.as_ref().unwrap(),
+                her_memory::RecallPath::SparseTimeout | her_memory::RecallPath::SparseUnavailable
+            ));
+        }
+        if i == first_delivery {
+            assert_eq!(row.recalled_ids, [fact]);
+        } else {
+            assert!(row.recalled_ids.is_empty());
+        }
+        assert!(
+            requests[0].contains("orchard marker"),
+            "owner card absent on Wake {}",
+            i + 1
+        );
+        assert!(
+            requests[0].contains("river marker"),
+            "shared event absent on Wake {}",
+            i + 1
+        );
+    }
+    assert_eq!(run.identity_drops, 0);
+    assert_eq!(run.qq_sends, 0);
+    assert_eq!(run.duplicate_recalls_per_gen, 0);
+}
+
+#[test]
+fn owner_relationship_survives_sparse_timeout_in_baseline() {
+    for expiry in [None, Some(1), Some(2)] {
+        check_owner_relationship(ArmMode::Baseline, expiry);
+    }
+}
+
+#[test]
+fn owner_relationship_survives_sparse_timeout_in_candidate() {
+    for expiry in [None, Some(1), Some(2)] {
+        check_owner_relationship(ArmMode::Candidate, expiry);
+    }
 }
 
 #[test]

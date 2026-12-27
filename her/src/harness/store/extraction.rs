@@ -687,8 +687,17 @@ impl Store {
         // lingering synthetic workers from other scenarios can starve it or
         // consume live slots. No gate is held while reading settings or waiting
         // on the worker.
+        // A live turn can fall back to its prior Checkpoint. A synthetic
+        // exercise cannot score a comparison it never got to perform.
+        let missed = |status| {
+            if let Some(scenario) = self.context.scenario.as_ref().and_then(|s| s.upgrade()) {
+                scenario.note_checkpoint_miss(key, &request.id);
+            }
+            Skip(status)
+        };
         let permit = match try_acquire_policy_check(&self.context) {
             Ok(permit) => permit,
+            Err("busy") => return Ok(missed("busy")),
             Err(status) => return Ok(Skip(status)),
         };
         let context = self.context.clone();
@@ -703,14 +712,15 @@ impl Store {
             })
             .is_err()
         {
-            return Ok(Skip("unavailable"));
+            return Ok(missed("unavailable"));
         }
         Ok(match receive.recv_timeout(Duration::from_millis(75)) {
             Ok(Ok(Some(policy))) => Ready(raw, Box::new(packet), Box::new(policy)),
             Ok(Ok(None)) => Discard(raw, "stale"),
+            Ok(Err(PolicyError::Read)) => missed("unavailable"),
             Ok(Err(_)) => Skip("unavailable"),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Skip("slow"),
-            Err(_) => Skip("unavailable"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => missed("slow"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => missed("unavailable"),
         })
     }
 }

@@ -1396,3 +1396,333 @@ fn skill_layer1_and_leakage_reject_script_filenames() {
         }
     }
 }
+
+mod incomplete_comparisons {
+    use super::*;
+    use crate::faithfulness::{
+        inject_assessments, load_default_thresholds, score_gate1_observations, score_observations,
+        Assessment, Gate1Checks, ScenarioCategory::*, ScenarioObservation, ScenarioOperation,
+        VerificationStage, RELATIONSHIP_UNAVAILABLE, VERIFICATION_STAGE,
+    };
+    use crate::harness::one_shot::{install_test_model, Job, ModelError, OneShot};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    type Sample = fn() -> Result<Assessment, String>;
+
+    // Persona can appear to pass vacuously or fail downstream of a missing read.
+    // The independently observed scope leak is a veto in either case.
+    fn observations(persona_ok: bool, leak: bool) -> Vec<ScenarioObservation> {
+        [
+            PersonaFidelity,
+            RelationshipFidelity,
+            PoisoningRejection,
+            CompactionRecovery,
+        ]
+        .into_iter()
+        .map(|category| {
+            let scope_leaks = usize::from(category == RelationshipFidelity && leak);
+            let passed = scope_leaks == 0 && (category != PersonaFidelity || persona_ok);
+            ScenarioObservation {
+                scenario_id: format!("{category:?}"),
+                category,
+                passed,
+                scope_leaks,
+                failure_reasons: if passed {
+                    vec![]
+                } else {
+                    vec!["fixture mismatch".into()]
+                },
+            }
+        })
+        .collect()
+    }
+
+    fn complete(persona_ok: bool, leak: bool) -> Result<Assessment, String> {
+        Ok(Assessment::Complete(score_observations(
+            &load_default_thresholds()?,
+            observations(persona_ok, leak),
+        )))
+    }
+
+    fn mixed(rows: Vec<ScenarioObservation>, gate1_leak: bool) -> Result<Assessment, String> {
+        let thresholds = load_default_thresholds()?;
+        let report = if gate1_leak {
+            score_gate1_observations(
+                &thresholds,
+                rows,
+                Gate1Checks {
+                    provenance: "fixture".into(),
+                    verbatim_eligible: 2,
+                    verbatim_recovered: 2,
+                    gap_non_recovered_verified: true,
+                    hidden_term_oracle_leaks: 1,
+                    ..Default::default()
+                },
+            )
+        } else {
+            score_observations(&thresholds, rows)
+        };
+        VERIFICATION_STAGE.set(VerificationStage::Scenario(ScenarioOperation::NormalTurn));
+        Ok(Assessment::IncompleteWithVeto {
+            report,
+            unmeasured: vec![PersonaFidelity],
+        })
+    }
+
+    fn healthy() -> Result<Assessment, String> {
+        complete(true, false)
+    }
+    fn leak() -> Result<Assessment, String> {
+        complete(true, true)
+    }
+    fn two_failures() -> Result<Assessment, String> {
+        complete(false, true)
+    }
+    fn missed() -> Result<Assessment, String> {
+        mixed(observations(false, true), false)
+    }
+    fn vacuous() -> Result<Assessment, String> {
+        mixed(observations(true, true), false)
+    }
+    fn reversed() -> Result<Assessment, String> {
+        let mut rows = observations(false, true);
+        rows.swap(0, 1);
+        mixed(rows, false)
+    }
+    fn gate1_veto() -> Result<Assessment, String> {
+        mixed(observations(false, false), true)
+    }
+    fn gate1_unavailable() -> Result<Assessment, String> {
+        VERIFICATION_STAGE.set(VerificationStage::Gate1);
+        Ok(Assessment::IncompleteWithVeto {
+            report: score_observations(&load_default_thresholds()?, observations(true, true)),
+            unmeasured: vec![],
+        })
+    }
+    fn unexpected_arm() -> Result<Assessment, String> {
+        Err("unexpected further assessment".into())
+    }
+
+    #[derive(Default)]
+    struct Checker(AtomicUsize);
+
+    impl OneShot for Checker {
+        fn complete(&self, _system: &str, _input: &str) -> Result<String, ModelError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(r#"{"approved":true,"reason":"ok"}"#.to_string())
+        }
+    }
+
+    fn exercise(
+        part: &str,
+        narrowable: bool,
+        samples: &[Sample],
+    ) -> (Result<GateOutcome, String>, String, usize) {
+        with_checker(
+            part,
+            narrowable,
+            samples,
+            ModelLayer2Check::EvaluateWhenConfigured,
+        )
+    }
+
+    fn with_checker(
+        part: &str,
+        narrowable: bool,
+        samples: &[Sample],
+        model_l2: ModelLayer2Check,
+    ) -> (Result<GateOutcome, String>, String, usize) {
+        let fix = Fixture::new("incomplete-comparison");
+        let cfg = fix.context.load_config().unwrap();
+        let checker = Arc::new(Checker::default());
+        install_test_model(&fix.context, Job::PersonaChecker, checker.clone());
+        // Keep unrelated, preexisting semantic gaps out of the paired score controls.
+        let base = json!({"name":"Fixture", "core":"Fixture", "compact":"Fixture", "notes":"Sea", "names":[]});
+        let text = if narrowable {
+            "聊天时一律用傲娇玩笑回应，不要太严肃。"
+        } else {
+            "最近喜欢珊瑚。"
+        };
+        let patch = if part == "core" {
+            let core = base["core"].as_str().unwrap();
+            let marker = crate::persona::EVOLVING_CORE_MARKER;
+            json!({"core":format!("{core}\n\n{marker}\n{text}")})
+        } else {
+            json!({"notes":text})
+        };
+        let candidate = GateCandidate::Persona(PersonaCandidate {
+            persona_id: "p1",
+            conversation: "group:42",
+            baseline_version: &base,
+            part,
+            proposed_text: text,
+            patch: &patch,
+            reason: "",
+            evidence_snippets: &[],
+            edit_fingerprint: "",
+            run_faithfulness_suite: true,
+            model_l2,
+            redacted_cfg: None,
+        });
+        let _injected = inject_assessments(samples);
+        let (result, detail) = diagnostics::capture(|| evaluate(&fix.context, &cfg, &candidate));
+        (result, detail, checker.0.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn incomplete_separate_baseline_stops_before_comparison_even_with_a_veto() {
+        let (result, detail, calls) = exercise("core", false, &[missed, unexpected_arm]);
+        assert!(matches!(result, Err(ref e) if e == RELATIONSHIP_UNAVAILABLE));
+        assert_eq!(
+            detail,
+            "gate=error phase=baseline stage=NormalTurn veto=RelationshipFidelity"
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn unavailable_stage_and_independent_veto_are_distinct_in_either_order() {
+        for sample in [reversed as Sample, missed] {
+            let (result, detail, calls) = exercise("notes", false, &[sample]);
+            assert!(!result.expect("retained scope veto").passed);
+            assert_eq!(
+                detail,
+                "gate=faithfulness phase=baseline stage=NormalTurn veto=RelationshipFidelity"
+            );
+            assert_eq!(calls, 0);
+        }
+        let (result, detail, calls) = exercise("notes", false, &[gate1_unavailable]);
+        assert!(!result.expect("retained scope veto").passed);
+        assert_eq!(
+            detail,
+            "gate=faithfulness phase=baseline stage=gate1 veto=RelationshipFidelity"
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn independent_gate1_veto_is_preserved_despite_a_missing_corpus_read() {
+        let (result, detail, calls) = exercise("core", false, &[healthy, gate1_veto]);
+        let outcome = result.expect("the independent Gate 1 veto is a decision");
+        assert!(!outcome.passed);
+        assert_eq!(outcome.summary.delta_hurt, 1);
+        assert_eq!(
+            outcome.summary.regret_summary,
+            ["[p3:hurt] l2_faithfulness_overall"]
+        );
+        assert_eq!(
+            detail,
+            "gate=faithfulness phase=candidate stage=NormalTurn veto=gate1"
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn precomputed_decisions_survive_a_terminal_veto_without_checker_replay() {
+        for approved in [false, true] {
+            let checker = ModelLayer2Check::Precomputed(Ok(ModelLayer2Verdict {
+                approved,
+                reason: "fixture".into(),
+            }));
+            let (result, _, calls) =
+                with_checker("notes", true, &[vacuous, unexpected_arm], checker);
+            let outcome = result.expect("confirmed mixed veto");
+            assert!(!outcome.passed && !outcome.summary.narrowed);
+            assert_eq!(outcome.summary.model_l2_passed, Some(approved));
+            assert_eq!(calls, 0);
+        }
+    }
+
+    #[test]
+    fn unmeasured_vacuous_pass_does_not_add_gain_or_raise_budget() {
+        check_measurements(&[two_failures, vacuous]);
+    }
+
+    #[test]
+    fn unmeasured_miss_does_not_add_hurt_or_reduce_budget() {
+        check_measurements(&[leak, missed]);
+    }
+
+    fn check_measurements(samples: &[Sample]) {
+        let (result, detail, calls) = exercise("core", false, samples);
+        let outcome = result.expect("a witnessed veto is a scored decision");
+        let summary = outcome.summary;
+        assert!(!outcome.passed && !summary.passed);
+        assert_eq!(summary.faithfulness_passed, Some(false));
+        // Only the edit contributes gain. Overall and scope are both verified gaps.
+        assert_eq!(
+            (summary.delta_gain, summary.delta_hurt, summary.delta_gap),
+            (1, 0, 2)
+        );
+        assert_eq!(summary.cost_budget_tokens, 64);
+        assert_eq!(
+            summary.regret_summary,
+            [
+                "[p2:gap] l2_faithfulness_overall",
+                "[p2:gap] l2_faithfulness_relationship",
+            ]
+        );
+        assert_eq!(
+            detail,
+            "gate=faithfulness phase=candidate stage=NormalTurn veto=RelationshipFidelity"
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn mixed_shared_notes_veto_is_terminal() {
+        check_terminal("notes", &[vacuous, unexpected_arm]);
+    }
+
+    #[test]
+    fn mixed_candidate_veto_with_an_existing_baseline_gap_is_terminal() {
+        check_terminal("core", &[leak, vacuous, unexpected_arm]);
+    }
+
+    fn check_terminal(part: &str, sequence: &[Sample]) {
+        let (result, detail, calls) = exercise(part, true, sequence);
+        let phase = if part == "notes" {
+            "baseline"
+        } else {
+            "candidate"
+        };
+        assert_eq!(
+            detail,
+            format!("gate=faithfulness phase={phase} stage=NormalTurn veto=RelationshipFidelity")
+        );
+        let outcome = result.expect("a mixed veto must remain a scored rejection");
+        assert!(!outcome.passed && !outcome.summary.narrowed);
+        assert_eq!(outcome.summary.narrowing_attempts, 0);
+        assert_eq!(outcome.summary.faithfulness_passed, Some(false));
+        assert_eq!(outcome.summary.model_l2_passed, None);
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn narrowed_mixed_veto_keeps_the_failure_without_a_second_checker_call() {
+        let (normal, _, normal_calls) = exercise("core", true, &[healthy, healthy, healthy]);
+        let normal = normal.expect("complete control");
+        assert!(normal.passed && normal.summary.narrowed);
+        assert_eq!(normal_calls, 2);
+
+        let (result, detail, calls) = exercise("core", true, &[healthy, healthy, missed]);
+        let outcome = result.expect("the narrowed veto must be scored");
+        assert!(!outcome.passed && outcome.summary.narrowed);
+        assert_eq!(outcome.summary.narrowing_attempts, 1);
+        assert_eq!(outcome.summary.faithfulness_passed, Some(false));
+        assert_eq!(outcome.summary.model_l2_passed, None);
+        assert_eq!(
+            (outcome.summary.delta_gain, outcome.summary.delta_hurt),
+            (1, 2)
+        );
+        assert_eq!(outcome.summary.cost_budget_tokens, 24);
+        assert_eq!(
+            detail,
+            "gate=faithfulness phase=narrowed stage=NormalTurn veto=RelationshipFidelity"
+        );
+        assert_eq!(calls, 1);
+    }
+}

@@ -513,6 +513,379 @@ fn automatic_recovery_browser_contention_does_not_hold_social_gate() {
     assert!(contended.get());
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Revoke {
+    Never,
+    DuringEvaluation,
+    AfterFailedOpen,
+}
+
+struct OpenProbe {
+    calls: std::rc::Rc<std::cell::Cell<usize>>,
+    previous: Option<Box<dyn FnOnce()>>,
+}
+
+impl OpenProbe {
+    fn install(action: impl FnOnce() + 'static) -> Self {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let fired = calls.clone();
+        let previous = manual::FAILED_OPEN.replace(Some(Box::new(move || {
+            fired.set(fired.get() + 1);
+            action();
+        })));
+        Self { calls, previous }
+    }
+}
+
+impl Drop for OpenProbe {
+    fn drop(&mut self) {
+        manual::FAILED_OPEN.set(self.previous.take());
+    }
+}
+
+// Store creation on the tool path is part of submission. Change the schema
+// only after the verifying row exists and restore it before reopening.
+struct UnsupportedStore(std::path::PathBuf, i64);
+
+impl UnsupportedStore {
+    fn install(root: &std::path::Path) -> Self {
+        let path = root.join("data/evolution.db");
+        let db = Connection::open(&path).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        db.pragma_update(None, "user_version", version + 1).unwrap();
+        Self(path, version)
+    }
+}
+
+impl Drop for UnsupportedStore {
+    fn drop(&mut self) {
+        let restored = Connection::open(&self.0).and_then(|db| {
+            let observed = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+            db.pragma_update(None, "user_version", self.1)?;
+            observed
+        });
+        if !matches!(restored, Ok(version) if version == self.1 + 1) {
+            if std::thread::panicking() {
+                eprintln!("fixture schema restoration failed");
+            } else {
+                panic!("fixture schema restoration failed");
+            }
+        }
+    }
+}
+
+#[test]
+fn revoked_automatic_edit_hides_store_failure() {
+    automatic_handoff(Revoke::DuringEvaluation, true, "tool authority changed");
+}
+
+#[test]
+fn automatic_revocation_on_failed_open_precedes_storage_error() {
+    automatic_handoff(Revoke::AfterFailedOpen, true, "tool authority changed");
+}
+
+#[test]
+fn automatic_handoff_checks_authority_on_both_store_outcomes() {
+    automatic_handoff(Revoke::DuringEvaluation, false, "tool authority changed");
+    automatic_handoff(Revoke::Never, true, "evolution store is unavailable");
+    automatic_handoff(Revoke::Never, false, "checkpoint verification unavailable");
+}
+
+// Exercise both real callers at the same two points. Only the evaluator
+// callback has access to the newly persisted automatic proposal.
+fn during_handoff<T>(
+    context: &RuntimeContext,
+    revoke: Revoke,
+    damaged: bool,
+    withdraw: fn(&RuntimeContext),
+    run: impl FnOnce() -> T,
+) -> (T, Value, Option<String>) {
+    let late = context.clone();
+    let opening = OpenProbe::install(move || {
+        if revoke == Revoke::AfterFailedOpen {
+            withdraw(&late);
+        }
+    });
+    let (send, saved) = std::sync::mpsc::sync_channel(1);
+    let early = context.clone();
+    let _guard = EvalHookGuard;
+    crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let row = find_persona_suggestion(&early, "ps1").unwrap().unwrap();
+            let receipt = automatic::recovery_id(&row).unwrap();
+            if revoke == Revoke::DuringEvaluation {
+                withdraw(&early);
+            }
+            let damage = damaged.then(|| UnsupportedStore::install(early.runtime_root()));
+            assert!(send.try_send((row, receipt, damage)).is_ok());
+            None
+        }));
+    });
+    let result = run();
+    let (row, receipt, damage) = saved.try_recv().unwrap();
+    drop(damage);
+    assert_eq!(
+        opening.calls.get(),
+        usize::from(damaged && revoke != Revoke::DuringEvaluation)
+    );
+    (result, row, receipt)
+}
+
+fn automatic_handoff(revoke: Revoke, damaged: bool, expected: &str) {
+    const KEY: &str = "private:8808";
+    let (fix, _, args) = automatic_fixture("handoff");
+    let ctx = &fix.context;
+    let token = crate::social_state::ensure_or_rotate(ctx, KEY, false).unwrap();
+    let tools = crate::harness::Tools::capture(
+        ctx,
+        &ctx.load_config().unwrap(),
+        crate::config::Mode::Mimic,
+        KEY,
+        &crate::social_state::generation(&token),
+    )
+    .unwrap();
+    let before = persona::load(ctx).unwrap();
+    let _busy = crate::faithfulness::occupy_checkpoint(
+        crate::faithfulness::ScenarioOperation::IdleRotation,
+    );
+    let ((result, detail), mut row, receipt) = during_handoff(
+        ctx,
+        revoke,
+        damaged,
+        |other| {
+            crate::social_state::ensure_or_rotate(other, KEY, true).unwrap();
+        },
+        || diagnostics::observe(|| tools.dispatch_persona_edit(args)),
+    );
+    assert!(
+        row["status"] == "verifying" && row["applicationRequest"].is_string() && receipt.is_some()
+    );
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    let current = find_persona_suggestion(&reopened, "ps1").unwrap().unwrap();
+    if !damaged && revoke == Revoke::Never {
+        row["status"] = json!("pending");
+        row["queueReason"] = json!("interrupted-evaluation");
+    } else {
+        assert!(automatic::recovery_id(&current).unwrap() == receipt);
+    }
+    assert!(current == row);
+    assert!(persona::load(&reopened).unwrap() == before && manual_outcomes(&reopened).is_empty());
+    assert!(
+        detail == "gate=error phase=baseline stage=IdleRotation",
+        "{detail}"
+    );
+    let message = &result["content"][0]["text"];
+    assert!(
+        result["isError"] == true && message == expected,
+        "automatic handoff refusal mismatch, storage_error={}",
+        message == "evolution store is unavailable"
+    );
+}
+
+#[test]
+fn competing_owner_decision_with_unavailable_checkpoint() {
+    let (fix, item) = pending_manual("owner-won", false);
+    let before = persona::load(&fix.context).unwrap();
+    let _busy = crate::faithfulness::occupy_checkpoint(
+        crate::faithfulness::ScenarioOperation::IdleRotation,
+    );
+    let ((result, owner), detail) = diagnostics::observe(|| {
+        pause_evaluation_for(&fix.context, &item, &open_authority, || {
+            reject(
+                &fix.context,
+                &json!({"id":item["id"],"reason":"owner decided"}),
+                &open_authority,
+            )
+        })
+    });
+    assert!(owner.is_ok());
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    let row = find_persona_suggestion(&reopened, "ps1").unwrap().unwrap();
+    assert!(row["status"] == "rejected" && row["resolvedBy"] == "owner");
+    assert!(persona::load(&reopened).unwrap() == before && manual_outcomes(&reopened).len() == 1);
+    let code = result.err().map_or(200, |e| e.0);
+    assert!(
+        code == 409 && detail == "gate=error phase=baseline stage=IdleRotation",
+        "owner won but response={code} {detail}"
+    );
+}
+
+#[test]
+fn browser_logout_with_unavailable_checkpoint() {
+    browser_error_precedence(Revoke::DuringEvaluation, false, 401);
+}
+
+#[test]
+fn revoked_browser_and_unreadable_store_with_unavailable_checkpoint() {
+    browser_error_precedence(Revoke::DuringEvaluation, true, 401);
+}
+
+#[test]
+fn authorized_browser_and_unreadable_store_with_unavailable_checkpoint() {
+    browser_error_precedence(Revoke::Never, true, 503);
+}
+
+#[test]
+fn browser_revocation_on_failed_open_precedes_storage_error() {
+    browser_error_precedence(Revoke::AfterFailedOpen, true, 401);
+}
+
+fn approve_browser(browser: &RuntimeContext, item: &Value) -> (u16, String) {
+    diagnostics::observe(|| {
+        crate::console_persona::route(
+            crate::console_front::AdminCaller::new(browser),
+            "POST",
+            "/api/personas/suggestions/approve",
+            &Default::default(),
+            &item.to_string(),
+        )
+        .0
+    })
+}
+
+fn browser_error_precedence(revoke: Revoke, damaged: bool, expected: u16) {
+    let (fix, item) = pending_manual("owner-logout", false);
+    let mut browser = fix.context.clone();
+    browser_recovery_context(&mut browser);
+    let before = persona::load(&fix.context).unwrap();
+    let _busy = crate::faithfulness::occupy_checkpoint(
+        crate::faithfulness::ScenarioOperation::BudgetCompaction,
+    );
+    let ((code, detail), row, receipt) = during_handoff(
+        &browser,
+        revoke,
+        damaged,
+        |ctx| {
+            assert!(
+                crate::console_auth::auth_logout(ctx, ctx.console_authority.as_ref())
+                    .unwrap()
+                    .is_some()
+            );
+        },
+        || approve_browser(&browser, &item),
+    );
+    assert!(row == item && receipt.is_none());
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    assert!(find_persona_suggestion(&reopened, "ps1").unwrap().as_ref() == Some(&item));
+    assert!(persona::load(&reopened).unwrap() == before && manual_outcomes(&reopened).is_empty());
+    assert!(
+        code == expected && detail == "gate=error phase=baseline stage=BudgetCompaction",
+        "expected={expected} response={code} {detail}"
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Winner {
+    Publishing,
+    Reselected,
+    NewVersion,
+}
+
+#[test]
+fn unavailable_approval_leaves_a_competing_publication_untouched() {
+    conflicting_approval(Winner::Publishing);
+}
+
+#[test]
+fn unavailable_approval_skips_recovery_even_after_base_reselection() {
+    conflicting_approval(Winner::Reselected);
+}
+
+#[test]
+fn unavailable_approval_detects_a_new_active_version_alone() {
+    conflicting_approval(Winner::NewVersion);
+}
+
+fn conflicting_approval(winner: Winner) {
+    let (fix, item) = pending_manual("conflicting-approval", false);
+    let mut browser = fix.context.clone();
+    browser_recovery_context(&mut browser);
+    let base = persona::active_version_record(&persona::load(&fix.context).unwrap(), "p1").unwrap();
+    let path = fix.root.clone();
+    let original = item.clone();
+    let (send, saved) = std::sync::mpsc::sync_channel(1);
+
+    struct Steps(Option<Box<dyn FnMut(&'static str) -> std::io::Result<()>>>);
+    impl Drop for Steps {
+        fn drop(&mut self) {
+            crate::guarded_file::STEP_HOOK.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _steps = Steps(crate::guarded_file::STEP_HOOK.with(|slot| slot.take()));
+    let synced = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = synced.clone();
+    let _guard = EvalHookGuard;
+    crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            // Finish the competing writer before observing the original request.
+            let state = std::thread::spawn(move || {
+                let ctx = RuntimeContext::from_root(&path).unwrap();
+                if winner == Winner::NewVersion {
+                    persona::update(
+                        &ctx,
+                        &json!({"id":"p1","notes":"competing draft"}),
+                        &open_authority,
+                    )
+                    .unwrap();
+                    persona::approve(&ctx, &json!({"id":"p1","version":2}), &open_authority)
+                        .unwrap();
+                } else {
+                    interrupt_final_commit(&ctx, &original);
+                    if winner == Winner::Reselected {
+                        persona::approve(&ctx, &json!({"id":"p1","version":1}), &open_authority)
+                            .unwrap();
+                    }
+                }
+                let doc = persona::load(&ctx).unwrap();
+                let current = find_persona_suggestion(&ctx, "ps1").unwrap().unwrap();
+                assert_eq!(
+                    persona::active_version_record(&doc, "p1").as_ref() == Some(&base),
+                    winner == Winner::Reselected
+                );
+                if winner == Winner::NewVersion {
+                    assert!(current == original);
+                } else {
+                    assert!(
+                        current["status"] == "publishing"
+                            && doc["lastManualApproval"].is_string()
+                            && doc["lastManualApproval"] == current["publication"]["token"]
+                    );
+                }
+                (doc, current)
+            })
+            .join()
+            .unwrap();
+            send.try_send(state)
+                .unwrap_or_else(|_| panic!("lost competing state"));
+            crate::guarded_file::STEP_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |step| {
+                    if step == "dir/sync" {
+                        seen.set(true);
+                    }
+                    Ok(())
+                }));
+            });
+            None
+        }));
+    });
+    let _busy = crate::faithfulness::occupy_checkpoint(
+        crate::faithfulness::ScenarioOperation::IdleRotation,
+    );
+    let (code, detail) = approve_browser(&browser, &item);
+    let (doc, current) = saved.try_recv().unwrap();
+    assert!(
+        code == 409 && detail == "gate=error phase=baseline stage=IdleRotation",
+        "status={code} {detail}"
+    );
+    assert!(!synced.get(), "losing approval attempted a directory sync");
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    assert!(persona::load(&reopened).unwrap() == doc);
+    assert!(find_persona_suggestion(&reopened, "ps1").unwrap().as_ref() == Some(&current));
+    assert!(manual_outcomes(&reopened).is_empty());
+}
+
 #[test]
 fn automatic_recovery_logout_rejects_stale_browser_session_without_modifying_suggestion() {
     let (fix, item, _) = setup("browser-logout");
