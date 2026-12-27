@@ -433,12 +433,32 @@ fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Conn
 // A journal-mode upgrade can report SQLITE_BUSY immediately even with a
 // busy handler. Retry the upgrade only, before schema or ledger work starts.
 fn enable_wal(conn: &Connection, wait: Duration) -> Result<(), String> {
+    enable_wal_with(
+        conn,
+        wait,
+        query_wal_mode,
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
+}
+
+fn query_wal_mode(conn: &Connection) -> rusqlite::Result<String> {
+    // Step through completion so a late failure cannot authorize migration.
+    conn.query_one("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+}
+
+fn enable_wal_with(
+    conn: &Connection,
+    wait: Duration,
+    mut query: impl FnMut(&Connection) -> rusqlite::Result<String>,
+    now: impl Fn() -> std::time::Instant,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), String> {
     conn.busy_timeout(Duration::ZERO)
         .map_err(|_| STORAGE_ERROR)?;
-    let deadline = std::time::Instant::now() + wait;
+    let deadline = now() + wait;
     loop {
-        // Step through completion so a late failure cannot authorize migration.
-        match conn.query_one("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+        match query(conn) {
             Ok(mode) if mode.eq_ignore_ascii_case("wal") => break,
             Ok(_) => {}
             Err(rusqlite::Error::SqliteFailure(e, _))
@@ -450,14 +470,11 @@ fn enable_wal(conn: &Connection, wait: Duration) -> Result<(), String> {
                 ) => {}
             Err(_) => return Err(STORAGE_ERROR.into()),
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
             return Err(STORAGE_ERROR.into());
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(5)));
-        if std::time::Instant::now() >= deadline {
-            return Err(STORAGE_ERROR.into());
-        }
+        sleep(remaining.min(Duration::from_millis(5)));
     }
     conn.busy_timeout(wait).map_err(|_| STORAGE_ERROR.into())
 }
@@ -3365,6 +3382,122 @@ mod tests {
         );
         let context = RuntimeContext::from_root(&root.0).unwrap();
         (root, context)
+    }
+
+    fn busy_timeout_ms(conn: &Connection) -> u64 {
+        let millis: i64 = conn
+            .query_one("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        millis.try_into().unwrap()
+    }
+
+    fn check_wal_contention(
+        wait_ms: u64,
+        release_ms: Option<u64>,
+        oversleep_ms: u64,
+        slices_ms: &[u64],
+    ) {
+        let (_root, context) = startup_fixture("her-wal-retry-");
+        let path = database_path(&context, PathIntent::WriteFile).unwrap();
+        let owner = Connection::open(&path).unwrap();
+        owner
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE")
+            .unwrap();
+        let contender = Connection::open(&path).unwrap();
+        contender.busy_timeout(Duration::from_millis(1234)).unwrap();
+
+        let start = std::time::Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let mut attempts = 0;
+        let mut slices = slices_ms.iter();
+        let result = enable_wal_with(
+            &contender,
+            Duration::from_millis(wait_ms),
+            |conn| {
+                attempts += 1;
+                assert!(attempts <= slices_ms.len() + 1, "unexpected WAL retry");
+                assert_eq!(busy_timeout_ms(conn), 0);
+                let mode = query_wal_mode(conn);
+                if !owner.is_autocommit() {
+                    assert_eq!(
+                        mode.as_ref().unwrap_err().sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseBusy)
+                    );
+                }
+                mode
+            },
+            || clock.get(),
+            |slice| {
+                let expected = slices.next().expect("unexpected WAL sleep");
+                assert_eq!(slice, Duration::from_millis(*expected));
+                let wake = clock.get() + slice;
+                if let Some(release) = release_ms {
+                    let at = start + Duration::from_millis(release);
+                    if at < wake {
+                        assert!(clock.get() < at);
+                        clock.set(at);
+                        owner.execute_batch("ROLLBACK").unwrap();
+                    }
+                }
+                clock.set(wake + Duration::from_millis(oversleep_ms));
+            },
+        );
+
+        assert_eq!(slices.len(), 0);
+        if release_ms.is_some() {
+            assert_eq!(result, Ok(()), "WAL was available after the last slice");
+            let mode: String = contender
+                .query_one("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+            assert_eq!(busy_timeout_ms(&contender), wait_ms);
+        } else {
+            assert_eq!(result, Err(STORAGE_ERROR.to_string()));
+            assert_eq!(busy_timeout_ms(&contender), 0);
+            owner.execute_batch("ROLLBACK").unwrap();
+        }
+        assert_eq!(
+            attempts,
+            slices_ms.len() + 1,
+            "one attempt plus one per slice"
+        );
+    }
+
+    #[test]
+    fn wal_retry_observes_release_during_a_short_final_slice() {
+        check_wal_contention(3, Some(2), 0, &[3]);
+    }
+
+    #[test]
+    fn wal_retry_observes_release_during_the_remainder() {
+        check_wal_contention(7, Some(6), 0, &[5, 2]);
+    }
+
+    #[test]
+    fn wal_retry_stops_after_one_final_busy_attempt() {
+        check_wal_contention(3, None, 0, &[3]);
+    }
+
+    #[test]
+    fn wal_retry_does_not_sleep_again_after_overshooting() {
+        check_wal_contention(3, None, 1, &[3]);
+    }
+
+    #[test]
+    fn wal_retry_zero_wait_attempts_once() {
+        check_wal_contention(0, None, 0, &[]);
+    }
+
+    #[test]
+    fn wal_retry_entry_point_restores_the_requested_timeout_on_success() {
+        for wait in [Duration::ZERO, BUSY_WAIT] {
+            let (_root, context) = startup_fixture("her-wal-timeout-");
+            let path = database_path(&context, PathIntent::WriteFile).unwrap();
+            let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(Duration::from_millis(1234)).unwrap();
+            enable_wal(&conn, wait).unwrap();
+            assert_eq!(Duration::from_millis(busy_timeout_ms(&conn)), wait);
+        }
     }
 
     #[test]
