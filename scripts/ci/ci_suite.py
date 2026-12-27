@@ -164,12 +164,15 @@ def _verdicts(lines):
 
 
 def _without_diagnostics(lines):
-    """Exclude captured stdout only between a libtest diagnostic header and the final footer."""
+    """Remove the captured or empty libtest diagnostic section, preserving the final footer."""
     headers = [i for i, line in enumerate(lines) if line == 'failures:']
     if len(headers) < 2:
         return lines
     first, last = headers[0], headers[-1]
-    heading = next((line for line in lines[first + 1:last] if line), '')
+    diagnostics = lines[first + 1:last]
+    if len(headers) == 2 and diagnostics == ['']:
+        return lines[:first] + lines[last:]
+    heading = next((line for line in diagnostics if line), '')
     if not re.fullmatch(r'---- .+ (?:stdout|stderr) ----', heading):
         return lines
     # A second plausible list of failing names is ambiguous, even inside capture.

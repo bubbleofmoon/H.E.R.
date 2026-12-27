@@ -97,6 +97,33 @@ class FailedTests(unittest.TestCase):
                  'failures:', '    b', '    mod_a::first', '', self.SUMMARY_2, '']
         self.assertEqual(ci_suite.failed_tests(lines), ['b', 'mod_a::first'])
 
+    def test_empty_diagnostic_section_preserves_only_a_complete_failure_footer(self):
+        inline = ['test a ... FAILED', 'test b ... FAILED']
+        footer = ['failures:', '    a', '    b', '', self.SUMMARY_2]
+        report = ['failures:', '', *footer]
+        for progress in [inline, ['test a ... fixture', 'FAILED', inline[1]],
+                         ['test a ... fixture', 'FAILED', 'test b ... fixture', 'FAILED']]:
+            with self.subTest(progress=progress):
+                lines = '\r\n'.join([*progress, *report]).splitlines()
+                names = ci_suite.failed_tests(lines)
+                self.assertEqual(names, ['a', 'b'])
+                self.assertEqual(ci_suite.tests_run(lines), 5)
+                self.assertEqual(ci_suite.classify('unit', 101, names, []), ([], ['a', 'b']))
+
+        for gap in [[], [' '], ['\t'], ['', ''], ['noise'], ['', 'failures:', ''], ['    a', '    b']]:
+            with self.subTest(gap=gap):
+                self.assertIsNone(ci_suite.failed_tests([*inline, 'failures:', *gap, *footer]))
+        for rows in [
+            [*inline, 'failures:', '', 'failures:', self.SUMMARY_2],
+            ['failures:', '', 'failures:', '    a', '    a', self.SUMMARY_2],
+            ['failures:', '', 'failures:', '    a', '    bad/name', self.SUMMARY_2],
+            ['test a ... ok', *report], ['test other ... FAILED', *report],
+            report[:-1], [*report, self.SUMMARY_2], [*report[:-1], self.SUMMARY_2.replace('2 failed', '3 failed')],
+        ]:
+            with self.subTest(rows=rows):
+                self.assertIsNone(ci_suite.failed_tests(rows))
+        self.assertIsNone(ci_suite.failed_tests(report, ["process didn't exit successfully: fixture (signal: 11)"]))
+
     def test_captured_diagnostics_are_not_footers_or_summary_counts(self):
         prefix = ['test a ... fixture', 'FAILED', 'test b ... FAILED', 'failures:', '', '---- a stdout ----']
         footer = ['failures:', '    a', '    b', '', self.SUMMARY_2, '']
