@@ -132,6 +132,30 @@ fn timing_undo_resolves_its_target_after_the_first_look_under_the_commit_gate() 
 }
 
 #[test]
+fn timing_reset_refuses_a_non_schedule_setting_without_mutating() {
+    let (root, context) = settings_fixture("reset-non-schedule");
+    assert_eq!(set_quiet(&context, json!(4500)).0, 200);
+    let query = format!("?setting={QUIET_KEY}");
+    let history = history_page(&context, &query);
+    let before = audit_rows(&root);
+
+    let (status, body) = post(
+        &context,
+        "/api/settings/reset",
+        json!({"setting": QUIET_KEY, "expectedTiming": timing("03:00", "04:00")}),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(body["error"], "expectedTiming requires a schedule time");
+    assert_eq!(quiet_view(&context)["stored"], 4500);
+    assert_eq!(history_page(&context, &query), history);
+    assert_eq!(audit_rows(&root), before);
+
+    let (status, _) = post(&context, "/api/settings/reset", json!({"setting": QUIET_KEY}));
+    assert_eq!(status, 200);
+    assert_eq!(quiet_view(&context)["stored"], 3000);
+}
+
+#[test]
 fn timing_undo_refuses_a_non_schedule_entry_without_mutating() {
     let (root, context) = settings_fixture("undo-non-schedule");
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
@@ -160,6 +184,10 @@ fn schedule_rejects_bad_expected_timing_and_stale_untouched_baseline() {
         json!("03:00"),
         Value::Null,
         json!({"memory.digest.time": "03:00", "backup.time": "04:00"}),
+        json!({"extra.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 21}),
+        json!({"memory.digest.time": "03:00", "extra.time": "04:00", "memory.digest.checkMinute": 21}),
+        json!({"memory.digest.time": "03:00", "backup.time": "04:00", "extra.minute": 21}),
+        json!({"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": null}),
         json!({"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": 21, "extra.time": "05:00"}),
         json!({"memory.digest.time": "03:00", "backup.time": "04:00", "memory.digest.checkMinute": "21"}),
         json!({"memory.digest.time": "9:99", "backup.time": "04:00", "memory.digest.checkMinute": 21}),
@@ -175,6 +203,7 @@ fn schedule_rejects_bad_expected_timing_and_stale_untouched_baseline() {
         assert_eq!(status, 400);
     }
     assert!(!settings_db(&root).exists());
+    assert!(history_page(&context, "").0.is_empty());
     assert_eq!(
         setting_view(&context, "memory.digest.time")["value"],
         json!("03:00")
