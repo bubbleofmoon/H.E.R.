@@ -655,7 +655,7 @@ fn notify_with(
     if let Some(shadow) = &context.shadow {
         // Admission, including deduplication, is real. Count synchronously before queueing any job.
         if matches!(verdict, AlertVerdict::Send) {
-            shadow.qq_send();
+            shadow.admitted_alert();
             return true;
         }
         return false;

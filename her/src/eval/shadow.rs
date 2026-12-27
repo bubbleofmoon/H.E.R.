@@ -267,7 +267,8 @@ impl ShadowRequest {
 enum ShadowEvent {
     Model(ShadowRequest),
     SubmittedMaterial(usize, Vec<i64>),
-    QqSend,
+    AdmittedAlert,
+    DeniedSend,
     BaselineResult {
         query: String,
         hits: Result<Vec<her_memory::Hit>, String>,
@@ -280,6 +281,54 @@ enum ShadowEvent {
         recalled_count: usize,
     },
     FailedRead(&'static str),
+}
+
+// Independent of scoring. A reader can report after a timeout, even in a
+// later drain. Keep actual stages regardless of the next timing sample.
+#[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+#[derive(Default)]
+struct ReplayTrace {
+    events: Vec<&'static str>,
+    observed: bool,
+    inferred: std::collections::BTreeSet<&'static str>,
+}
+
+#[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+impl ReplayTrace {
+    fn record(&mut self, event: &ShadowEvent) {
+        use her_memory::RecallPath::{SparseTimeout, SparseUnavailable};
+        match event {
+            ShadowEvent::AdmittedAlert => self.events.push("admitted-alert"),
+            ShadowEvent::DeniedSend => self.events.push("denied-send"),
+            ShadowEvent::FailedRead(stage) => {
+                self.observed = true;
+                self.events.push(match *stage {
+                    "history reader" => "history-reader",
+                    "history cues" => "history-cues",
+                    "history directory" => "history-directory",
+                    "briefing plan" => "briefing-plan",
+                    "memory open" => "memory-open",
+                    "memory identity" => "memory-identity",
+                    "relationship" => "relationship",
+                    "sparse snapshot" => "sparse-snapshot",
+                    _ => "unknown",
+                });
+            }
+            ShadowEvent::WakeTelemetry {
+                recall_path: SparseTimeout | SparseUnavailable, deadline_exceeded, ..
+            } => {
+                self.inferred.insert(if *deadline_exceeded { "handoff" } else { "selection" });
+            }
+            _ => {}
+        }
+    }
+
+    fn codes(mut self) -> Vec<&'static str> {
+        if !self.observed {
+            self.events.extend(self.inferred);
+        }
+        self.events
+    }
 }
 
 impl ShadowCapture {
@@ -335,9 +384,8 @@ impl ShadowCapture {
         self.record(ShadowEvent::SubmittedMaterial(tokens, ids.to_vec()));
     }
 
-    /// Record an outbound QQ send attempt.
-    pub(crate) fn qq_send(&self) {
-        self.record(ShadowEvent::QqSend);
+    pub(crate) fn admitted_alert(&self) {
+        self.record(ShadowEvent::AdmittedAlert);
     }
 
     /// Only record a static stage name. The matching timing sample carries the outcome.
@@ -381,7 +429,7 @@ impl ShadowCapture {
 
     fn deny_action(&self, path: &str) -> HttpError {
         if path.trim_start_matches('/').starts_with("send_") {
-            self.qq_send();
+            self.record(ShadowEvent::DeniedSend);
         }
         HttpError::not_committed(false, "network disabled during shadow replay")
     }
@@ -1370,6 +1418,8 @@ pub(super) struct ArmSpec<'a> {
     pub(super) model_resources: Option<Arc<dyn her_memory::ModelResources>>,
     pub(super) recall_config: her_memory::RecallConfig,
     pub(super) capture_spot_checks: bool,
+    #[cfg(all(debug_assertions, feature = "parity-clock"))]
+    trace: bool,
 }
 
 /// Per-turn telemetry, recall output, and token cost record collected from one Shadow arm.
@@ -1478,6 +1528,12 @@ fn run_arm_in_root(
     let model_resources = spec.model_resources;
     let recall_config = spec.recall_config;
     let capture_spot_checks = spec.capture_spot_checks;
+    #[cfg(all(debug_assertions, feature = "parity-clock"))]
+    let trace_arm = match (spec.trace, mode) {
+        (true, ArmMode::Baseline) => Some("baseline"),
+        (true, ArmMode::Candidate) => Some("candidate"),
+        _ => None,
+    };
 
     crate::harness::routes::block_on_shared(async move {
         let (mut ctx, persona_name, compact, core) = stage_disposable_runtime(
@@ -1685,9 +1741,15 @@ fn run_arm_in_root(
             let mut wake_tels = Vec::new();
             let mut failed_stage = None;
             let mut submitted = Vec::new();
+            #[cfg(all(debug_assertions, feature = "parity-clock"))]
+            let mut trace = trace_arm.map(|_| ReplayTrace::default());
             for event in receiver.try_iter() {
+                #[cfg(all(debug_assertions, feature = "parity-clock"))]
+                if let Some(trace) = &mut trace {
+                    trace.record(&event);
+                }
                 match event {
-                    ShadowEvent::QqSend => qq_sends += 1,
+                    ShadowEvent::AdmittedAlert | ShadowEvent::DeniedSend => qq_sends += 1,
                     ShadowEvent::Model(request) => captured.push(request),
                     ShadowEvent::SubmittedMaterial(tokens, ids) => submitted.push((tokens, ids)),
                     ShadowEvent::BaselineResult { query, hits } => {
@@ -1726,6 +1788,12 @@ fn run_arm_in_root(
                         ));
                     }
                     ShadowEvent::FailedRead(stage) => failed_stage = Some(stage),
+                }
+            }
+            #[cfg(all(debug_assertions, feature = "parity-clock"))]
+            if let (Some(arm), Some(trace)) = (trace_arm, trace) {
+                for code in trace.codes() {
+                    crate::safe_eprintln!("[paired-test] {arm} {code}");
                 }
             }
             // A worker drained after the deadline can report its stage after the timeout.
@@ -2000,6 +2068,8 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         model_resources: None,
         recall_config: her_memory::RecallConfig::default(),
         capture_spot_checks: spot_check_path.is_some(),
+        #[cfg(all(debug_assertions, feature = "parity-clock"))]
+        trace: false,
     })?;
 
     let spot_checks = arm.spot_checks;
@@ -2430,6 +2500,8 @@ mod tests {
                         model_resources: None,
                         recall_config: her_memory::RecallConfig::default(),
                         capture_spot_checks: false,
+                        #[cfg(all(debug_assertions, feature = "parity-clock"))]
+                        trace: false,
                     },
                     root.clone(),
                     None,
@@ -2601,6 +2673,45 @@ mod tests {
         let other = ShadowRequest::submitted(&[ChatMessage::user("new")], &menu);
         assert_eq!(other.repeated_prefix(&offered), offered.schema_tokens);
         assert!(offered.repeated_prefix(&offered) <= offered.total());
+    }
+
+    #[test]
+    fn shadow_diagnostics_distinguish_adapter_denial_and_late_reads() {
+        use crate::onebot::OneBotAdapter;
+        use her_memory::RecallPath::{SparseSuccess, SparseTimeout};
+
+        let (events, receiver) = mpsc::channel();
+        let mut capture = ShadowCapture::new_for_test(0, false, None, None, Default::default());
+        capture.events = events;
+        for path in ["/send_private_msg", "/get_login_info"] {
+            assert!(capture.get_raw_path(path, Duration::ZERO, 1).is_err());
+        }
+        capture.record_wake_telemetry(1, false, SparseTimeout, 0, 0);
+        capture.failed_read("memory open");
+        capture.failed_read("history cues");
+        capture.record_wake_telemetry(1, false, SparseSuccess, 0, 0);
+        let mut trace = ReplayTrace::default();
+        for event in receiver.try_iter() {
+            trace.record(&event);
+        }
+        assert!(trace.codes() == ["denied-send", "memory-open", "history-cues"],
+            "missing denial or late read stage, or counted a non-send");
+
+        capture.failed_read("untrusted stage");
+        capture.record_wake_telemetry(1, false, SparseSuccess, 0, 0);
+        let mut trace = ReplayTrace::default();
+        for event in receiver.try_iter() {
+            trace.record(&event);
+        }
+        assert!(trace.codes() == ["unknown"], "lost late stage before successful telemetry");
+
+        capture.record_wake_telemetry(1, true, SparseTimeout, 0, 0);
+        capture.record_wake_telemetry(1, false, SparseTimeout, 0, 0);
+        let mut trace = ReplayTrace::default();
+        for event in receiver.try_iter() {
+            trace.record(&event);
+        }
+        assert!(trace.codes() == ["handoff", "selection"], "lost an inferred read stage");
     }
 
     #[test]

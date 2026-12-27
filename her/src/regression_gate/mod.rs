@@ -22,6 +22,8 @@ pub(crate) mod narrowing;
 pub(crate) mod scoring;
 
 #[cfg(test)]
+pub(crate) mod diagnostics;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use layer1::{is_locked_part, split_evolving_core};
@@ -353,7 +355,12 @@ pub(crate) fn evaluate(
     candidate: &GateCandidate<'_>,
 ) -> Result<GateOutcome, String> {
     match candidate {
-        GateCandidate::Persona(p) => evaluate_persona(context, cfg, p),
+        GateCandidate::Persona(p) => {
+            let run = || evaluate_persona(context, cfg, p);
+            #[cfg(test)]
+            let run = || diagnostics::evaluate(run);
+            run()
+        }
         GateCandidate::Tier2Playbook(pb) => Ok(evaluate_playbook(context, cfg, pb)),
         GateCandidate::Skill(sk) => Ok(evaluate_skill(context, cfg, sk)),
     }
@@ -443,6 +450,8 @@ fn evaluate_persona(
         &pruned_candidate,
         None,
         &p.model_l2,
+        #[cfg(test)]
+        "candidate",
     )?;
 
     let initial_outcome = scoring::build_persona_outcome(
@@ -519,6 +528,8 @@ fn evaluate_persona(
                         &narrowed_candidate,
                         baseline_faith_cache,
                         &narrowed_model_l2,
+                        #[cfg(test)]
+                        "narrowed",
                     )?;
                     return Ok(scoring::build_persona_outcome(
                         context,

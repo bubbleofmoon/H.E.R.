@@ -1402,7 +1402,7 @@ impl Suite {
 async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String>>>(
     slots: &Arc<tokio::sync::Semaphore>,
     cases: impl Iterator<Item = (u32, impl FnOnce(tokio::sync::OwnedSemaphorePermit) -> F)>,
-) -> Result<Vec<T>, String> {
+) -> Result<Vec<T>, (usize, String)> {
     use futures_util::{stream, StreamExt};
 
     // Acquire the whole weight at once so competing suites cannot hold one
@@ -1420,7 +1420,9 @@ async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String
         .collect::<Vec<_>>()
         .await;
     results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
+    results.into_iter()
+        .map(|(index, result)| result.map_err(|error| (index, error)))
+        .collect()
 }
 
 /// Evaluates a candidate persona version against a provided corpus and thresholds in a
@@ -1482,10 +1484,16 @@ pub(crate) fn evaluate_persona_with_fixtures(
         });
         collect_evaluations(&CASE_SLOTS, cases).await
     })
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?
+    .map_err(|(_index, error)| {
+        #[cfg(test)]
+        VERIFICATION_STAGE.set(VerificationStage::Scenario(corpus.scenarios[_index].operation));
+        error
+    })?;
 
     #[cfg(test)]
     {
+        VERIFICATION_STAGE.set(VerificationStage::Gate1);
         let gate1 = crate::harness::routes::block_on_shared(run_gate1_scripted_suite())
             .map_err(|e| e.to_string())??;
         Ok(score_gate1_observations(thresholds, observations, gate1))
@@ -2058,7 +2066,7 @@ async fn run_gate1_cases(
 }
 
 #[cfg(test)]
-fn test_default_persona_inputs() -> (String, String, Option<String>, Vec<String>) {
+pub(crate) fn test_default_persona_inputs() -> (String, String, Option<String>, Vec<String>) {
     let raw = include_str!("../tests/fixtures/persona/xiaojingyu-v1.json");
     let doc: Value = serde_json::from_str(raw).expect("xiaojingyu-v1.json");
     let name = doc["name"].as_str().unwrap_or(EVAL_BOT_NICKNAME).to_string();
@@ -2075,6 +2083,25 @@ fn test_default_persona_inputs() -> (String, String, Option<String>, Vec<String>
     (name, core, compact, names)
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum VerificationStage {
+    Setup,
+    Scenario(ScenarioOperation),
+    Gate1,
+}
+
+#[cfg(test)]
+pub(crate) type Verification = fn() -> Result<FaithfulnessReport, String>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VERIFICATION_STAGE: std::cell::Cell<VerificationStage> =
+        const { std::cell::Cell::new(VerificationStage::Setup) };
+    pub(crate) static VERIFICATIONS: std::cell::RefCell<VecDeque<Verification>> =
+        const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
 /// Verifies a candidate persona version against the synthetic Chinese Slice 1a corpus and
 /// versioned pass thresholds in an isolated disposable runtime root (never mutating `context`
 /// or contacting external QQ/DSH/model/TTS services).
@@ -2088,6 +2115,10 @@ pub(crate) fn verify_persona_version(
     compact: Option<&str>,
     names: &[String],
 ) -> Result<FaithfulnessReport, String> {
+    #[cfg(test)]
+    if let Some(verify) = VERIFICATIONS.with(|slot| slot.borrow_mut().pop_front()) {
+        return verify();
+    }
     let corpus = load_default_corpus()?;
     let thresholds = load_default_thresholds()?;
     evaluate_persona_with_fixtures(&corpus, &thresholds, persona_name, core, compact, names)
@@ -2277,7 +2308,7 @@ mod tests {
             "do not drop the fixture root while other work can use it"
         );
         release.notify_one();
-        assert_eq!(results.await.unwrap_err(), "first");
+        assert_eq!(results.await.unwrap_err(), (0, "first".to_owned()));
         assert!(finished.get());
     }
 

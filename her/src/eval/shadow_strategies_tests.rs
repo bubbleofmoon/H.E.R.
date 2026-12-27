@@ -197,6 +197,8 @@ fn sample(plan: &Value, story: &Value, lang: &str, horizon: i64, phase: &str, ar
                 model_resources: None,
                 recall_config: rc,
                 capture_spot_checks: false,
+                #[cfg(all(debug_assertions, feature = "parity-clock"))]
+                trace: false,
             },
             root,
             Some(probe),

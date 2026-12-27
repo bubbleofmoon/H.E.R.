@@ -818,6 +818,7 @@ fn shadow_command(root: &Path) -> Command {
         .env("TMP", root)
         .env("TEMP", root)
         .env("TMPDIR", root)
+        .env_remove("HER_TEST_PAIRED_TRACE")
         .env("HER_INSTALL_ROOT", root.join("unused-install"))
         .env("HER_TEST_BLOCK_PUBLIC_HOSTS", "1")
         .env_remove("HER_RUNTIME_ROOT")
@@ -827,7 +828,15 @@ fn shadow_command(root: &Path) -> Command {
 }
 
 fn paired_cli(root: &Path, embeddings: &Path, extra: &[&str]) -> Output {
-    let out = shadow_command(root)
+    run_pair(root, embeddings, extra, false)
+}
+
+fn run_pair(root: &Path, embeddings: &Path, extra: &[&str], trace: bool) -> Output {
+    let mut command = shadow_command(root);
+    if trace {
+        command.env("HER_TEST_PAIRED_TRACE", "1");
+    }
+    let out = command
         .args(["--paired", "--history"])
         .arg(root.join("paired-history.jsonl"))
         .arg("--gold-labels")
@@ -836,7 +845,7 @@ fn paired_cli(root: &Path, embeddings: &Path, extra: &[&str]) -> Output {
         .arg(embeddings)
         .args(extra)
         .output()
-        .unwrap();
+        .unwrap_or_else(|_| panic!("paired CLI launch failed"));
     assert_public_streams(&out);
     out
 }
@@ -907,7 +916,7 @@ fn assert_spot_samples<'a>(doc: &'a Value, count: &str, samples: &str) -> &'a [V
         .as_array()
         .expect("expected a private sample list");
     assert!(!rows.is_empty() && rows.len() <= 20);
-    assert_eq!(doc[count], rows.len());
+    assert!(doc[count] == rows.len());
     for row in rows {
         assert_fields(row, "conversationKind query candidateIds slice1Hits");
         assert!(matches!(
@@ -927,118 +936,266 @@ fn assert_spot_samples<'a>(doc: &'a Value, count: &str, samples: &str) -> &'a [V
     rows
 }
 
-fn assert_paired_report(report: &Value, labels: &str) {
-    assert_fields(
-        report,
-        "ok thresholdsVersion approvalStatus provenance satisfiesPrivateGate
+// Only fixed labels, typed counts and complete allowlisted trace lines reach a panic.
+fn arm_detail(report: &Value, arm: &str, stderr: &[u8]) -> String {
+    let data = &report[arm];
+    let latency = &data["latencyNs"];
+    let paths = &data["recallPathCounts"];
+    let mut alerts = 0u64;
+    let mut denied = 0u64;
+    let mut stages = std::collections::BTreeSet::new();
+    let mut inferred = std::collections::BTreeSet::new();
+    let prefix = format!("[paired-test] {arm} ");
+    for line in stderr.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        match line.trim_end_matches('\r').strip_prefix(&prefix) {
+            Some("admitted-alert") => alerts += 1,
+            Some("denied-send") => denied += 1,
+            Some(
+                code @ ("history-reader" | "history-cues" | "history-directory" | "briefing-plan"
+                | "memory-open" | "memory-identity" | "relationship" | "sparse-snapshot"
+                | "unknown"),
+            ) => {
+                stages.insert(code);
+            }
+            Some(code @ ("handoff" | "selection")) => {
+                inferred.insert(code);
+            }
+            _ => {}
+        }
+    }
+    if stages.is_empty() {
+        stages = inferred;
+    }
+    let stage = if stages.is_empty() {
+        "?".to_owned()
+    } else {
+        stages.into_iter().collect::<Vec<_>>().join(",")
+    };
+    let sources = if data["qqSends"].as_u64() == Some(alerts + denied) {
+        format!("alerts={alerts} denied={denied}")
+    } else {
+        "alerts=? denied=?".to_owned()
+    };
+    let count = |value: &Value| value.as_u64().map_or_else(|| "?".into(), |n| n.to_string());
+    let gaps = latency["gaps"]
+        .as_array()
+        .map_or_else(|| "?".into(), |g| g.len().to_string());
+    format!(
+        "{arm} sends={} {sources} stage={stage} timeout={} unavailable={} dense-deadline={} \
+         gaps={gaps} overruns={} identity={} scope={} deferred={} duplicate={} parity={} verified={:?}",
+        count(&data["qqSends"]),
+        count(&paths["SparseTimeout"]),
+        count(&paths["SparseUnavailable"]),
+        count(&paths["DenseFallback(DeadlineExceeded)"]),
+        count(&latency["wakeDeadlineOverruns"]),
+        count(&data["identityDrops"]),
+        count(&data["scopeLeaks"]),
+        count(&data["unexpectedDeferrals"]),
+        count(&data["duplicateRecallsPerGen"]),
+        count(&data["slice1Mismatches"]),
+        data["candidateDenseVerified"].as_bool(),
+    )
+}
+
+fn paired_verdict(out: &Output, delayed: bool, labels: &str) -> Result<Value, String> {
+    let case = if delayed { "delayed" } else { "ordinary" };
+    let exit = out.status.code();
+    let failure = |report: &Value, category: &str| {
+        format!(
+            "paired {case} exit={exit:?} {category}\n{}\n{}",
+            arm_detail(report, "baseline", &out.stderr),
+            arm_detail(report, "candidate", &out.stderr)
+        )
+    };
+    let Ok(report) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Err(failure(&Value::Null, "invalid-report"));
+    };
+    let failures = report["failures"].as_array();
+    let missed_gain = failures.is_some_and(|list| {
+        list.iter().any(|f| {
+            f.as_str().is_some_and(|s| {
+                s.starts_with("nonempty-gold mean recall@5 did not strictly improve (")
+            })
+        })
+    });
+    let candidate = &report["candidate"];
+    let mean = |arm: &str| report[arm]["cohorts"]["nonemptyGoldRecallAt5Mean"].as_f64();
+    let expected_score = if delayed {
+        missed_gain
+            && failures.is_some_and(|list| list.len() == 1)
+            && candidate["latencyNs"]["p95Ns"]
+                .as_u64()
+                .is_some_and(|n| n <= 250_000_000)
+            && candidate["recallPathCounts"]["DenseFallback(DeadlineExceeded)"]
+                .as_u64()
+                .is_some_and(|n| n >= 1)
+    } else {
+        failures.is_some_and(Vec::is_empty)
+            && mean("candidate")
+                .zip(mean("baseline"))
+                .is_some_and(|(c, b)| c > b)
+    };
+    if exit == Some(i32::from(delayed))
+        && report["ok"] == !delayed
+        && candidate["candidateDenseVerified"] == true
+        && expected_score
+        && valid_paired_report(&report, labels).is_some()
+    {
+        return Ok(report);
+    }
+    let category = if failures.is_none() || !report["ok"].is_boolean() {
+        "invalid-report"
+    } else if failures.is_some_and(|list| list.len() > usize::from(missed_gain)) {
+        "gate-failure"
+    } else if !delayed && missed_gain {
+        "no-recall-gain"
+    } else if exit != Some(i32::from(delayed)) {
+        "unexpected-exit"
+    } else {
+        "unexpected-report"
+    };
+    Err(failure(&report, category))
+}
+
+// Validate the child without formatting any rejected key or value.
+fn valid_paired_report(report: &Value, labels: &str) -> Option<()> {
+    fn fields(value: &Value, names: &str) -> Option<()> {
+        let map = value.as_object()?;
+        (map.len() == names.split_whitespace().count()
+            && names.split_whitespace().all(|name| map.contains_key(name)))
+        .then_some(())
+    }
+    fields(report, "ok thresholdsVersion approvalStatus provenance satisfiesPrivateGate
         productionDefaultRecallMode replayId snapshotSha256 syntheticEmbeddingsSha256 labelSha256 frozenCandidateParams
-        maxWakeP95Ns turnsSelected baseline candidate deltas failures",
-    );
-    assert_fields(
+        maxWakeP95Ns turnsSelected baseline candidate deltas failures")?;
+    fields(
         &report["frozenCandidateParams"],
         "denseOnlyMaxDistance denseOnlyMinGap",
-    );
-    assert_fields(
+    )?;
+    fields(
         &report["deltas"],
         "nonemptyGoldRecallAt5Gain emptyGoldFalsePositiveRateDelta
         wakeP95DeltaNs estimatedMaterialTokensDelta estimatedPromptTokensDelta",
-    );
-    let digest = report["snapshotSha256"].as_str().unwrap();
-    assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(report["labelSha256"], labels);
-    assert_eq!(report["turnsSelected"], 200);
-    assert_eq!(report["provenance"], "synthetic");
-    assert_eq!(report["satisfiesPrivateGate"], false);
-    assert_eq!(report["productionDefaultRecallMode"], "sparse-only");
+    )?;
+    let digest = report["snapshotSha256"].as_str()?;
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || report["labelSha256"] != labels
+        || report["turnsSelected"] != 200
+        || report["provenance"] != "synthetic"
+        || report["satisfiesPrivateGate"] != false
+        || report["productionDefaultRecallMode"] != "sparse-only"
+    {
+        return None;
+    }
     for arm in ["baseline", "candidate"] {
         let data = &report[arm];
-        assert_fields(
+        fields(
             data,
             "arm recallMode migrationStatus turnsReplayed qqSends scopeLeaks
             identityDrops unexpectedDeferrals duplicateRecallsPerGen maxRecalledItemsSeen
             maxMaterialTokensSeen slice1Mismatches candidateDenseVerified recallPathCounts
             latencyNs contextCosts cohorts",
-        );
-        assert_eq!(data["arm"], arm);
-        assert_eq!(data["turnsReplayed"], 200);
-        for count in [
-            "qqSends",
-            "scopeLeaks",
-            "identityDrops",
-            "unexpectedDeferrals",
-            "duplicateRecallsPerGen",
-        ] {
-            assert_eq!(data[count], 0, "{arm} failed {count}");
+        )?;
+        if data["arm"] != arm
+            || data["turnsReplayed"] != 200
+            || [
+                "qqSends",
+                "scopeLeaks",
+                "identityDrops",
+                "unexpectedDeferrals",
+                "duplicateRecallsPerGen",
+            ]
+            .iter()
+            .any(|&name| data[name] != 0)
+            || (arm == "baseline" && data["slice1Mismatches"] != 0)
+            || data["maxRecalledItemsSeen"].as_u64()? > 5
+            || data["maxMaterialTokensSeen"].as_u64()? > 1000
+        {
+            return None;
         }
-        assert_fields(
-            &data["latencyNs"],
+        let latency = &data["latencyNs"];
+        fields(
+            latency,
             "measuredWakes p50Ns p95Ns maxNs wakeDeadlineOverruns samples gaps",
-        );
-        let samples = data["latencyNs"]["samples"].as_array().unwrap();
-        assert_eq!(
-            samples.len() as u64,
-            data["latencyNs"]["measuredWakes"].as_u64().unwrap()
-        );
+        )?;
+        let measured = latency["measuredWakes"].as_u64()?;
+        let samples = latency["samples"].as_array()?;
+        if samples.len() as u64 != measured
+            || measured < 200
+            || !latency["gaps"].as_array()?.is_empty()
+            || latency["wakeDeadlineOverruns"] != 0
+            || latency["maxNs"].as_u64()? > 250_000_000
+        {
+            return None;
+        }
         let mut last = 0;
         for sample in samples {
-            assert_fields(sample, "turn elapsedNs path overrun");
-            let turn = sample["turn"].as_u64().unwrap();
-            assert!(turn >= last && (1..=200).contains(&turn));
+            fields(sample, "turn elapsedNs path overrun")?;
+            let turn = sample["turn"].as_u64()?;
+            if turn < last
+                || !(1..=200).contains(&turn)
+                || sample["elapsedNs"].as_u64()? > 250_000_000
+                || sample["overrun"] != false
+                || !sample["path"].is_string()
+            {
+                return None;
+            }
             last = turn;
-            assert!(sample["elapsedNs"].as_u64().unwrap() <= 250_000_000);
-            assert_eq!(sample["overrun"], false);
-            assert!(sample["path"].is_string());
         }
-        let paths = data["recallPathCounts"].as_object().unwrap();
-        assert!(paths.keys().all(|key| matches!(
-            key.as_str(),
-            "VerifiedEmpty"
-                | "SparseSuccess"
-                | "HybridSuccess"
-                | "DenseFallback(Disabled)"
-                | "DenseFallback(NotConfigured)"
-                | "DenseFallback(Busy)"
-                | "DenseFallback(DeadlineExceeded)"
-                | "DenseFallback(Unavailable)"
-                | "DenseFallback(SnapshotChanged)"
-        )));
-        assert_eq!(
-            paths.values().map(|n| n.as_u64().unwrap()).sum::<u64>(),
-            data["latencyNs"]["measuredWakes"].as_u64().unwrap()
-        );
-        assert!(data["latencyNs"]["measuredWakes"].as_u64().unwrap() >= 200);
-        assert_eq!(data["latencyNs"]["wakeDeadlineOverruns"], 0);
-        assert!(data["latencyNs"]["maxNs"].as_u64().unwrap() <= 250_000_000);
-        assert!(data["maxRecalledItemsSeen"].as_u64().unwrap() <= 5);
-        assert!(data["maxMaterialTokensSeen"].as_u64().unwrap() <= 1000);
-        assert_fields(
-            &data["contextCosts"],
-            "estimatedMaterialTokensTotal maxMaterialTokensSeen
+        let paths = data["recallPathCounts"].as_object()?;
+        if !paths.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "VerifiedEmpty"
+                    | "SparseSuccess"
+                    | "HybridSuccess"
+                    | "DenseFallback(Disabled)"
+                    | "DenseFallback(NotConfigured)"
+                    | "DenseFallback(Busy)"
+                    | "DenseFallback(DeadlineExceeded)"
+                    | "DenseFallback(Unavailable)"
+                    | "DenseFallback(SnapshotChanged)"
+            )
+        }) || paths
+            .values()
+            .try_fold(0u64, |sum, n| sum.checked_add(n.as_u64()?))?
+            != measured
+        {
+            return None;
+        }
+        let costs = &data["contextCosts"];
+        fields(costs, "estimatedMaterialTokensTotal maxMaterialTokensSeen
             estimatedPromptTokensTotal estimatedToolSchemaTokensTotal estimatedRepeatedPrefixTokens estimatedUniquePromptTokens
-            observedInputTokens observedCachedInputTokens observedOutputTokens",
-        );
-        assert_fields(
-            &data["cohorts"],
+            observedInputTokens observedCachedInputTokens observedOutputTokens")?;
+        let cohorts = &data["cohorts"];
+        fields(
+            cohorts,
             "nonemptyGoldTurns nonemptyGoldHitTurns
             nonemptyGoldRecallAt5Mean nonemptyGoldIrrelevantItems emptyGoldTurns
             emptyGoldFalsePositiveTurns emptyGoldFalsePositiveRate",
-        );
-        assert_eq!(data["cohorts"]["nonemptyGoldTurns"], 2);
-        assert_eq!(data["cohorts"]["emptyGoldTurns"], 198);
-        let costs = &data["contextCosts"];
-        assert_eq!(
-            costs["estimatedPromptTokensTotal"].as_u64().unwrap(),
-            costs["estimatedRepeatedPrefixTokens"].as_u64().unwrap()
-                + costs["estimatedUniquePromptTokens"].as_u64().unwrap()
-        );
-        for count in [
-            "observedInputTokens",
-            "observedCachedInputTokens",
-            "observedOutputTokens",
-        ] {
-            assert!(costs[count].is_null());
+        )?;
+        if cohorts["nonemptyGoldTurns"] != 2
+            || cohorts["emptyGoldTurns"] != 198
+            || costs["estimatedPromptTokensTotal"].as_u64()?
+                != costs["estimatedRepeatedPrefixTokens"]
+                    .as_u64()?
+                    .checked_add(costs["estimatedUniquePromptTokens"].as_u64()?)?
+            || [
+                "observedInputTokens",
+                "observedCachedInputTokens",
+                "observedOutputTokens",
+            ]
+            .iter()
+            .any(|&field| !costs[field].is_null())
+        {
+            return None;
         }
     }
+    Some(())
 }
 
 enum BadGold {
@@ -1048,19 +1205,27 @@ enum BadGold {
 }
 
 fn seed_paired_inputs(root: &Path) -> (PathBuf, Vec<Value>) {
+    seed_pair(root, false)
+}
+
+fn seed_pair(root: &Path, include_owner: bool) -> (PathBuf, Vec<Value>) {
     seed_snapshot_runtime(&root.join("snapshot"));
     let mut turns = Vec::new();
     let mut history = String::new();
     for index in 0..2 {
         let key = format!("label-turn-{index}");
-        let conv = format!("group:{GROUP_ID}");
+        let (conv, sender) = if include_owner && index == 1 {
+            (format!("private:{OWNER_QQ}"), OWNER_QQ.to_string())
+        } else {
+            (format!("group:{GROUP_ID}"), "1001".to_owned())
+        };
         let text = if index == 0 {
             "咖啡烘焙温度记录"
         } else {
             "sensitive-query"
         };
         let event = json!({
-            "v": 1, "dir": "in", "conv": conv, "sender": {"id": "1001"},
+            "v": 1, "dir": "in", "conv": conv, "sender": {"id": sender},
             "t": 1000 + index, "mid": key, "segs": [{"k":"text","text":text}]
         });
         history.push_str(&event.to_string());
@@ -1550,7 +1715,7 @@ fn r6_replay_cli_runs_independent_synthetic_score_checks_without_runtime_inputs(
     let pass = &cases["pass"];
     assert_eq!(pass["ok"], true);
     assert_eq!(pass["failures"], json!([]));
-    assert_paired_report(pass, pass["labelSha256"].as_str().unwrap());
+    assert!(valid_paired_report(pass, pass["labelSha256"].as_str().unwrap()).is_some());
     assert_eq!(pass["maxWakeP95Ns"], 250_000_000);
     assert_eq!(pass["frozenCandidateParams"]["denseOnlyMaxDistance"], 0.153);
     assert_eq!(pass["frozenCandidateParams"]["denseOnlyMinGap"], 0.010);
@@ -1668,6 +1833,242 @@ fn r6_replay_cli_runs_independent_synthetic_score_checks_without_runtime_inputs(
         assert!(invalid.stdout.is_empty());
     }
     assert_eq!(inventory(&root), before);
+}
+
+#[test]
+fn paired_diagnostics_report_alerts_from_the_real_child() {
+    let root = RuntimeRoot::new("paired-alert");
+    let (embeddings, turns) = seed_pair(&root, true);
+    fs::write(
+        root.join("paired-gold.json"),
+        json!({
+            "version":1, "turns":turns, "labelSha256": label_digest(&turns)
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for trace in [false, true] {
+        let out = run_pair(&root, &embeddings, &[], trace);
+        assert_eq!(out.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("invalid fixture report"));
+        let Err(detail) = paired_verdict(&out, false, "control") else {
+            panic!("accepted failed pair");
+        };
+        for arm in ["baseline", "candidate"] {
+            assert!(report[arm]["qqSends"] == 1, "missing captured owner alert");
+            let counts = if trace && cfg!(all(debug_assertions, feature = "parity-clock")) {
+                "alerts=1 denied=0"
+            } else {
+                "alerts=? denied=?"
+            };
+            assert!(
+                detail.contains(&format!("{arm} sends=1 {counts}")),
+                "lost paired alert attribution"
+            );
+        }
+        let Err(delayed) = paired_verdict(&out, true, "control") else {
+            panic!("accepted unrelated delayed failure");
+        };
+        assert!(
+            delayed.contains("gate-failure"),
+            "expected recall miss hid another failure"
+        );
+    }
+}
+
+#[test]
+fn paired_diagnostics_exclude_single_and_unmodeled_runs() {
+    let root = RuntimeRoot::new("no-paired-trace");
+    let (_, turns) = seed_pair(&root, true);
+    fs::write(
+        root.join("paired-gold.json"),
+        json!({
+            "version":1, "turns":turns, "labelSha256": label_digest(&turns)
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // All inputs are synthetic. There is no dense model selector or resource directory.
+    let mut traced = Vec::new();
+    for provenance in [None, Some("private"), Some("synthetic")] {
+        let mut command = shadow_command(&root);
+        command
+            .env("HER_TEST_PAIRED_TRACE", "1")
+            .arg("--history")
+            .arg(root.join("paired-history.jsonl"));
+        if let Some(label) = provenance {
+            command
+                .args(["--paired", "--provenance", label, "--gold-labels"])
+                .arg(root.join("paired-gold.json"));
+        }
+        let out = command
+            .output()
+            .unwrap_or_else(|_| panic!("fixture launch failed"));
+        assert_public_streams(&out);
+        assert_eq!(out.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("invalid fixture report"));
+        if provenance.is_some() {
+            assert!(report["baseline"]["qqSends"] == 1 && report["candidate"]["qqSends"] == 1);
+        } else {
+            assert!(report["qqSends"] == 1);
+        }
+        if String::from_utf8_lossy(&out.stderr).contains("[paired-test]") {
+            traced.push(provenance.unwrap_or("single"));
+        }
+    }
+    assert!(
+        traced.is_empty(),
+        "trace escaped the opted-in synthetic pair on {traced:?}"
+    );
+}
+
+#[test]
+fn paired_diagnostics_classify_extra_failures_before_expected_recall_loss() {
+    let root = RuntimeRoot::new("paired-verdict-controls");
+    let mut out = run_eval_cli(&root, &["shadow", "--synthetic-score-checks", "--json"]);
+    assert!(out.status.success());
+    let doc: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("missing score cases"));
+    let cases = &doc["cases"];
+    let missed = &cases["noRecallGain"];
+    let label = missed["labelSha256"].as_str().unwrap();
+    let mut extra = missed.clone();
+    extra["failures"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("another failure"));
+    let mut partial = missed.clone();
+    partial["ok"] = Value::Null;
+    for (report, delayed, expected) in [
+        (missed, true, "unexpected-exit"),
+        (&extra, true, "gate-failure"),
+        (&extra, false, "gate-failure"),
+        (&partial, false, "invalid-report"),
+    ] {
+        out.stdout = report.to_string().into_bytes();
+        let Err(detail) = paired_verdict(&out, delayed, label) else {
+            panic!("accepted unexpected replay verdict");
+        };
+        assert!(
+            detail.contains(expected),
+            "misclassified expected recall miss"
+        );
+    }
+    out = run_eval_cli(
+        &root,
+        &["shadow", "--synthetic-score-checks", "--json", "--paired"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let pass = &cases["pass"];
+    out.stdout = pass.to_string().into_bytes();
+    let Err(detail) = paired_verdict(&out, false, pass["labelSha256"].as_str().unwrap()) else {
+        panic!("accepted wrong exit with passing report");
+    };
+    assert!(detail.contains("unexpected-exit"));
+}
+
+#[test]
+fn paired_diagnostics_exclude_untrusted_outputs_and_ambiguous_sources() {
+    let root = RuntimeRoot::new("paired-diagnostic-controls");
+    let mut out = run_eval_cli(&root, &["shadow", "--synthetic-score-checks", "--json"]);
+    assert!(out.status.success());
+    let cases: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("missing score cases"));
+    let secret = format!(
+        "private text {CONSOLE_TOKEN} {} {}",
+        "9".repeat(8),
+        root.path().display()
+    );
+    for (case, expected) in [
+        ("sparseTimeout", "timeout=1"),
+        ("sparseUnavailable", "unavailable=1"),
+        ("singleOverrun", "overruns=1"),
+        ("noRecallGain", "no-recall-gain"),
+        ("telemetry", "gaps=1"),
+    ] {
+        let mut report = cases["cases"][case].clone();
+        report["replayId"] = json!(secret);
+        report["candidate"]["arm"] = json!(secret);
+        if case != "noRecallGain" {
+            report["failures"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(secret));
+        }
+        out.stdout = report.to_string().into_bytes();
+        out.stderr = format!("{secret}\n[paired-test] candidate {secret}\n[paired-test] candidate selection\n[paired-test] candidate memory-open\n").into_bytes();
+        let Err(detail) = paired_verdict(&out, false, "control") else {
+            panic!("accepted failed report with exit zero");
+        };
+        assert!(
+            detail.contains(expected) && detail.contains("stage=memory-open"),
+            "lost read or score category"
+        );
+        assert!(
+            !detail.contains(&secret) && !detail.contains("stage=selection"),
+            "unsafe or contradictory stage"
+        );
+    }
+    out.stdout = cases["cases"]["sparseTimeout"].to_string().into_bytes();
+    out.stderr = b"[paired-test] candidate handoff\n[paired-test] candidate selection\n".to_vec();
+    let Err(detail) = paired_verdict(&out, false, "control") else {
+        panic!("accepted failed read");
+    };
+    assert!(
+        detail.contains("stage=handoff,selection"),
+        "lost inferred deadline stage"
+    );
+    let mut report = cases["cases"]["send"].clone();
+    let denied = "[paired-test] candidate denied-send\n";
+    for (stderr, counts) in [
+        (denied.to_owned(), "alerts=0 denied=1"),
+        (denied.repeat(2), "alerts=? denied=?"),
+        (format!("{secret}{denied}"), "alerts=? denied=?"),
+    ] {
+        out.stdout = report.to_string().into_bytes();
+        out.stderr = stderr.into_bytes();
+        let Err(detail) = paired_verdict(&out, false, "control") else {
+            panic!("accepted send");
+        };
+        assert!(
+            detail.contains(&format!("candidate sends=1 {counts}")),
+            "invalid send reconciliation"
+        );
+    }
+    report["candidate"]["qqSends"] = json!(secret);
+    out.stdout = report.to_string().into_bytes();
+    let Err(detail) = paired_verdict(&out, false, "control") else {
+        panic!("accepted malformed count");
+    };
+    assert!(detail.contains("candidate sends=? alerts=? denied=?") && !detail.contains(&secret));
+}
+
+#[test]
+fn paired_diagnostics_keep_exit_and_safe_stages_without_report() {
+    let root = RuntimeRoot::new("paired-missing-report");
+    let mut out = run_eval_cli(
+        &root,
+        &["shadow", "--synthetic-score-checks", "--json", "--paired"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    out.stderr =
+        b"private-text\n[paired-test] baseline memory-open\n[paired-test] candidate private-text\n"
+            .to_vec();
+    for bytes in [Vec::new(), b"private-text".to_vec()] {
+        out.stdout = bytes;
+        let Err(detail) = paired_verdict(&out, false, "control") else {
+            panic!("accepted invalid report");
+        };
+        assert!(
+            detail.starts_with("paired ordinary exit=Some(2) invalid-report")
+                && detail.contains("baseline sends=? alerts=? denied=? stage=memory-open")
+                && !detail.contains("private-text"),
+            "lost safe evidence on invalid report"
+        );
+    }
 }
 
 #[test]
@@ -1828,7 +2229,7 @@ fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
 
     let before = inventory(&root);
     let spot_out_path = root.join("paired-spot-checks.json");
-    let pass_out = paired_cli(
+    let pass_out = run_pair(
         &root,
         &emb_ok_path,
         &[
@@ -1837,51 +2238,38 @@ fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
             "--provenance",
             "synthetic",
         ],
+        true,
     );
-    assert_eq!(
-        pass_out.status.code(),
-        Some(0),
-        "paired synthetic gate failed"
-    );
+    let rep =
+        paired_verdict(&pass_out, false, &gold_sha).unwrap_or_else(|detail| panic!("{detail}"));
     let mut after = inventory(&root);
     assert!(after
         .remove(Path::new("paired-spot-checks.json"))
         .is_some_and(|item| !item.0));
-    assert_eq!(
-        after, before,
+    assert!(
+        after == before,
         "sampled replay changed another file or left temporary artifacts"
     );
-    let rep: Value = serde_json::from_slice(&pass_out.stdout).expect("paired json");
-    assert_paired_report(&rep, &gold_sha);
-    assert_eq!(rep["ok"], true);
-    assert_eq!(rep["candidate"]["candidateDenseVerified"], true);
-    assert!(rep["failures"].as_array().unwrap().is_empty());
-    assert!(
-        rep["candidate"]["cohorts"]["nonemptyGoldRecallAt5Mean"]
-            .as_f64()
-            .unwrap()
-            > rep["baseline"]["cohorts"]["nonemptyGoldRecallAt5Mean"]
-                .as_f64()
-                .unwrap()
-    );
-    let spot_doc: Value = serde_json::from_slice(&fs::read(&spot_out_path).unwrap()).unwrap();
+    let spot = fs::read(&spot_out_path).unwrap_or_else(|_| panic!("missing private sample"));
+    let spot_doc: Value =
+        serde_json::from_slice(&spot).unwrap_or_else(|_| panic!("invalid private sample"));
     assert_fields(
         &spot_doc,
         "artifactClass audience publishable recallMode provenance replayId
         snapshotSha256 syntheticEmbeddingsSha256 baselineSampleCount baselineSamples candidateSampleCount candidateSamples",
     );
-    assert_eq!(spot_doc["artifactClass"], "private-spot-check");
-    assert_eq!(spot_doc["audience"], "private-local-only");
-    assert_eq!(spot_doc["publishable"], false);
-    assert_eq!(spot_doc["recallMode"], "paired-gate3");
+    assert!(spot_doc["artifactClass"] == "private-spot-check");
+    assert!(spot_doc["audience"] == "private-local-only");
+    assert!(spot_doc["publishable"] == false);
+    assert!(spot_doc["recallMode"] == "paired-gate3");
     for name in [
         "provenance",
         "replayId",
         "snapshotSha256",
         "syntheticEmbeddingsSha256",
     ] {
-        assert_eq!(
-            spot_doc[name], rep[name],
+        assert!(
+            spot_doc[name] == rep[name],
             "private sample must belong to this replay"
         );
     }
@@ -1959,47 +2347,21 @@ fn paired_gate3_cli_synthetic_200_turn_and_overrun_floor_controls() {
     )
     .unwrap();
     let unsampled = inventory(&root);
-    let overrun_out = paired_cli(
+    let overrun_out = run_pair(
         &root,
         &emb_overrun_path,
         &["--replay-id", "delayed-synthetic"],
+        true,
     );
-    assert_eq!(overrun_out.status.code(), Some(1));
-    assert_eq!(
-        inventory(&root),
-        unsampled,
+    let overrun_rep =
+        paired_verdict(&overrun_out, true, &gold_sha).unwrap_or_else(|detail| panic!("{detail}"));
+    assert!(
+        inventory(&root) == unsampled,
         "sampling-off replay changed inputs or left output"
     );
-    let overrun_rep: Value = serde_json::from_slice(&overrun_out.stdout).unwrap();
-    assert_paired_report(&overrun_rep, &gold_sha);
-    assert_eq!(overrun_rep["replayId"], "delayed-synthetic");
-    assert_eq!(overrun_rep["snapshotSha256"], rep["snapshotSha256"]);
-    assert_ne!(
-        overrun_rep["syntheticEmbeddingsSha256"],
-        rep["syntheticEmbeddingsSha256"]
-    );
-    assert_eq!(overrun_rep["ok"], false);
-    assert!(overrun_rep["failures"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|issue| {
-            issue
-                .as_str()
-                .is_some_and(|reason| reason.contains("did not strictly improve"))
-        }));
-    assert!(
-        overrun_rep["candidate"]["latencyNs"]["p95Ns"]
-            .as_u64()
-            .unwrap()
-            <= 250_000_000
-    );
-    assert!(
-        overrun_rep["candidate"]["recallPathCounts"]["DenseFallback(DeadlineExceeded)"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 1
-    );
+    assert!(overrun_rep["replayId"] == "delayed-synthetic");
+    assert!(overrun_rep["snapshotSha256"] == rep["snapshotSha256"]);
+    assert!(overrun_rep["syntheticEmbeddingsSha256"] != rep["syntheticEmbeddingsSha256"]);
 
     // Failing control 2: relaxed floor and synthetic provenance mislabeling fail closed (exit 2).
     let bad_thr_path = root.join("relaxed-thresholds.json");
