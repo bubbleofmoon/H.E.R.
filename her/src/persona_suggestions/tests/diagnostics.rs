@@ -121,6 +121,43 @@ fn scored(control: Control) -> Result<FaithfulnessReport, String> {
 }
 
 #[test]
+fn missing_budget_checkpoint_does_not_reject_a_manual_proposal() {
+    let (fix, item) = pending_manual("manual-busy", false);
+    let before = crate::persona::load(&fix.context).unwrap();
+    BUSY_CHECKPOINT.set(Some(ScenarioOperation::BudgetCompaction));
+    let (result, detail) =
+        observe(|| approve(&fix.context, &item, &crate::persona::open_authority));
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    assert!(
+        find_persona_suggestion(&reopened, "ps1").unwrap().as_ref() == Some(&item),
+        "unmeasured checkpoint changed the pending proposal: {detail}"
+    );
+    assert!(matches!(result, Err((500, _))));
+    assert_eq!(detail, "gate=error phase=baseline stage=BudgetCompaction");
+    assert!(crate::persona::load(&reopened).unwrap() == before);
+    assert!(manual_outcomes(&reopened).is_empty());
+}
+
+#[test]
+fn missing_idle_checkpoint_cannot_make_an_automatic_edit_look_better() {
+    let (fix, _, args) = automatic_fixture("auto-busy");
+    let before = crate::persona::load(&fix.context).unwrap();
+    let cfg = fix.context.load_config().unwrap();
+    BUSY_CHECKPOINT.set(Some(ScenarioOperation::IdleRotation));
+    let (result, detail) = observe(|| submit_from_tool(&fix.context, &cfg, "private:8808", &args));
+    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+    let row = find_persona_suggestion(&reopened, "ps1").unwrap().unwrap();
+    assert!(
+        row["status"] == "pending" && row["queueReason"] == "interrupted-evaluation",
+        "unmeasured baseline settled an automatic edit: {detail}"
+    );
+    assert!(result.is_err() && row.get("applicationId").is_none());
+    assert_eq!(detail, "gate=error phase=baseline stage=IdleRotation");
+    assert!(crate::persona::load(&reopened).unwrap() == before);
+    assert!(manual_outcomes(&reopened).is_empty());
+}
+
+#[test]
 fn approval_diagnostics_distinguish_worker_error_from_committed_rejection() {
     let open = &crate::persona::open_authority;
     let (fix, item) = pending_manual("diagnostic-error", false);

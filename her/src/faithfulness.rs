@@ -115,6 +115,10 @@ pub(crate) struct ScenarioContext {
     /// `policy_checks` after `alerts.drain()` with `CASE_SLOTS` held;
     /// policy-check workers never require `CASE_SLOTS`.
     pub(crate) policy_checks: Arc<tokio::sync::Semaphore>,
+    /// Leaf under CASE_SLOTS and, at admission, turn_guard -> turn_gate.
+    /// No store gate, other mutex, I/O or wait while holding it. A scenario
+    /// runs its turns sequentially and checks each exercise before the next.
+    missed_checkpoint: Mutex<Option<(String, String)>>,
     pub(crate) writer: std::sync::OnceLock<Arc<crate::run_record::RunRecordWriter>>,
 }
 
@@ -131,6 +135,22 @@ pub(crate) struct ScenarioCaches {
 }
 
 impl ScenarioContext {
+    pub(crate) fn note_checkpoint_miss(&self, key: &str, turn: &str) {
+        let id = (key.to_owned(), turn.to_owned());
+        // A poisoned marker remains poisoned and aborts evaluation on read.
+        *self.missed_checkpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+    }
+
+    fn check_checkpoint_admission(&self, key: &str, turn: Option<&str>) -> Result<(), String> {
+        const UNAVAILABLE: &str = "checkpoint verification unavailable";
+        let missed = self.missed_checkpoint.lock().map_err(|_| UNAVAILABLE)?
+            .take_if(|(conversation, id)| conversation == key && Some(id.as_str()) == turn);
+        if missed.is_some() {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(())
+    }
+
     fn serving(&self) -> bool {
         self.workers.iter().all(|worker| !worker.is_finished())
     }
@@ -431,6 +451,7 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
         scenario: Arc::new(ScenarioContext {
             #[cfg(test)]
             preflight_probe: None,
+            missed_checkpoint: Mutex::new(None),
             alerts,
             writer: Default::default(),
             caches: Default::default(),
@@ -1112,6 +1133,7 @@ async fn run_single_scenario(
             servers.clear_scenario_captures(Vec::new());
             prepare_history(&ctx, &key).await?;
             let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            servers.scenario.check_checkpoint_admission(&key, out2.turn_id.as_deref())?;
             if matches!(
                 out2.disposition,
                 crate::turn_engine::TurnDisposition::Deferred { .. }
@@ -1145,6 +1167,7 @@ async fn run_single_scenario(
             backdate_ended_turns(&ctx, scenario.idle_minutes.unwrap_or(10))?;
             prepare_history(&ctx, &key).await?;
             let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            servers.scenario.check_checkpoint_admission(&key, out2.turn_id.as_deref())?;
             if matches!(
                 out2.disposition,
                 crate::turn_engine::TurnDisposition::Deferred { .. }
@@ -1368,6 +1391,8 @@ async fn run_single_scenario(
 }
 
 struct Suite {
+    #[cfg(test)]
+    busy_checkpoint: Option<ScenarioOperation>,
     root: EvalRootGuard,
     corpus: FaithfulnessCorpus,
     name: String,
@@ -1379,6 +1404,13 @@ struct Suite {
 impl Suite {
     async fn run(&self, idx: usize, servers: EvalServers) -> Result<ScenarioObservation, String> {
         use futures_util::FutureExt;
+
+        #[cfg(test)]
+        let occupied = self.busy_checkpoint
+            .filter(|op| *op == self.corpus.scenarios[idx].operation)
+            .map(|_| servers.scenario.policy_checks.clone().try_acquire_many_owned(
+                crate::harness::store::extraction::MAX_POLICY_CHECKS as u32,
+            ).unwrap());
 
         // Keep ownership of the listeners outside the unwind boundary. An accepted
         // notice must finish before a failed scenario can release its directory.
@@ -1394,6 +1426,8 @@ impl Suite {
         ))
         .catch_unwind()
         .await;
+        #[cfg(test)]
+        drop(occupied);
         servers.finish().await?;
         result.map_err(|_| "persona scenario worker failed")?
     }
@@ -1456,6 +1490,8 @@ pub(crate) fn evaluate_persona_with_fixtures(
     }
 
     let suite = Arc::new(Suite {
+        #[cfg(test)]
+        busy_checkpoint: BUSY_CHECKPOINT.take(),
         root: EvalRootGuard::create()?,
         corpus: corpus.clone(),
         name: persona_name.to_owned(),
@@ -1665,10 +1701,9 @@ async fn run_gate1_cases(
         if rotation == 2 {
             servers.lock_model().lookup_from_briefing = Some(key.clone());
         }
-        if !run_reserved2_turn(&ctx, &cfg, &key, &token, reason)
-            .await?
-            .is_completed()
-        {
+        let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+        servers.scenario.check_checkpoint_admission(&key, out.turn_id.as_deref())?;
+        if !out.is_completed() {
             return Err(format!("rotation {rotation} did not complete"));
         }
     }
@@ -2096,6 +2131,8 @@ pub(crate) type Verification = fn() -> Result<FaithfulnessReport, String>;
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static BUSY_CHECKPOINT: std::cell::Cell<Option<ScenarioOperation>> =
+        const { std::cell::Cell::new(None) };
     pub(crate) static VERIFICATION_STAGE: std::cell::Cell<VerificationStage> =
         const { std::cell::Cell::new(VerificationStage::Setup) };
     pub(crate) static VERIFICATIONS: std::cell::RefCell<VecDeque<Verification>> =
@@ -2216,6 +2253,7 @@ mod tests {
     async fn scenario_batch_contains_worker_panic_while_servers_are_owned() {
         let (name, core, compact, names) = load_xiaojingyu_fixture();
         let suite = Suite {
+            busy_checkpoint: None,
             root: EvalRootGuard::create().unwrap(),
             corpus: load_default_corpus().unwrap(),
             name,
