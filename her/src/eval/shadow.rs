@@ -192,6 +192,8 @@ pub(crate) struct ShadowCapture {
     pub(crate) dense_model: Option<her_memory::DenseModel>,
     pub(crate) model_resources: Option<std::sync::Arc<dyn her_memory::ModelResources>>,
     pub(crate) recall_config: her_memory::RecallConfig,
+    #[cfg(test)]
+    pub(crate) expire_sparse: AtomicBool,
 }
 
 impl std::fmt::Debug for ShadowCapture {
@@ -349,6 +351,7 @@ impl ShadowCapture {
             dense_model,
             model_resources,
             recall_config,
+            expire_sparse: AtomicBool::new(false),
         }
     }
 
@@ -1554,6 +1557,8 @@ fn run_arm_in_root(
             dense_model,
             model_resources,
             recall_config,
+            #[cfg(test)]
+            expire_sparse: AtomicBool::new(false),
         }));
 
         if ctx.shadow.as_ref().is_some_and(|capture| capture.dense_model.is_some())
@@ -1691,7 +1696,7 @@ fn run_arm_in_root(
             };
             let recent_list = recents.entry(turn.conv.clone()).or_default();
             #[cfg(test)]
-            let seq = probe.as_ref().map_or(seq, |p| p.resume(recent_list));
+            let seq = probe.as_ref().map_or(seq, |p| p.resume(recent_list, seq, &ctx));
             let msg_val = write_turn_social_state(&ctx, &turn.conv, turn, seq, recent_list, full_text_cap)?;
 
             let (prev_gen, prev_recalled) = read_wake_briefing_state(&ctx, &turn.conv, &token, None)?;
@@ -1842,6 +1847,10 @@ fn run_arm_in_root(
             in_process_model_requests += captured.len();
             #[cfg(test)]
             if let Some(p) = &probe {
+                assert!(
+                    !ctx.shadow.as_ref().unwrap().expire_sparse.load(Ordering::Relaxed),
+                    "the scheduled sparse query never reached SQL"
+                );
                 p.observe(&captured);
             }
             let mut prompt_tokens = 0;
@@ -2731,6 +2740,7 @@ mod tests {
             dense_model: None,
             model_resources: None,
             recall_config: her_memory::RecallConfig::default(),
+            expire_sparse: AtomicBool::new(false),
         });
         ctx.shadow = Some(capture.clone());
         let refreshed = ctx.refreshed().unwrap();

@@ -1199,6 +1199,14 @@ fn collect_wake_snapshot_on_store(
             Err(_) => Err("memory index hint unavailable".to_string()),
         }
     })??;
+    #[cfg(test)]
+    let deadline = if context.shadow.as_ref().is_some_and(|arm| {
+        arm.expire_sparse.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }) {
+        Instant::now() - Duration::from_millis(1)
+    } else {
+        deadline
+    };
     let snap_res = run_bounded_sql(store.conn(), deadline, || {
         her_memory::prepare_sparse_snapshot_within(
             &reader,
@@ -1715,7 +1723,7 @@ fn assemble_core(
             stage = "sparse snapshot";
             let (sparse_snapshot, index_hint, recall_error) = if memory_enabled && failure.is_none()
             {
-                collect_wake_snapshot_on_store(
+                match collect_wake_snapshot_on_store(
                     context,
                     store,
                     key,
@@ -1725,7 +1733,18 @@ fn assemble_core(
                     &mut recall_cfg,
                     want_dense,
                     wake_deadline,
-                )?
+                ) {
+                    // Only optional Material failed. Delivery still rechecks the
+                    // Relationship sections read under this Wake's credentials.
+                    Err(err) if matches!(source, WakeSource::Live) && credentials.is_some() => {
+                        let (mut fallback, held) =
+                            fallback_initial(Some(classify_store_error(&err)), effective_held);
+                        fallback.impression_groups = impression_groups;
+                        fallback.shared_history_groups = shared_history_groups;
+                        return Ok((fallback, held));
+                    }
+                    result => result?,
+                }
             } else {
                 (None, (0, Vec::new()), None)
             };
