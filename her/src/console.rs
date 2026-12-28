@@ -363,6 +363,27 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
     )
 }
 
+#[cfg(test)]
+pub(crate) fn read_onebot_fixture_request(
+    stream: &mut TcpStream,
+    timeout: std::time::Duration,
+) -> Option<Request> {
+    let request = read_request_with_timeouts(stream, timeout, timeout).ok()?;
+    let length = request
+        .headers
+        .get("content-length")?
+        .parse::<usize>()
+        .ok()?;
+    // Outside ACL routes the console accepts early EOF and uses lossy UTF-8.
+    // These synthetic requests never contain a literal replacement character.
+    (request.method == "POST"
+        && !request.headers.contains_key("transfer-encoding")
+        && !request.body_too_large
+        && request.body.len() == length
+        && !request.body.contains(char::REPLACEMENT_CHARACTER))
+    .then_some(request)
+}
+
 fn apply_read_deadline(
     stream: &TcpStream,
     per_read: std::time::Duration,
