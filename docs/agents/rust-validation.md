@@ -80,3 +80,11 @@ Preview race tests report the scheduled phase and HTTP status. Both timely cases
 Persona approval tests separate an evaluator error from a gate verdict and the outcome of settlement. A rejected proposal can still encounter a stale approval budget.
 
 For paired synthetic fixture tests, debug `parity-clock` builds accept `HER_TEST_PAIRED_TRACE=1` on the child process. The trace uses fixed stderr codes for read stages, admitted alerts and denied sends. Stages describe an arm, since a reader may finish late. Both action sources count toward `qqSends`. Neither implies delivery. Missing or contradictory evidence is shown as `?`. Never paste raw child output, identifiers, paths or preview content into assertion messages.
+
+## Visual read diagnostics
+
+Run the complete `chat_mode_e2e` target both with default features and with `--features parity-clock`. The visual submission fixtures pipe the candidate's stderr and discard everything except complete fixed-code records. Only debug parity candidates with `HER_TEST_VISUAL_READ_TRACE=1` emit a summary for each synchronous final read. The three fields describe the first retry, the last settings stage or deadline, and the authority result. An interrupted SQL statement alone does not establish a lock or timeout. Never include raw child output or request data in failures.
+
+Hold both opening responses and release unread calls separately. Only a loopback request carrying the matching successful unread result proves submission. An allowed snapshot alone does not. Treat absent or ambiguous trace evidence as unknown. In ordinary builds the trace is unavailable and the request and ledger checks still apply. Negative controls must observe the same turn ending, with the candidate alive. Breaking disposable configuration may refuse a turn before its final read. Use `menu_final_snapshot` unit tests to verify that boundary, including transient retry and withdrawal.
+
+In the withdrawal control the writer issues one autocommit update inside the first reader snapshot. Check the permission before that write and again on the reopened reader. On a timeout, preserve the attempt count and final read classification. Phase offsets use the original read start and cover the first and second snapshots and the entire write call. Missing phases are unknown. The write interval cannot identify individual transaction costs.
