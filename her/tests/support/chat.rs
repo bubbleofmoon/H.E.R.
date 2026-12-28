@@ -747,6 +747,21 @@ fn hide_window(command: &mut Command) {
     let _ = command;
 }
 
+// The visual submission fixtures only accept complete, fixed-code records.
+fn visual_read_code(line: &[u8]) -> Option<&str> {
+    let code = std::str::from_utf8(line).ok()?.strip_prefix("visual_read ")?;
+    let mut fields = code.split(' ');
+    match (fields.next()?, fields.next()?, fields.next()?, fields.next()) {
+        (
+            "direct" | "admission_retry" | "sql_retry",
+            "config" | "admission" | "admission_transient" | "sql" | "sql_transient" | "deadline" | "interrupted" | "overlay" | "ready",
+            "allowed" | "revoked" | "unavailable",
+            None,
+        ) => Some(code),
+        _ => None,
+    }
+}
+
 struct Rig {
     root: PathBuf,
     console_port: u16,
@@ -755,13 +770,15 @@ struct Rig {
     gateway: Arc<Mutex<Gateway>>,
     console: Child,
     candidate: Option<Child>,
+    visual_trace: Option<std::sync::mpsc::Sender<String>>,
+    visual_drain: Option<thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if thread::panicking() {
+        if thread::panicking() && self.visual_trace.is_none() {
             for name in ["candidate-out.log", "candidate-err.log", "console-out.log", "console-err.log"] {
                 let text = fs::read_to_string(self.root.join(name)).unwrap_or_default();
                 let tail: Vec<&str> = text.lines().rev().take(60).collect();
@@ -772,9 +789,11 @@ impl Drop for Rig {
             let _ = c.kill();
             let _ = c.wait();
         }
+        let drained = self.visual_drain.take().is_none_or(|drain| drain.join().is_ok());
         let _ = self.console.kill();
         let _ = self.console.wait();
         let _ = fs::remove_dir_all(&self.root);
+        assert!(drained || thread::panicking(), "visual trace reader failed");
     }
 }
 
@@ -862,7 +881,7 @@ impl Rig {
         }
         drop(reservation);
         let console = spawn_console(&root, console_port);
-        let mut rig = Self { root, console_port, model, gateway, console, candidate: None, stop };
+        let mut rig = Self { root, console_port, model, gateway, console, candidate: None, visual_trace: None, visual_drain: None, stop };
         console_fixture::wait_for_console(
             &mut rig.console,
             &mut rig.console_port,
@@ -895,7 +914,15 @@ impl Rig {
             .env("HOME", &ambient).env("USERPROFILE", &ambient)
             .env("APPDATA", ambient.join("Roaming")).env("LOCALAPPDATA", ambient.join("Local"))
             .stdout(Stdio::from(log("candidate-out.log")))
-            .stderr(Stdio::from(log("candidate-err.log")));
+            .env_remove("HER_TEST_VISUAL_READ_TRACE");
+        if self.visual_trace.is_some() {
+            command.stderr(Stdio::piped());
+            if cfg!(all(debug_assertions, feature = "parity-clock")) {
+                command.env("HER_TEST_VISUAL_READ_TRACE", "1");
+            }
+        } else {
+            command.stderr(Stdio::from(log("candidate-err.log")));
+        }
         command.env_remove("HER_TEST_MEDIA_WINDOW");
         if let Some(width) = media_window {
             command.env("HER_TEST_MEDIA_WINDOW", width.to_string());
@@ -906,6 +933,26 @@ impl Rig {
         }
         hide_window(&mut command);
         self.candidate = Some(command.spawn().expect("spawn candidate"));
+        if let Some(tx) = self.visual_trace.clone() {
+            use std::io::BufRead;
+            let stderr = self.candidate.as_mut().unwrap().stderr.take().unwrap();
+            self.visual_drain = Some(thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stderr);
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) => break,
+                        Err(_) => panic!("visual trace pipe failed"),
+                        Ok(_) => {
+                            if let Some(code) = line.strip_suffix(b"\n").and_then(visual_read_code) {
+                                let _ = tx.send(code.to_owned());
+                            }
+                        }
+                    }
+                }
+            }));
+        }
         // Wait for the gateway connection to exist before events are pushed.
         assert!(wait_for(LONG, || fs::read_to_string(self.root.join("candidate-out.log")).unwrap_or_default().contains("connected")), "bridge never connected");
     }
@@ -1295,6 +1342,7 @@ fn spawn_console(root: &Path, port: u16) -> Child {
         .arg("--console-serve").arg("--console-port").arg(port.to_string())
         .arg("--runtime-root").arg(root)
         .env_remove("HER_RUNTIME_ROOT")
+        .env_remove("HER_TEST_VISUAL_READ_TRACE")
         .env("HOME", &ambient).env("USERPROFILE", &ambient)
         .env("APPDATA", ambient.join("Roaming")).env("LOCALAPPDATA", ambient.join("Local"))
         .stdout(Stdio::from(fs::OpenOptions::new().create(true).append(true).open(root.join("console-out.log")).unwrap()))

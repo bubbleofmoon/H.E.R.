@@ -270,6 +270,33 @@ impl Tools {
         offered: &[Tool],
         deadline: std::time::Instant,
     ) -> Result<Value, CheckError> {
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        let scope = crate::runtime::submission_trace::Scope::begin();
+        let result = self.read_submission_view(context, offered, deadline);
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        if let Some(scope) = scope {
+            let outcome = match &result {
+                Ok(_) => "allowed",
+                Err(CheckError::Unavailable(_)) => "unavailable",
+                Err(CheckError::Revoked(_)) => "revoked",
+            };
+            let code = format!("{} {outcome}", scope.summary());
+            #[cfg(test)]
+            tests::LAST_SUBMISSION.set(Some(code));
+            #[cfg(not(test))]
+            eprintln!("visual_read {code}");
+        }
+        result
+    }
+
+    fn read_submission_view(
+        &self,
+        context: &RuntimeContext,
+        offered: &[Tool],
+        deadline: std::time::Instant,
+    ) -> Result<Value, CheckError> {
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        use crate::runtime::submission_trace::{stage, Stage};
         let context = context.without_read_retries();
         let unavailable = |stage: &str| {
             CheckError::Unavailable(format!("model view unavailable at submission ({stage})"))
@@ -292,6 +319,8 @@ impl Tools {
         let (raw, learning) = context
             .load_config_document_now_with_menu(deadline, voice_conversation, learning_conversation)
             .map_err(|_| unavailable("settings"))?;
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        stage(Stage::Ready);
         let mode = crate::social_state::mode_stamp_now(&context)
             .map_err(|_| unavailable("mode"))?
             .mode;
@@ -323,6 +352,8 @@ impl Tools {
         let view = crate::model_view::with_blacklist_checked(&context, &cfg)
             .map_err(|_| unavailable("filter"))?;
         if std::time::Instant::now() >= deadline {
+            #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+            stage(Stage::FinalDeadline);
             return Err(unavailable("deadline"));
         }
         Ok(view)
@@ -1760,6 +1791,31 @@ mod tests {
         assert!(matches!(admin.model_tools(), Err(CheckError::Revoked(_))));
     }
 
+    thread_local! {
+        pub(super) static LAST_SUBMISSION: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn expect_trace(expected: &str) {
+        assert!(LAST_SUBMISSION.take().as_deref() == Some(expected), "unexpected final read classification");
+    }
+
+    #[test]
+    fn menu_final_snapshot_distinguishes_expiry_admission_and_config() {
+        let fixture = Fixture::new("snapshot-stages", "mimic");
+        let tools = fixture.capture(crate::config::Mode::Mimic, GROUP_KEY).unwrap();
+        let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
+        let refuse = |deadline, code| {
+            assert!(matches!(tools.submission_view(&fixture.context, &menu, deadline), Err(CheckError::Unavailable(_))));
+            expect_trace(code);
+        };
+        refuse(std::time::Instant::now(), "direct deadline unavailable");
+        let bound = || std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET;
+        std::fs::write(fixture.root.join("data/settings.db"), b"bad").unwrap();
+        refuse(bound(), "direct admission unavailable");
+        std::fs::write(fixture.root.join("config/config.json"), b"bad").unwrap();
+        refuse(bound(), "direct config unavailable");
+    }
+
     #[test]
     fn menu_final_snapshot_cannot_outlive_its_deadline_after_settings() {
         use std::sync::mpsc;
@@ -1782,10 +1838,78 @@ mod tests {
         });
         let result = tools.submission_view(&fixture.context, &menu, deadline);
         crate::runtime::MODE_READ_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+        expect_trace("direct deadline unavailable");
         assert_eq!(observed.try_recv().unwrap(), std::time::Duration::ZERO);
         assert!(Instant::now() >= deadline);
         assert!(matches!(result, Err(CheckError::Unavailable(_))),
             "an expired authority snapshot was accepted after the mode read");
+    }
+
+    struct OverlayHook;
+
+    impl Drop for OverlayHook {
+        fn drop(&mut self) {
+            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    #[derive(Default)]
+    struct SubmissionTiming {
+        started: std::cell::Cell<Option<std::time::Instant>>,
+        first: std::cell::Cell<Option<std::time::Instant>>,
+        write_start: std::cell::Cell<Option<std::time::Instant>>,
+        write_return: std::cell::Cell<Option<std::time::Instant>>,
+        second: std::cell::Cell<Option<std::time::Instant>>,
+    }
+
+    impl SubmissionTiming {
+        fn phases(&self) -> String {
+            let start = self.started.get().unwrap();
+            let offset = |phase: &std::cell::Cell<Option<std::time::Instant>>| {
+                phase.get().map(|at| format!("{:?}", at.duration_since(start)))
+                    .unwrap_or_else(|| "missing".into())
+            };
+            format!(
+                "first={} write_start={} write_return={} second={}",
+                offset(&self.first), offset(&self.write_start),
+                offset(&self.write_return), offset(&self.second),
+            )
+        }
+
+        fn check(
+            &self, bound: std::time::Instant,
+            returned: std::time::Instant, failures: usize, code: i32, revoke: bool, reads: usize,
+        ) {
+            assert!(
+                returned < bound,
+                "submission took {:?} for {failures} failures (code {code}, revoke {revoke}, reads {reads}, final={} {})",
+                returned.duration_since(self.started.get().unwrap()),
+                LAST_SUBMISSION.take().as_deref().unwrap_or("unknown"),
+                self.phases(),
+            );
+        }
+    }
+
+    #[test]
+    fn menu_final_snapshot_timeout_preserves_the_read_trace() {
+        use std::time::{Duration, Instant};
+
+        let started = Instant::now();
+        let bound = started + crate::briefing::WAKE_RECALL_BUDGET;
+        LAST_SUBMISSION.set(Some("direct deadline unavailable".into()));
+        let failure = std::panic::catch_unwind(|| {
+            let timing = SubmissionTiming::default();
+            timing.started.set(Some(started));
+            timing.first.set(Some(started + Duration::from_millis(1)));
+            timing.write_start.set(Some(started + Duration::from_millis(2)));
+            timing.write_return.set(Some(started + Duration::from_millis(3)));
+            timing.check(bound, bound, 1, rusqlite::ffi::SQLITE_BUSY, true, 1);
+        }).expect_err("deadline equality was accepted");
+        let text = failure.downcast_ref::<String>().expect("missing timeout diagnostic");
+        assert!(text.contains("submission took") && text.contains("reads 1"));
+        assert!(text.contains("final=direct deadline unavailable"), "missing final read trace");
+        assert!(text.contains("first=1ms write_start=2ms write_return=3ms second=missing"));
+        assert!(LAST_SUBMISSION.take().is_none());
     }
 
     #[test]
@@ -1812,51 +1936,78 @@ mod tests {
             // The writer is part of the stimulus. Open it before the read's
             // deadline, but revoke only inside the first live read snapshot.
             let writer = revoke.then(|| {
-                let writer = rusqlite::Connection::open(context.data_dir().join("settings.db")).unwrap();
-                writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let writer = rusqlite::Connection::open(context.data_dir().join("settings.db"))
+                    .unwrap_or_else(|_| panic!("writer_open"));
+                assert!(writer.busy_timeout(std::time::Duration::ZERO).is_ok(), "writer_timeout");
                 writer
             });
+            let phases = Rc::new(SubmissionTiming::default());
+            let timing = phases.clone();
+            let hook = OverlayHook;
             crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move |tx| {
                     let current = observed.get() + 1;
                     observed.set(current);
-                    let wait: i64 = tx.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+                    if current == 1 {
+                        timing.first.set(Some(Instant::now()));
+                    } else if current == 2 {
+                        timing.second.set(Some(Instant::now()));
+                    }
+                    let wait: i64 = tx.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                        .unwrap_or_else(|_| panic!("reader_timeout"));
                     assert_eq!(wait, 0, "the final snapshot must not queue on a writer");
+                    if let Some(other) = &writer {
+                        let value: String = tx.query_row(
+                            "SELECT value FROM conversation_settings WHERE conversation=?1 AND key='conversation.voiceTts'",
+                            [GROUP_KEY], |row| row.get(0),
+                        ).unwrap_or_else(|_| panic!("reader_permission"));
+                        if current == 1 {
+                            assert!(value == "true", "withdrawal visible before commit");
+                            timing.write_start.set(Some(Instant::now()));
+                            let changed = other.execute(
+                                "UPDATE conversation_settings SET value='false' WHERE conversation=?1 AND key='conversation.voiceTts'",
+                                [GROUP_KEY],
+                            );
+                            timing.write_return.set(Some(Instant::now()));
+                            assert!(matches!(changed, Ok(1)), "writer_update final=unknown {}", timing.phases());
+                        } else {
+                            assert!(value == "false", "withdrawal missing after reopen");
+                        }
+                    }
                     if current > failures {
                         return Ok(());
-                    }
-                    if let Some(other) = writer.as_ref().filter(|_| current == 1) {
-                        assert_eq!(other.execute(
-                            "UPDATE conversation_settings SET value='false' WHERE conversation=?1 AND key='conversation.voiceTts'",
-                            [GROUP_KEY],
-                        )?, 1);
                     }
                     Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None))
                 }));
             });
+            LAST_SUBMISSION.set(None);
             let started = Instant::now();
+            phases.started.set(Some(started));
             let bound = started + crate::briefing::WAKE_RECALL_BUDGET;
             let result = tools.submission_view(context, &menu, bound);
             let returned = Instant::now();
-            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
-            assert!(
-                returned < bound,
-                "submission took {:?} for {failures} failures (code {code}, revoke {revoke}, reads {})",
-                returned.duration_since(started),
-                reads.get(),
-            );
+            drop(hook);
+            phases.check(bound, returned, failures, code, revoke, reads.get());
             (result, reads.get())
         };
         let (recovered, reads) = submit(1, rusqlite::ffi::SQLITE_BUSY, false);
+        expect_trace("sql_retry ready allowed");
         assert!(recovered.is_ok(), "a brief settings transition lost an otherwise valid submission");
         assert_eq!(reads, 2);
         let (persistent, reads) = submit(3, rusqlite::ffi::SQLITE_BUSY, false);
-        assert!(persistent.is_err());
+        expect_trace("sql_retry sql_transient unavailable");
+        assert!(matches!(persistent, Err(CheckError::Unavailable(_))));
         assert_eq!(reads, 2);
         let (invalid, reads) = submit(1, rusqlite::ffi::SQLITE_CORRUPT, false);
-        assert!(invalid.is_err());
+        expect_trace("direct sql unavailable");
+        assert!(matches!(invalid, Err(CheckError::Unavailable(_))));
+        assert_eq!(reads, 1);
+        let (interrupted, reads) = submit(1, rusqlite::ffi::SQLITE_INTERRUPT, false);
+        expect_trace("direct interrupted unavailable");
+        assert!(matches!(interrupted, Err(CheckError::Unavailable(_))));
         assert_eq!(reads, 1);
         let (revoked, reads) = submit(1, rusqlite::ffi::SQLITE_BUSY, true);
+        expect_trace("sql_retry ready revoked");
         assert!(matches!(revoked, Err(CheckError::Revoked(_))));
         assert_eq!(reads, 2);
     }

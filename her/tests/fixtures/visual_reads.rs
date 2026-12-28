@@ -157,14 +157,16 @@ fn outcome(request: &Value, id: &str) -> Value {
         .iter()
         .rfind(|m| m["role"] == "tool" && m["tool_call_id"] == id)
         .expect("matching tool result");
-    let outcome: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
-    assert_ne!(outcome["isError"], true, "{outcome}");
+    let outcome: Value = serde_json::from_str(result["content"].as_str().unwrap())
+        .unwrap_or_else(|_| panic!("malformed tool result"));
+    assert!(outcome["isError"] != true, "unsuccessful tool result");
     outcome
 }
 
 fn packet(request: &Value, id: &str) -> Value {
     let outcome = outcome(request, id);
-    serde_json::from_str(outcome["content"][0]["text"].as_str().unwrap()).unwrap()
+    serde_json::from_str(outcome["content"][0]["text"].as_str().unwrap())
+        .unwrap_or_else(|_| panic!("malformed tool packet"))
 }
 
 fn visual_parts<'a>(request: &'a Value, after: &str) -> &'a [Value] {
@@ -176,7 +178,7 @@ fn visual_parts<'a>(request: &'a Value, after: &str) -> &'a [Value] {
     let block = messages
         .get(last + 1)
         .expect("missing automatic visual input after the tool group");
-    assert_eq!(block["role"], "user");
+    assert!(block["role"] == "user");
     block["content"].as_array().unwrap()
 }
 
@@ -185,12 +187,12 @@ fn originals(request: &Value, after: &str, expected: &[(&str, u32)]) {
     assert_eq!(parts.len(), 2 * expected.len());
     let body = request.to_string();
     for (pair, (label, width)) in parts.as_chunks::<2>().0.iter().zip(expected) {
-        assert_eq!(pair[0], json!({"type":"text","text":label}));
-        assert_eq!(pair[1]["type"], "image_url");
+        assert!(pair[0] == json!({"type":"text","text":label}));
+        assert!(pair[1]["type"] == "image_url");
         let png = synthetic_still(image::ImageFormat::Png, *width);
         assert!(
             pair[1]["image_url"]["url"] == format!("data:image/png;base64,{png}"),
-            "original bytes for {label}"
+            "original bytes mismatch"
         );
         assert_eq!(body.matches(&png).count(), 1);
     }
@@ -766,9 +768,157 @@ fn automatic_visual_cancel_discards_an_inflight_unread_download() {
 }
 
 #[test]
+fn visual_submission_trace_rejects_untrusted_fields() {
+    assert!(visual_read_code(b"visual_read sql_retry ready revoked").is_some());
+    for line in [
+        "visual_read direct config unavailable secret",
+        "visual_read direct https://private.invalid unavailable",
+        "visual_read direct sql unavailable\\fixture",
+        "message visual_read direct ready allowed",
+        "visual_read token ready allowed",
+    ] {
+        assert!(visual_read_code(line.as_bytes()).is_none());
+    }
+}
+
+fn traced_opening(label: &str) -> (Rig, Requests, Receiver<String>, TcpStream) {
+    let (mut rig, rx) = fixture(label, 1);
+    let (tx, trace) = channel();
+    rig.visual_trace = Some(tx);
+    let stream = begin(&mut rig, &rx);
+    require_allowed_read(&trace);
+    (rig, rx, trace, stream)
+}
+
+fn require_allowed_read(trace: &Receiver<String>) {
+    if cfg!(all(debug_assertions, feature = "parity-clock")) {
+        let code = trace
+            .recv_timeout(Duration::from_secs(3))
+            .expect("missing final read evidence");
+        assert!(
+            code.ends_with(" ready allowed") && trace.try_recv().is_err(),
+            "ambiguous final read"
+        );
+    }
+}
+
+fn received(rx: &Requests, trace: &Receiver<String>) -> (Value, TcpStream) {
+    let request = rx.recv_timeout(LONG).unwrap_or_else(|_| {
+        let mut codes = trace.try_iter();
+        let stage = match (codes.next(), codes.next()) {
+            (Some(code), None) => code,
+            _ => "unknown".into(),
+        };
+        panic!("continuation missing, final read {stage}");
+    });
+    require_allowed_read(trace);
+    request
+}
+
+fn require_unread(request: &Value, key: &str) {
+    let read = packet(request, "read");
+    assert!(
+        read["key"] == key
+            && read["messages"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1)
+    );
+    let row = &read["messages"][0];
+    assert!(row["seq"] == 2 && row["messageId"] == "83511");
+}
+
+#[test]
+fn visual_submission_unavailable_refuses_continuation() {
+    denied_continuation(false);
+}
+
+#[test]
+fn visual_submission_withdrawn_allows_text_only() {
+    denied_continuation(true);
+}
+
+fn denied_continuation(withdraw: bool) {
+    let (mut rig, rx, trace, stream) = traced_opening("visual-denied");
+    arrive(
+        &rig,
+        83511,
+        2,
+        vec![text_seg("same caption"), photo("first.png")],
+    );
+    let before = rig.ledger();
+    let turn = &before
+        .iter()
+        .find(|r| r["k"] == "begun" && r["key"] == GROUP_KEY)
+        .expect("no opening turn")["turn"];
+    let ended = |r: &Value| r["k"] == "ended" && r["turn"] == *turn;
+    assert!(turn.is_string() && !before.iter().any(ended));
+    assert!(lock(&rig.model.requests).len() == 1);
+    if withdraw {
+        let setting = "conversation.automaticVisualInput";
+        let (status, reply) = rig.console(
+            "POST",
+            "/api/settings/conversation/set",
+            Some(&json!({"conversation":GROUP_KEY,"setting":setting,"value":false})),
+        );
+        assert!(
+            status == 200
+                && reply["ok"] == true
+                && reply["conversation"] == GROUP_KEY
+                && reply["setting"] == setting
+                && reply["value"] == false
+                && reply["changed"] == true
+        );
+    } else {
+        assert!(fs::write(rig.root.join("config/config.json"), b"bad").is_ok());
+    }
+    calls(stream, vec![unread("read", GROUP_KEY, 1)]);
+    let mut submitted = false;
+    assert!(
+        wait_for(LONG, || {
+            assert!(
+                matches!(rig.candidate.as_mut().unwrap().try_wait(), Ok(None)),
+                "candidate stopped"
+            );
+            if let Ok((request, mut response)) = rx.try_recv() {
+                assert!(withdraw && !submitted, "unexpected continuation");
+                require_unread(&request, GROUP_KEY);
+                without_visual(&request);
+                assert!(!request
+                    .to_string()
+                    .contains(&synthetic_still(image::ImageFormat::Png, 46)));
+                write_sse_text(&mut response, "done");
+                submitted = true;
+            }
+            rig.ledger().iter().any(ended)
+        }),
+        "missing terminal event"
+    );
+    assert!(
+        matches!(rig.candidate.as_mut().unwrap().try_wait(), Ok(None)),
+        "candidate stopped"
+    );
+    assert!(
+        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) && submitted == withdraw
+    );
+    let terminal = rig.ledger();
+    let outcome = &terminal
+        .iter()
+        .find(|r| ended(r))
+        .expect("lost terminal event")["outcome"];
+    if withdraw {
+        assert!(*outcome == "completed");
+    } else {
+        assert!(*outcome == "failed" || *outcome == "cancelled");
+    }
+    assert!(lock(&rig.model.requests).len() == 1 + usize::from(withdraw));
+    if withdraw {
+        require_allowed_read(&trace);
+    }
+}
+
+#[test]
 fn automatic_visual_unread_separates_conversations_with_matching_ids_and_sequences() {
-    let (mut rig, rx) = fixture("visual-scope", 1);
-    let first = begin(&mut rig, &rx);
+    let (rig, rx, trace, first) = traced_opening("visual-scope");
     let other = |mut event: Value| {
         event["group_id"] = json!(420043);
         event
@@ -784,6 +934,8 @@ fn automatic_visual_unread_separates_conversations_with_matching_ids_and_sequenc
     assert!(extract_user_prompt(&opening)
         .text
         .contains("second opening"));
+    assert!(!opening.to_string().contains("data:image/"));
+    require_allowed_read(&trace);
     let event = |file: &str| {
         group_event(
             83511,
@@ -795,18 +947,25 @@ fn automatic_visual_unread_separates_conversations_with_matching_ids_and_sequenc
     };
     rig.push(event("first.png"));
     rig.push(other(event("second.png")));
-    assert!(wait_for(LONG, || hf129_decisions(&rig).len() >= 4));
+    let other_key = "group:420043";
+    assert!(wait_for(LONG, || {
+        let state = rig.data_json("social-v2.json");
+        [GROUP_KEY, other_key]
+            .iter()
+            .all(|key| state["conversations"][*key]["lastUnreadSeq"] == 2)
+    }));
     calls(first, vec![unread("read", GROUP_KEY, 1)]);
-    let (a, mut first) = rx.recv_timeout(LONG).expect("first group read");
-    calls(second, vec![unread("read", "group:420043", 1)]);
-    let (b, mut second) = rx.recv_timeout(LONG).expect("other group read");
+    let (a, mut first) = received(&rx, &trace);
+    require_unread(&a, GROUP_KEY);
+    calls(second, vec![unread("read", other_key, 1)]);
+    let (b, mut second) = received(&rx, &trace);
+    require_unread(&b, other_key);
     write_sse_text(&mut first, "done");
     write_sse_text(&mut second, "done");
-    for (request, key) in [(&a, GROUP_KEY), (&b, "group:420043")] {
-        let read = packet(request, "read");
-        assert_eq!(read["key"], key);
-        assert_eq!(read["messages"][0]["seq"], 2);
-        assert_eq!(read["messages"][0]["messageId"], "83511");
+    for (request, foreign) in [(&a, 52), (&b, 46)] {
+        assert!(!request
+            .to_string()
+            .contains(&synthetic_still(image::ImageFormat::Png, foreign)));
     }
     originals(&a, "read", &[("[seq=2 图片1]", 46)]);
     originals(&b, "read", &[("[seq=2 图片1]", 52)]);
@@ -836,10 +995,7 @@ fn without_visual(request: &Value) {
             && !wire.contains("部分图片或视频不可用")
             && !wire.contains("不可用或超出请求限制")
     );
-    assert_eq!(
-        request["messages"].as_array().unwrap().last().unwrap()["role"],
-        "tool"
-    );
+    assert!(request["messages"].as_array().unwrap().last().unwrap()["role"] == "tool");
 }
 
 #[test]
