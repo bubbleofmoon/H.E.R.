@@ -392,3 +392,41 @@ fn unavailable_relationship_cannot_give_an_automatic_comparison_credit() {
     assert!(crate::persona::load(&reopened).unwrap() == before);
     assert!(manual_outcomes(&reopened).is_empty());
 }
+
+pub(super) fn reopen(fix: &Fixture) -> RuntimeContext {
+    RuntimeContext::from_root(&fix.root).unwrap_or_else(|_| panic!("reopen failed"))
+}
+
+pub(super) fn library(ctx: &RuntimeContext) -> Value {
+    crate::persona::load(ctx).unwrap_or_else(|_| panic!("library read failed"))
+}
+
+pub(super) fn suggestion(ctx: &RuntimeContext) -> Value {
+    find_persona_suggestion(ctx, "ps1")
+        .unwrap_or_else(|_| panic!("proposal read failed"))
+        .expect("proposal absent")
+}
+
+pub(super) fn status(result: &Result<Value, Failure>) -> &'static str {
+    match result {
+        Ok(_) => "success",
+        Err((401, _)) => "unauthorized",
+        Err((409, _)) => "conflict",
+        Err((500, _)) => "internal-error",
+        Err((503, _)) => "unavailable",
+        Err(_) => "other",
+    }
+}
+
+#[test]
+fn approval_diagnostics_discard_unexpected_payloads() {
+    let private = "identifier-sentinel credential-sentinel C:/private/sentinel generated-sentinel";
+    for (result, expected) in [
+        (Ok(json!({"text":private})), "success"),
+        (Err((503, private.into())), "unavailable"),
+        (Err((418, private.into())), "other"),
+    ] {
+        let code = status(&result);
+        assert!(code == expected && !code.contains("sentinel"), "unsafe status code");
+    }
+}
