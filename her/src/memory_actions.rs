@@ -1965,14 +1965,21 @@ mod tests {
 
     // Initialize SQLite before starting the request. Retain the writer until the response
     // so the timed hook includes the real write but neither schema setup nor last close.
+    fn preview_writer(context: &RuntimeContext) -> std::rc::Rc<MemoryStore> {
+        let writer = crate::memory::open_ready_for_runtime(context)
+            .unwrap_or_else(|_| panic!("preview SQL writer unavailable"));
+        writer
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap_or_else(|_| panic!("preview SQL writer configuration failed"));
+        std::rc::Rc::new(MemoryStore::from_prepared_connection(writer, None))
+    }
+
     fn stage_preview_sql(
         context: &RuntimeContext,
         change: impl Fn(&MemoryStore) + 'static,
     ) -> std::rc::Rc<MemoryStore> {
         let started = std::time::Instant::now();
-        let writer = crate::memory::open_ready_for_runtime(context).unwrap();
-        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
-        let writer = std::rc::Rc::new(MemoryStore::from_prepared_connection(writer, None));
+        let writer = preview_writer(context);
         let commit = std::rc::Rc::clone(&writer);
         eprintln!("preview SQL setup={:?}", started.elapsed());
         after_preview(context, move |_| {
@@ -2321,6 +2328,7 @@ mod tests {
             drop(BEFORE_PREVIEW_PUBLICATION.take());
             drop(BEFORE_PREVIEW_READER.take());
             drop(AFTER_PREVIEW_READER.take());
+            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| drop(slot.borrow_mut().take()));
             AFTER_PREVIEW_RECALL_HOOK.with(|slot| drop(slot.borrow_mut().take()));
             crate::memory::AFTER_WAKE_OPEN.with(|slot| drop(slot.borrow_mut().take()));
         }
@@ -2345,8 +2353,47 @@ mod tests {
         }
     }
 
-    fn preview_status(result: &Result<Value, (u16, String)>) -> u16 {
-        result.as_ref().map_or_else(|(status, _)| *status, |_| 200)
+    type PreviewResponse = Result<Value, (u16, String)>;
+
+    fn preview_outcome(result: &PreviewResponse) -> &'static str {
+        match result {
+            Ok(_) => "success",
+            Err((503, text)) if text == "记忆预览超时，请重试" => "timeout",
+            Err((503, text)) if text == "无法核验记忆预览凭据，请重试" => {
+                "credentials"
+            }
+            Err((503, text)) if text == "无法核验记忆预览配置，请重试" => {
+                "verification"
+            }
+            Err((409, text)) if text == "预览中的记忆来源或可见范围已变更，请重试" => {
+                "source"
+            }
+            Err((409, text)) if text == "预览期间会话简报已更新，请重试" => {
+                "briefing"
+            }
+            Err((409, text)) if text == "预览中的记忆内容或索引已变更，请重试" => {
+                "index"
+            }
+            Err(_) => "refusal",
+        }
+    }
+
+    fn preview_report(result: &PreviewResponse) -> String {
+        let (status, block) = match result {
+            Err((status, _)) => (*status, "none"),
+            Ok(body) => (
+                200,
+                match body["block"].as_str() {
+                    Some("") => "empty",
+                    Some(_) => "present",
+                    None => "invalid",
+                },
+            ),
+        };
+        format!(
+            "status={status} outcome={} block={block}",
+            preview_outcome(result)
+        )
     }
 
     fn preview_check(
@@ -2361,11 +2408,11 @@ mod tests {
         };
         matches
             .then_some(())
-            .ok_or_else(|| format!("preview phase={} status={}", phase.code(), preview_status(result)))
+            .ok_or_else(|| format!("preview phase={} {}", phase.code(), preview_report(result)))
     }
 
     #[test]
-    fn preview_diagnostics_report_only_phase_and_status() {
+    fn preview_diagnostics_classify_response_without_exposing_material() {
         let (_fixture, context) = seeded_preview();
         let held = PREVIEW_READS.try_acquire_many(2).unwrap();
         let busy = request_preview(&context);
@@ -2382,14 +2429,79 @@ mod tests {
         });
         let changed = request_preview(&context);
         for (result, phase, expected, message) in [
-            (busy, PreviewPhase::ReaderOpen, 409, "preview phase=reader-open status=503"),
-            (visible, PreviewPhase::FollowUp, 200, "preview phase=follow-up status=200"),
-            (changed, PreviewPhase::AfterSelection, 200, "preview phase=after-selection status=409"),
-            (Err((200, "private reason".into())), PreviewPhase::Initial, 200, "preview phase=initial status=200"),
-            (Ok(json!({"block": ["private"]})), PreviewPhase::FollowUp, 200, "preview phase=follow-up status=200"),
+            (
+                Ok(json!({"block":""})),
+                PreviewPhase::Initial,
+                409,
+                "preview phase=initial status=200 outcome=success block=empty",
+            ),
+            (
+                Err((503, "记忆预览超时，请重试".into())),
+                PreviewPhase::Initial,
+                409,
+                "preview phase=initial status=503 outcome=timeout block=none",
+            ),
+            (
+                Err((409, "预览中的记忆来源或可见范围已变更，请重试".into())),
+                PreviewPhase::Initial,
+                200,
+                "preview phase=initial status=409 outcome=source block=none",
+            ),
+            (
+                Err((503, "无法核验记忆预览配置，请重试".into())),
+                PreviewPhase::Initial,
+                409,
+                "preview phase=initial status=503 outcome=verification block=none",
+            ),
+            (
+                Err((409, "预览期间会话简报已更新，请重试".into())),
+                PreviewPhase::Initial,
+                200,
+                "preview phase=initial status=409 outcome=briefing block=none",
+            ),
+            (
+                Err((409, "预览中的记忆内容或索引已变更，请重试".into())),
+                PreviewPhase::Initial,
+                200,
+                "preview phase=initial status=409 outcome=index block=none",
+            ),
+            (
+                busy,
+                PreviewPhase::ReaderOpen,
+                409,
+                "preview phase=reader-open status=503 outcome=refusal block=none",
+            ),
+            (
+                visible,
+                PreviewPhase::FollowUp,
+                200,
+                "preview phase=follow-up status=200 outcome=success block=present",
+            ),
+            (
+                changed,
+                PreviewPhase::AfterSelection,
+                200,
+                "preview phase=after-selection status=409 outcome=refusal block=none",
+            ),
+            (
+                Err((200, "private reason".into())),
+                PreviewPhase::Initial,
+                200,
+                "preview phase=initial status=200 outcome=refusal block=none",
+            ),
+            (
+                Ok(json!({"block": ["private"]})),
+                PreviewPhase::FollowUp,
+                200,
+                "preview phase=follow-up status=200 outcome=success block=invalid",
+            ),
         ] {
             let check = preview_check(&result, phase, expected, str::is_empty);
-            assert!(check.as_ref().map_err(String::as_str) == Err(message), "missing safe preview diagnostic");
+            assert!(
+                check.as_ref().map_err(String::as_str) == Err(message),
+                "missing safe preview diagnostic expected=[{message}] actual=[{}]",
+                preview_report(&result)
+            );
         }
     }
 
@@ -2400,10 +2512,14 @@ mod tests {
         }
     }
 
-    fn prepared_intervening_wake(context: &RuntimeContext) -> (crate::prompt::TestWake, rusqlite::Connection) {
+    fn prepared_intervening_wake(
+        context: &RuntimeContext,
+    ) -> (crate::prompt::TestWake, rusqlite::Connection) {
         let wake = crate::prompt::prepare_test_wake(
             context,
-            &context.load_config().unwrap_or_else(|_| panic!("preview configuration unavailable")),
+            &context
+                .load_config()
+                .unwrap_or_else(|_| panic!("preview configuration unavailable")),
             PREVIEW_KEY,
             "preview-session",
             "preview-token",
@@ -2412,9 +2528,14 @@ mod tests {
             "",
         )
         .unwrap_or_else(|_| panic!("preview Wake setup failed"));
-        assert_eq!(wake.recalled.len(), 1);
-        preview_check(&request_preview(context), PreviewPhase::Initial, 200, |block| block.contains("燕麦奶"))
-            .unwrap_or_else(|safe| panic!("{safe}"));
+        assert!(wake.recalled.len() == 1, "preview Wake setup check=ids");
+        preview_check(
+            &request_preview(context),
+            PreviewPhase::Initial,
+            200,
+            |block| block.contains("燕麦奶"),
+        )
+        .unwrap_or_else(|safe| panic!("{safe}"));
         let setup = std::time::Instant::now();
         let db = crate::harness::store::open_write_connection(context)
             .unwrap_or_else(|_| panic!("preview writer unavailable"));
@@ -2424,22 +2545,125 @@ mod tests {
         (wake, db)
     }
 
+    #[test]
+    fn preview_selection_failures_identify_the_unsignalled_arm() {
+        let (_fixture, context) = seeded_preview();
+        let (mut wake, _db) = prepared_intervening_wake(&context);
+        let hooks = PreviewHooks;
+        let selection = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let captured = selection.clone();
+        BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move |_, result| {
+            captured.replace(Some(result.clone()));
+        })));
+        assert!(
+            request_preview(&context).is_ok(),
+            "selection fixture failed"
+        );
+        drop(hooks);
+        let Some(Ok(prepared)) = selection.take() else {
+            panic!("no prepared selection")
+        };
+        for failure in [
+            "unavailable",
+            "outcome",
+            "ids",
+            "row-count",
+            "row-id",
+            "missing-store",
+            "empty-store",
+            "store",
+            "render",
+            "marker",
+        ] {
+            let mut candidate = prepared.clone();
+            match failure {
+                "outcome" => candidate.ok = false,
+                "ids" => candidate.recalled.clear(),
+                "row-count" => candidate.selected.clear(),
+                "row-id" => candidate.selected.first_mut().expect("missing test row").id += 1,
+                "missing-store" => candidate.memory_incarnation = None,
+                "empty-store" => candidate.memory_incarnation = Some(String::new()),
+                "store" => candidate.memory_incarnation = Some("private".into()),
+                "render" => candidate.block.push('!'),
+                "marker" => {
+                    candidate.block = "private".into();
+                    wake.recall_block.clone_from(&candidate.block);
+                }
+                _ => {}
+            }
+            let result = if failure == "unavailable" {
+                Err((503, "private".into()))
+            } else {
+                Ok(candidate)
+            };
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                require_selected_wake(&wake, &result, "reader-open");
+            }))
+            .err()
+            .expect("accepted invalid selection");
+            let expected = format!("preview arm=reader-open phase=selection confirmed=false block=no_response_yet check={failure}");
+            assert!(
+                error.downcast_ref::<String>() == Some(&expected),
+                "unsafe selection diagnostic check={failure}"
+            );
+        }
+    }
+
     fn require_selected_wake<'a>(
         wake: &crate::prompt::TestWake,
         result: &'a Result<crate::briefing::PreviewRecallResult, (u16, String)>,
+        arm: &'static str,
     ) -> &'a crate::briefing::PreviewRecallResult {
-        let selected = result.as_ref().unwrap_or_else(|(status, _)| {
-            panic!("preview selection unavailable, status={status}")
-        });
-        assert!(
-            selected.ok && selected.recalled == wake.recalled
-                && matches!(selected.selected.as_slice(), [row] if row.id == wake.recalled[0])
-                && selected.memory_incarnation.as_deref().is_some_and(|tag| !tag.is_empty())
-                && selected.memory_incarnation == wake.memory_incarnation
-                && selected.block == wake.recall_block && selected.block.contains("燕麦奶"),
-            "wrong or unverified selection before intervening Wake"
-        );
+        let fail = |check: &str| -> ! {
+            panic!("preview arm={arm} phase=selection confirmed=false block=no_response_yet check={check}")
+        };
+        let Ok(selected) = result else {
+            fail("unavailable")
+        };
+        if !selected.ok {
+            fail("outcome")
+        }
+        if selected.recalled != wake.recalled {
+            fail("ids")
+        }
+        let [row] = selected.selected.as_slice() else {
+            fail("row-count")
+        };
+        if wake.recalled != [row.id] {
+            fail("row-id")
+        }
+        match selected.memory_incarnation.as_deref() {
+            None => fail("missing-store"),
+            Some("") => fail("empty-store"),
+            tag if tag != wake.memory_incarnation.as_deref() => fail("store"),
+            _ => {}
+        }
+        if selected.block != wake.recall_block {
+            fail("render")
+        }
+        if !selected.block.contains("燕麦奶") {
+            fail("marker")
+        }
         selected
+    }
+
+    fn check_wake_publication(
+        context: &RuntimeContext,
+        arm: &str,
+        phase: &str,
+        confirmed: bool,
+        result: &PreviewResponse,
+        expected: &str,
+    ) {
+        let follow_up = request_preview(context);
+        assert!(
+            confirmed
+                && preview_outcome(result) == expected
+                && preview_check(&follow_up, PreviewPhase::FollowUp, 200, str::is_empty).is_ok(),
+            "preview arm={arm} phase={phase} confirmed={confirmed} {} follow-up {}",
+            preview_report(result),
+            preview_report(&follow_up),
+        );
     }
 
     #[test]
@@ -2453,20 +2677,21 @@ mod tests {
         let witness = ran.clone();
         let hooks = PreviewHooks;
         BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move |deadline, result| {
-            let selected = require_selected_wake(&wake, result);
-            let id = wake.recalled[0];
+            let selected = require_selected_wake(&wake, result, "expiry");
+
             crate::prompt::deliver_test_wake_on(&mut db, &wake, 1);
-            assert!(Instant::now() < deadline, "delivery missed the verification deadline");
+            assert!(Instant::now() < deadline,
+                "preview arm=expiry phase=delivered confirmed=false block=no_response_yet check=deadline");
             drop(db);
             let (record, mut plan, _) = crate::briefing::preview_plan_within(
                 &ctx, PREVIEW_KEY, "preview-token", deadline,
-            ).unwrap_or_else(|_| panic!("cannot verify intervening delivery"));
+            ).unwrap_or_else(|_| panic!("preview arm=expiry phase=delivered confirmed=false block=no_response_yet check=plan"));
             crate::briefing_delivery::filter_held_for_incarnation(
                 &record, &mut plan.held, selected.memory_incarnation.as_deref(),
             );
-            assert!(plan.held == [id] && plan.generation == selected.generation,
-                "committed Wake must hold the selected item");
-            assert!(Instant::now() < deadline, "fixture missed pre-expiry confirmation");
+            assert!(plan.held == selected.recalled && plan.generation == selected.generation,
+                "preview arm=expiry phase=delivered confirmed=false block=no_response_yet check=held");
+            assert!(Instant::now() < deadline, "preview arm=expiry phase=verified confirmed=false block=no_response_yet check=deadline");
             // The writer is closed, the plan read has returned, and no lease is held.
             while Instant::now() < deadline {
                 std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
@@ -2475,19 +2700,32 @@ mod tests {
         })));
         let result = request_preview(&context);
         drop(hooks);
-        assert!(ran.get(), "preview did not reach publication");
-        assert!(matches!(&result, Err((503, reason)) if reason == "记忆预览超时，请重试"),
-            "expected publication timeout with no payload, status={}", preview_status(&result));
-        preview_check(&request_preview(&context), PreviewPhase::FollowUp, 200, str::is_empty)
-            .unwrap_or_else(|safe| panic!("{safe}"));
+        check_wake_publication(
+            &context,
+            "expiry",
+            if ran.get() { "expired" } else { "request" },
+            ran.get(),
+            &result,
+            "timeout",
+        );
     }
 
     fn verify_intervening_wake(during_open: bool) {
-        use std::{sync::{mpsc, Arc}, time::Instant};
+        use std::{
+            sync::{mpsc, Arc},
+            time::Instant,
+        };
 
         let (_fixture, context) = seeded_preview();
         let (wake, mut db) = prepared_intervening_wake(&context);
         let wake = Arc::new(wake);
+        let arm = if during_open {
+            "reader-open"
+        } else {
+            "after-selection"
+        };
+        let phase = std::rc::Rc::new(std::cell::Cell::new("request"));
+        let reached = phase.clone();
         let completed = std::rc::Rc::new(std::cell::Cell::new(false));
         let confirmed = completed.clone();
         let result = std::thread::scope(|scope| {
@@ -2508,9 +2746,12 @@ mod tests {
             });
             waiting.recv().unwrap();
             BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move |_, selection| {
-                require_selected_wake(&wake, selection);
+                require_selected_wake(&wake, selection, arm);
+                reached.set("selected");
                 if !during_open {
-                    signal.try_send(()).unwrap();
+                    assert!(signal.try_send(()).is_ok(),
+                        "preview arm={arm} phase=selected confirmed=false block=no_response_yet check=signal");
+                    reached.set("signalled");
                     return;
                 }
                 let mut trigger = Some(signal);
@@ -2520,30 +2761,44 @@ mod tests {
                             return;
                         }
                         if let Some(tx) = trigger.take() {
-                            tx.try_send(()).unwrap();
+                            assert!(tx.try_send(()).is_ok(),
+                                "preview arm={arm} phase=reader-open confirmed=false block=no_response_yet check=signal");
+                            reached.set("signalled");
                         }
                     }));
                 });
             })));
             // The successful open hook owns a reader and restore lease. Neither
             // acknowledgement point holds either, or a social or credential gate.
-            let barrier = if during_open { &AFTER_PREVIEW_READER } else { &BEFORE_PREVIEW_READER };
+            let barrier = if during_open {
+                &AFTER_PREVIEW_READER
+            } else {
+                &BEFORE_PREVIEW_READER
+            };
             barrier.set(Some(Box::new(move |deadline| {
-                confirmed.set(committed.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .is_ok_and(|at| at < deadline));
+                confirmed.set(
+                    committed
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .is_ok_and(|at| at < deadline),
+                );
             })));
             let result = request_preview(&context);
             drop(hooks);
             result
         });
         drop(db);
-        let phase = if during_open { PreviewPhase::ReaderOpen } else { PreviewPhase::AfterSelection };
-        preview_check(&request_preview(&context), PreviewPhase::FollowUp, 200, str::is_empty)
-            .unwrap_or_else(|safe| panic!("{safe} in-flight phase={} status={}", phase.code(), preview_status(&result)));
-        preview_check(&result, phase, 409, |_| false).unwrap_or_else(|safe| panic!("{safe}"));
-        assert!(completed.get() && matches!(&result, Err((409, reason))
-            if reason == "预览期间会话简报已更新，请重试"),
-            "expected confirmed delivery before plan rejection, phase={}", phase.code());
+        check_wake_publication(
+            &context,
+            arm,
+            if completed.get() {
+                "acknowledged"
+            } else {
+                phase.get()
+            },
+            completed.get(),
+            &result,
+            "briefing",
+        );
     }
 
     #[test]
@@ -2559,30 +2814,85 @@ mod tests {
         assert_eq!(result["chars"], block.encode_utf16().count());
     }
 
+    // Install a mutation only once the request has actually selected the fixture.
+    fn preview_with_change(
+        context: &RuntimeContext,
+        arm: &'static str,
+        change: impl FnOnce(&crate::briefing::PreviewRecallResult) + 'static,
+    ) -> PreviewResponse {
+        let hooks = PreviewHooks;
+        BEFORE_PREVIEW_PUBLICATION.set(Some(Box::new(move |_, result| {
+            let Ok(selection) = result else {
+                panic!("preview arm={arm} phase=selection block=no_response_yet check=unavailable")
+            };
+            assert!(
+                selection.ok
+                    && !selection.recalled.is_empty()
+                    && selection.block.contains("燕麦奶"),
+                "preview arm={arm} phase=selection block=no_response_yet check=fixture"
+            );
+            change(selection);
+        })));
+        let result = request_preview(context);
+        let entered = BEFORE_PREVIEW_PUBLICATION.take().is_none();
+        drop(hooks);
+        assert!(
+            entered,
+            "preview arm={arm} phase=request {}",
+            preview_report(&result)
+        );
+        result
+    }
+
     #[test]
     fn preview_publication_rejects_two_rows_becoming_identical() {
         let (_fixture, context) = seeded_preview();
         let store = crate::memory::open_store(&context, &context.load_config().unwrap()).unwrap();
         let id = preview_fact(&store, PREVIEW_KEY, "茶", "抹茶拿铁配方使用豆奶");
         drop(store);
-        let stable = request_preview(&context).unwrap();
-        let block = stable["block"].as_str().unwrap();
-        assert!(block.contains("燕麦奶") && block.contains("豆奶"));
-        let _writer = stage_preview_sql(&context, move |store| {
-            assert_eq!(
-                store
-                    .conn()
-                    .execute(
+        preview_check(
+            &request_preview(&context),
+            PreviewPhase::Initial,
+            200,
+            |block| block.contains("燕麦奶") && block.contains("豆奶"),
+        )
+        .unwrap_or_else(|safe| panic!("{safe}"));
+
+        let writer = preview_writer(&context);
+        let commit = writer.clone();
+        let result = preview_with_change(&context, "identical", move |selected| {
+            assert!(
+                selected.recalled.contains(&id) && selected.block.contains("豆奶"),
+                "preview arm=identical phase=selection check=changed-row"
+            );
+            assert!(
+                matches!(
+                    commit.conn().execute(
                         "UPDATE memory SET content='抹茶拿铁配方使用燕麦奶' WHERE id=?1",
                         [id]
-                    )
-                    .unwrap(),
-                1
+                    ),
+                    Ok(1)
+                ),
+                "preview arm=identical phase=write check=row-count"
             );
         });
         assert!(
-            matches!(request_preview(&context), Err((409, _))),
-            "one unchanged bullet cannot validate another row with changed content"
+            writer.conn().is_autocommit()
+                && matches!(
+                    writer.conn().query_row(
+                        "SELECT count(*) FROM memory WHERE content='抹茶拿铁配方使用燕麦奶'",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    ),
+                    Ok(2)
+                ),
+            "preview arm=identical phase=readback {}",
+            preview_report(&result)
+        );
+        assert!(
+            preview_outcome(&result) == "source",
+            "preview arm=identical phase=committed {}",
+            preview_report(&result)
         );
     }
 
@@ -2838,43 +3148,100 @@ mod tests {
         );
     }
 
-    #[test]
-    fn preview_publication_rechecks_sources_after_the_settings_snapshot() {
-        let (_fixture, context) = seeded_preview();
+    fn preview_during_settings(
+        context: &RuntimeContext,
+        change: impl FnOnce() -> rusqlite::Result<()> + 'static,
+    ) -> PreviewResponse {
         crate::settings::apply(
-            &context,
+            context,
             "memory.inject.relatedTopK",
             &json!(1),
             "fixture",
             "console",
         )
-        .unwrap();
-        let writer = std::rc::Rc::new(crate::memory::open_ready_for_runtime(&context).unwrap());
-        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
-        let commit = std::rc::Rc::clone(&writer);
-        after_preview(&context, move |_| {
-            let mut change = Some(std::rc::Rc::clone(&commit));
+        .unwrap_or_else(|_| panic!("preview settings setup failed"));
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let witness = fired.clone();
+        let result = preview_with_change(context, "settings", move |_| {
+            let mut change = Some(change);
             crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move |_| {
-                    if let Some(db) = change.take() {
-                        assert_eq!(db.execute("UPDATE memory SET archived=1", [])?, 1);
+                    witness.set(true);
+                    if let Some(change) = change.take() {
+                        change()?;
                     }
                     Ok(())
                 }));
             });
         });
-        let result = request_preview(&context);
-        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| *slot.borrow_mut() = None);
-        assert_eq!(
-            writer
-                .query_row("SELECT archived FROM memory", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            1
+        assert!(
+            fired.get(),
+            "preview arm=settings phase=selected {}",
+            preview_report(&result)
+        );
+        result
+    }
+
+    #[test]
+    fn preview_publication_rechecks_sources_after_the_settings_snapshot() {
+        let (_fixture, context) = seeded_preview();
+        let writer = preview_writer(&context);
+        let commit = writer.clone();
+        let result = preview_during_settings(&context, move || {
+            assert!(
+                matches!(
+                    commit.conn().execute("UPDATE memory SET archived=1", []),
+                    Ok(1)
+                ),
+                "preview arm=settings phase=write check=row-count"
+            );
+            Ok(())
+        });
+        assert!(
+            writer.conn().is_autocommit()
+                && matches!(
+                    writer
+                        .conn()
+                        .query_row("SELECT archived FROM memory", [], |row| row
+                            .get::<_, i64>(0)),
+                    Ok(1)
+                ),
+            "preview arm=settings phase=readback {}",
+            preview_report(&result)
         );
         assert!(
-            matches!(result, Err((409, _))),
-            "published a fact archived during settings verification"
+            preview_outcome(&result) == "source",
+            "preview arm=settings phase=committed {}",
+            preview_report(&result)
+        );
+    }
+
+    #[test]
+    fn preview_publication_refuses_unavailable_settings_verification() {
+        let (_fixture, context) = seeded_preview();
+        let result = preview_during_settings(&context, || Err(rusqlite::Error::InvalidQuery));
+        assert!(
+            // Credentials load the settings overlay before the final view check.
+            preview_outcome(&result) == "credentials",
+            "preview arm=settings phase=verification {}",
+            preview_report(&result)
+        );
+    }
+
+    #[test]
+    fn preview_verification_failure_clears_overlay_hook_on_unwind() {
+        let failed = std::panic::catch_unwind(|| {
+            let _hooks = PreviewHooks;
+            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|_| Ok(())));
+            });
+            panic!("controlled verification failure");
+        });
+        assert!(failed.is_err());
+        assert!(
+            crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK
+                .with(|slot| slot.borrow_mut().take().is_none()),
+            "preview verification hook survived unwind"
         );
     }
 
@@ -2925,6 +3292,10 @@ mod tests {
         let store = crate::memory::open_store(&context, &cfg).unwrap();
         preview_fact(&store, PREVIEW_KEY, "抹茶拿铁", "抹茶拿铁配方使用燕麦奶");
         preview_fact(&store, "group:888", "风筝", "周末去公园");
+        let original_acl = store
+            .admin()
+            .acl()
+            .unwrap_or_else(|_| panic!("preview arm=index phase=setup check=acl"));
         store
             .admin()
             .grant(
@@ -2938,25 +3309,58 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let stable = request_preview(&context).unwrap();
-        let block = stable["block"].as_str().unwrap();
-        assert!(block.contains("抹茶拿铁配方使用燕麦奶"));
-        assert!(block.contains("【记忆索引】") && block.contains("风筝"));
-        assert!(!block.contains("周末去公园"));
-
-        let _writer = stage_preview_sql(&context, |store| {
-            store
-                .admin()
-                .revoke("session", PREVIEW_KEY, "session", "group:888", "fixture")
-                .unwrap();
+        let has_topic = |block: &str| {
+            block.contains("抹茶拿铁配方使用燕麦奶")
+                && block.contains("【记忆索引】")
+                && block.contains("风筝")
+                && !block.contains("周末去公园")
+        };
+        preview_check(
+            &request_preview(&context),
+            PreviewPhase::Initial,
+            200,
+            has_topic,
+        )
+        .unwrap_or_else(|safe| panic!("{safe}"));
+        let writer = preview_writer(&context);
+        let commit = writer.clone();
+        let result = preview_with_change(&context, "index", move |selected| {
+            assert!(
+                has_topic(&selected.block),
+                "preview arm=index phase=selection check=topic"
+            );
+            assert!(
+                matches!(
+                    commit.admin().revoke(
+                        "session",
+                        PREVIEW_KEY,
+                        "session",
+                        "group:888",
+                        "fixture"
+                    ),
+                    Ok(true)
+                ),
+                "preview arm=index phase=revoke check=grant"
+            );
         });
         assert!(
-            matches!(request_preview(&context), Err((409, _))),
-            "preview must withhold a revoked index topic even when every recalled row remains visible"
+            writer.conn().is_autocommit()
+                && writer.admin().acl().is_ok_and(|acl| acl == original_acl),
+            "preview arm=index phase=readback {}",
+            preview_report(&result)
         );
-        let current = request_preview(&context).unwrap();
-        let block = current["block"].as_str().unwrap();
-        assert!(block.contains("抹茶拿铁配方使用燕麦奶") && !block.contains("风筝"));
+        assert!(
+            preview_outcome(&result) == "index",
+            "preview arm=index phase=committed {}",
+            preview_report(&result)
+        );
+        preview_check(
+            &request_preview(&context),
+            PreviewPhase::FollowUp,
+            200,
+            |block| block.contains("抹茶拿铁配方使用燕麦奶") && !block.contains("风筝"),
+        )
+        .unwrap_or_else(|safe| panic!("{safe}"));
     }
 
     #[test]
