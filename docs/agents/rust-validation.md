@@ -73,9 +73,21 @@ Fixtures use `tests/fixtures/`, `../scripts/` fakes (no JS bridge/`memory/`), an
 
 The standalone MCP takeover test checks the first agent slot, then makes one non-agent wait on the same conversation. The observer must be refused by the agent lease or superseded without recording an observation. Keep the first reply pending during the state call and measure takeover from before the second submission through collection of the first reply. Each interval must stay below 1500 ms. Offering unread messages advances the volatile read position only.
 
+## Windows fixture checks
+
+For the unreadable usage ledger, create contention with a shared test reader. Only an exclusive-open sharing violation in the fixture may retry. Check that a second reader is actually denied before measuring quota behavior. Keep the production read and original cap assertions unchanged.
+
+The OneBot send-report server must consume one complete bounded POST before it replies or discards a response. A short or malformed request fails the fixture. Assert the delivery state and persisted item counts separately for rejection and lost acknowledgement, including any confirmed prefix.
+
+In joint extraction tests, identify the case and whether the failure occurred in preparation, admission or resume. Record the policy outcome separately from the checkpoint write. An append event alone cannot establish a commit. Check persisted coverage, actual request prefixes and metering independently. A policy timeout identifies which wait expired. It cannot establish why the worker was late.
+
 ## Preview and evaluation test diagnostics
 
 Preview race tests report the scheduled phase and HTTP status. Both timely cases require a 409 after a confirmed intervening Wake. At reader open, signal the prepared writer without blocking and observe completion only after the reader and restore lease close. The separate timeout control verifies the selected item and its committed delivery before waiting outside all gates for the original verification deadline. It requires the exact preview timeout (503). All three cases require an empty follow-up block.
+
+Check the prepared selection before signalling the writer. Distinguish an early verification error from a changed source and from an expired deadline. Use only fixed case, phase and outcome fields. For source mutations, verify the mutation committed and the conflict did not return any material.
+
+If the second compaction turn aborts while reading history, the evaluation skips the unavailable alert wait. A history miss on a completed turn still exercises the wait. The first request's independent veto, the normal recovery assertions and the alert budget remain in force.
 
 Persona approval tests separate an evaluator error from a gate verdict and the outcome of settlement. A rejected proposal can still encounter a stale approval budget.
 
