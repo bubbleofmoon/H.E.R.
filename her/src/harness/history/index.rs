@@ -88,6 +88,15 @@ pub(crate) fn current(
     view: &Value,
     capacity: usize,
 ) -> Result<Index, String> {
+    #[cfg(test)]
+    if context
+        .scenario
+        .as_ref()
+        .and_then(|s| s.upgrade())
+        .is_some_and(|s| s.fail_compaction_history())
+    {
+        return Err("fixture final history read failed".into());
+    }
     let reader = Reader::open(context, key, view)?;
     Ok(collect(&reader, view, None)?.fit(capacity))
 }

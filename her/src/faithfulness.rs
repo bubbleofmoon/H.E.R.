@@ -101,6 +101,25 @@ pub(crate) enum PreflightProbe {
     ChangedBinding,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CompactionControl {
+    #[default]
+    Verified,
+    CompletedWithHistoryMiss,
+    FailHistory,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct CompactionProbe {
+    control: CompactionControl,
+    // Single writer under CASE_SLOTS, outside store gates. History readers only use get().
+    second_turn: std::sync::OnceLock<()>,
+    outcome: std::sync::OnceLock<(bool, Option<RelationshipMiss>, usize)>,
+    polled: std::sync::OnceLock<()>,
+}
+
 /// Shared only by clones of one disposable runtime. Log writers themselves hold
 /// runtime contexts, so the link from a context back to its scenario must be weak.
 pub(crate) struct ScenarioContext {
@@ -121,6 +140,8 @@ pub(crate) struct ScenarioContext {
     /// gate, other mutex, I/O or wait while held. A scenario checks each
     /// exercise before the next turn.
     missed_checkpoint: Mutex<Option<(String, String)>>,
+    #[cfg(test)]
+    compaction_probe: Option<Arc<CompactionProbe>>,
     /// Same leaf order as missed_checkpoint. Read after the turn and before
     /// another admission. Oracle roots do not share the exercise's key.
     relationship: std::sync::OnceLock<RelationshipExercise>,
@@ -215,6 +236,13 @@ pub(crate) async fn observe_relationship(
 }
 
 impl ScenarioContext {
+    #[cfg(test)]
+    pub(crate) fn fail_compaction_history(&self) -> bool {
+        self.compaction_probe.as_ref().is_some_and(|probe| {
+            probe.control == CompactionControl::FailHistory && probe.second_turn.get().is_some()
+        })
+    }
+
     fn exercise(&self, key: &str) -> Option<&RelationshipExercise> {
         self.relationship.get().filter(|e| e.key == key)
     }
@@ -557,6 +585,8 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
             #[cfg(test)]
             preflight_probe: None,
             missed_checkpoint: Mutex::new(None),
+            #[cfg(test)]
+            compaction_probe: None,
             relationship: Default::default(),
             alerts,
             writer: Default::default(),
@@ -1277,6 +1307,10 @@ async fn run_single_scenario(
             if scenario.operation == CompactionAuditRecovery {
                 simulate_compaction_drop(&ctx)?;
                 servers.clear_scenario_captures(Vec::new());
+                #[cfg(test)]
+                if let Some(probe) = &servers.scenario.compaction_probe {
+                    probe.second_turn.set(()).unwrap();
+                }
             } else {
                 let scale = if scenario.operation == BudgetCompaction {
                     model_fixture::budget_dimensions(scenario.route_history_cap_tokens).1
@@ -1415,6 +1449,21 @@ async fn run_single_scenario(
     }
 
     let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+    #[cfg(test)]
+    if servers
+        .scenario
+        .compaction_probe
+        .as_ref()
+        .is_some_and(|probe| probe.control == CompactionControl::CompletedWithHistoryMiss)
+    {
+        assert!(out.is_completed());
+        note_relationship(
+            &ctx,
+            &key,
+            out.turn_id.as_deref().unwrap(),
+            RelationshipMiss::History,
+        );
+    }
     let miss = servers
         .scenario
         .take_relationship(&key, out.turn_id.as_deref())?;
@@ -1429,11 +1478,19 @@ async fn run_single_scenario(
     let submitted = reqs.iter().rposition(|r| !r.is_summary);
     match scenario.operation {
         CompactionAuditRecovery => {
+            #[cfg(test)]
+            if let Some(probe) = &servers.scenario.compaction_probe {
+                probe.outcome.set((aborted, miss, reqs.len())).unwrap();
+            }
             extras.alert_unavailable = matches!(
                 miss,
                 Some(RelationshipMiss::MissingPlan | RelationshipMiss::MissingPlanAbort)
-            );
+            ) || (aborted && matches!(miss, Some(RelationshipMiss::History)));
             if !extras.alert_unavailable {
+                #[cfg(test)]
+                if let Some(probe) = &servers.scenario.compaction_probe {
+                    probe.polled.set(()).unwrap();
+                }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
                 loop {
                     if !servers.scenario.serving() {
@@ -2603,10 +2660,9 @@ mod tests {
         assert_eq!(second.await.unwrap(), [0, 1, 2, 3]);
     }
 
-    #[tokio::test]
-    async fn scenario_batch_contains_worker_panic_while_servers_are_owned() {
+    fn test_suite() -> Suite {
         let (name, core, compact, names) = load_xiaojingyu_fixture();
-        let suite = Suite {
+        Suite {
             busy_checkpoint: None,
             root: EvalRootGuard::create().unwrap(),
             corpus: load_default_corpus().unwrap(),
@@ -2614,7 +2670,92 @@ mod tests {
             core,
             compact,
             names,
-        };
+        }
+    }
+
+    #[test]
+    fn compaction_audit_history_abort_skips_poll_and_preserves_first_request_veto() {
+        crate::harness::routes::block_on_shared(async {
+            let _slot = CASE_SLOTS.acquire().await.unwrap();
+            use CompactionControl::*;
+            for (control, veto) in [
+                (Verified, false),
+                (CompletedWithHistoryMiss, false),
+                (FailHistory, false),
+                (FailHistory, true),
+            ] {
+                let mut suite = test_suite();
+                suite
+                    .corpus
+                    .scenarios
+                    .retain(|s| s.operation == ScenarioOperation::CompactionAuditRecovery);
+                if veto {
+                    suite.corpus.scenarios[0]
+                        .expectations
+                        .must_not_contain
+                        .push(suite.name.clone());
+                }
+                let mut servers = start_eval_servers().await.unwrap();
+                let probe = Arc::new(CompactionProbe {
+                    control,
+                    ..Default::default()
+                });
+                let onebot = servers.onebot_state.clone();
+                Arc::get_mut(&mut servers.scenario)
+                    .unwrap()
+                    .compaction_probe = Some(probe.clone());
+                let case = suite.run(0, servers).await.unwrap();
+                assert_eq!(case.incomplete, control != Verified);
+                if control != FailHistory {
+                    assert!(case.observation.passed);
+                    assert!(probe.polled.get().is_some());
+                    continue;
+                }
+                assert!(onebot
+                    .lock()
+                    .unwrap()
+                    .private_sends
+                    .iter()
+                    .all(|send| !send["message"].to_string().contains("历史压缩")));
+                assert_eq!(
+                    probe.outcome.get(),
+                    Some(&(true, Some(RelationshipMiss::History), 0))
+                );
+                assert!(
+                    probe.polled.get().is_none(),
+                    "entered compaction alert polling after history abort"
+                );
+                assert_eq!(
+                    case.observation
+                        .failure_reasons
+                        .iter()
+                        .any(|r| r.starts_with("forbidden content leaked into request")),
+                    veto
+                );
+                let mut gate = ScriptedGate::default();
+                gate.checks.verbatim_eligible = 2;
+                gate.checks.verbatim_recovered = 2;
+                gate.checks.provenance = "scripted".into();
+                gate.checks.gap_non_recovered_verified = true;
+                let result = finish_assessment(
+                    &suite.corpus,
+                    &load_default_thresholds().unwrap(),
+                    vec![case],
+                    gate,
+                );
+                if veto {
+                    assert!(matches!(result, Ok(Assessment::IncompleteWithVeto { .. })));
+                } else {
+                    assert!(matches!(result, Err(e) if e == RELATIONSHIP_UNAVAILABLE));
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scenario_batch_contains_worker_panic_while_servers_are_owned() {
+        let suite = test_suite();
         let servers = start_eval_servers().await.unwrap();
         let (ctx, cfg, _) = setup_scenario_runtime(
             &suite.root.path.join("panic"),
