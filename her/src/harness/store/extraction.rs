@@ -626,6 +626,30 @@ pub(crate) fn before_commit() {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CheckpointTrace {
+    turn: Option<&'static str>,
+    // Leaf lock, always last after any store or fixture locks. Never held across calls.
+    pub(crate) events: std::sync::Mutex<Vec<&'static str>>,
+}
+
+#[cfg(test)]
+impl CheckpointTrace {
+    pub(crate) fn for_turn(turn: &'static str) -> Self {
+        Self {
+            turn: Some(turn),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn record(&self, turn: &str, event: &'static str) {
+        if self.turn.is_none_or(|target| target == turn) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+}
+
 pub(super) enum Admission {
     Skip(&'static str),
     Discard(String, &'static str),
@@ -697,7 +721,13 @@ impl Store {
         };
         let permit = match try_acquire_policy_check(&self.context) {
             Ok(permit) => permit,
-            Err("busy") => return Ok(missed("busy")),
+            Err("busy") => {
+                #[cfg(test)]
+                if let Some(trace) = self.context.checkpoint_trace.upgrade() {
+                    trace.record(&request.id, "busy");
+                }
+                return Ok(missed("busy"));
+            }
             Err(status) => return Ok(Skip(status)),
         };
         let context = self.context.clone();
@@ -714,7 +744,22 @@ impl Store {
         {
             return Ok(missed("unavailable"));
         }
-        Ok(match receive.recv_timeout(Duration::from_millis(75)) {
+        let received = receive.recv_timeout(Duration::from_millis(75));
+        #[cfg(test)]
+        if let Some(trace) = self.context.checkpoint_trace.upgrade() {
+            let event = match &received {
+                Ok(Ok(Some(_))) => "ready",
+                Ok(Ok(None)) => "stale",
+                Ok(Err(PolicyError::Read)) => "read",
+                Ok(Err(PolicyError::PolicyChanged)) => "changed",
+                Ok(Err(PolicyError::StoreReplaced)) => "replaced",
+                Ok(Err(PolicyError::Withdrawn)) => "withdrawn",
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => "timeout",
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => "disconnected",
+            };
+            trace.record(&request.id, event);
+        }
+        Ok(match received {
             Ok(Ok(Some(policy))) => Ready(raw, Box::new(packet), Box::new(policy)),
             Ok(Ok(None)) => Discard(raw, "stale"),
             Ok(Err(PolicyError::Read)) => missed("unavailable"),
@@ -765,7 +810,7 @@ pub(super) fn adopt(
         .map_err(|_|STORAGE_ERROR)? != 1 {
         return Ok(("stale", None));
     }
-    append(
+    let appended = append(
         known,
         tx,
         session,
@@ -773,6 +818,11 @@ pub(super) fn adopt(
         None,
         "checkpoint",
         candidate.checkpoint,
-    )?;
+    );
+    #[cfg(test)]
+    if let Some(trace) = context.checkpoint_trace.upgrade() {
+        trace.record(turn, if appended.is_ok() { "append-ok" } else { "append-error" });
+    }
+    appended?;
     Ok((outcome, approval))
 }

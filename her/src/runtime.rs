@@ -110,6 +110,9 @@ pub struct RuntimeContext {
     pub(crate) scenario: Option<std::sync::Weak<crate::faithfulness::ScenarioContext>>,
     #[cfg(test)]
     pub(crate) test_one_shots: TestOneShots,
+    #[cfg(test)]
+    pub(crate) checkpoint_trace:
+        std::sync::Weak<crate::harness::store::extraction::CheckpointTrace>,
 }
 
 /// A transport authority lock for this specific runtime handle.
@@ -429,6 +432,8 @@ impl RuntimeContext {
             scenario: None,
             #[cfg(test)]
             test_one_shots: Default::default(),
+            #[cfg(test)]
+            checkpoint_trace: Default::default(),
         };
         context.config = if pending {
             None
@@ -518,6 +523,7 @@ impl RuntimeContext {
         #[cfg(test)]
         {
             next.test_one_shots = self.test_one_shots.clone();
+            next.checkpoint_trace = self.checkpoint_trace.clone();
         }
         Ok(next)
     }

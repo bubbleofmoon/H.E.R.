@@ -183,7 +183,7 @@ async fn rig(
         json!({"dsh":endpoint,"model":endpoint,"onebot":onebot}).to_string(),
     )
     .unwrap();
-    let context = RuntimeContext::from_root(&root).unwrap();
+    let context = RuntimeContext::from_root(&root).unwrap_or_else(|_| panic!("fixture context"));
     let summariser = Arc::new(Summariser {
         seen: std::sync::Mutex::new(Vec::new()),
         answer: Box::new(answer),
@@ -191,7 +191,8 @@ async fn rig(
         started: tokio::sync::Notify::new(),
     });
     install_test_model(&context, Job::Digest, summariser.clone());
-    let token = crate::social_state::ensure_or_rotate(&context, OWNER, false).unwrap();
+    let token = crate::social_state::ensure_or_rotate(&context, OWNER, false)
+        .unwrap_or_else(|_| panic!("fixture authority"));
     let generation = crate::send_outbox::token_epoch(&token);
     Rig {
         root,
@@ -216,7 +217,7 @@ impl Rig {
     }
 
     fn request(&self, id: &str, prompt: &str) -> TurnRequest {
-        let mode = Tools::current_mode(&self.context).unwrap();
+        let mode = Tools::current_mode(&self.context).unwrap_or_else(|_| panic!("fixture request"));
         TurnRequest {
             id: id.into(),
             conversation: OWNER.into(),
@@ -229,9 +230,11 @@ impl Rig {
                 "closed-agent"
             }
             .into(),
-            route: ModelRoute::from_runtime(&self.context, &self.cfg).unwrap(),
+            route: ModelRoute::from_runtime(&self.context, &self.cfg)
+                .unwrap_or_else(|_| panic!("fixture request")),
             deadline: self.deadline,
-            tools: Tools::capture(&self.context, &self.cfg, mode, OWNER, &self.generation).unwrap(),
+            tools: Tools::capture(&self.context, &self.cfg, mode, OWNER, &self.generation)
+                .unwrap_or_else(|_| panic!("fixture request")),
             limits: Limits::from_config(&self.cfg).with_retry_unit(Duration::from_millis(1)),
         }
     }
@@ -261,9 +264,9 @@ impl Rig {
 
     fn admit(&self, id: &str, prompt: &str) -> Turn {
         Harness::open(&self.context)
-            .unwrap()
+            .unwrap_or_else(|_| panic!("fixture turn"))
             .admit(self.request(id, prompt))
-            .unwrap()
+            .unwrap_or_else(|_| panic!("fixture turn"))
     }
 
     /// One turn that the model answers with `reply`; returns the request the model received.
@@ -273,8 +276,11 @@ impl Rig {
         let result = tokio::time::timeout(Duration::from_secs(15), turn.wait())
             .await
             .expect("the turn did not end");
-        assert!(result.is_ok(), "{id}: {result:?}");
-        server.await.unwrap().remove(0)
+        assert!(result.is_ok(), "fixture turn failed");
+        server
+            .await
+            .unwrap_or_else(|_| panic!("fixture turn"))
+            .remove(0)
     }
 
     /// Completed past turns written straight to storage: prompt `prompt(i)`, answer `好的{i}`, and `raw` as each
@@ -302,7 +308,8 @@ impl Rig {
     }
 
     fn db(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.root.join("data/conversations.db")).unwrap()
+        rusqlite::Connection::open(self.root.join("data/conversations.db"))
+            .unwrap_or_else(|_| panic!("fixture store"))
     }
 
     /// The payload of each event of `kind`, in order.
@@ -310,14 +317,16 @@ impl Rig {
         let db = self.db();
         let mut statement = db
             .prepare("SELECT payload FROM events WHERE kind = ?1 ORDER BY seq")
-            .unwrap();
+            .unwrap_or_else(|_| panic!("fixture store"));
         let rows = statement
             .query_map([kind], |r| r.get::<_, String>(0))
-            .unwrap()
+            .unwrap_or_else(|_| panic!("fixture store"))
             .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+            .unwrap_or_else(|_| panic!("fixture store"));
         rows.iter()
-            .map(|payload| serde_json::from_str(payload).unwrap())
+            .map(|payload| {
+                serde_json::from_str(payload).unwrap_or_else(|_| panic!("fixture store"))
+            })
             .collect()
     }
 
@@ -1847,8 +1856,11 @@ impl Rig {
             json!({"messageId":number.to_string(),"userId":"8808","sender":"Elm","text":text,
                 "time":number*86_400_000,"isSelf":false}),
         )
-        .unwrap();
-        let state = self.context.read_social_state().unwrap();
+        .unwrap_or_else(|_| panic!("fixture social write"));
+        let state = self
+            .context
+            .read_social_state()
+            .unwrap_or_else(|_| panic!("fixture social read"));
         state["conversations"][key]["recentMessages"]
             .as_array()
             .unwrap()
@@ -1872,11 +1884,13 @@ impl Rig {
                 instruction_spans: Vec::new(),
             },
         );
-        let store = store::Store::open(&self.context).unwrap();
+        let store = store::Store::open(&self.context).unwrap_or_else(|_| panic!("fixture seed"));
         store
             .admit_with_briefing(&request, &mut user, None, None)
-            .unwrap();
-        store.start_test_attempt(&request).unwrap();
+            .unwrap_or_else(|_| panic!("fixture seed"));
+        store
+            .start_test_attempt(&request)
+            .unwrap_or_else(|_| panic!("fixture seed"));
         let event = Event::Assistant {
             text: "thought #82".into(),
             message: ChatMessage::assistant("thought #82"),
@@ -1888,14 +1902,14 @@ impl Rig {
                 &Status::Completed("thought #82".into()),
                 Some(&event),
             )
-            .unwrap();
+            .unwrap_or_else(|_| panic!("fixture seed"));
         self.db()
             .query_row(
                 "SELECT max(seq) FROM events WHERE turn_id=?1 AND kind='assistant'",
                 [id],
                 |r| r.get(0),
             )
-            .unwrap()
+            .unwrap_or_else(|_| panic!("fixture seed"))
     }
 }
 
@@ -4450,7 +4464,7 @@ impl Rig {
             crate::task_runs::StoreLimits::default(),
             crate::task_runs::credential_redactor(Vec::new()),
         )
-        .unwrap();
+        .unwrap_or_else(|_| panic!("fixture digest"));
         let crate::task_runs::Claim::Started(mut log) = tasks.claim(
             "memory-digest",
             crate::task_runs::RunSource::Manual,
@@ -4467,7 +4481,8 @@ impl Rig {
             &mut log,
             &AtomicBool::new(false),
         );
-        log.finish(status.clone(), crate::parity_clock::now_ms()).unwrap();
+        log.finish(status.clone(), crate::parity_clock::now_ms())
+            .unwrap_or_else(|_| panic!("fixture digest"));
         status
     }
 }

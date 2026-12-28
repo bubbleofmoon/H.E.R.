@@ -184,8 +184,8 @@ impl Rig {
     }
 
     fn memory_cursor(&self, space: &str) -> Option<crate::memory::DigestCursor> {
-        let store = crate::memory::open_store(&self.context, &self.cfg).unwrap();
-        store.for_reader(KEY).digest_cursor(space).unwrap()
+        let store = crate::memory::open_store(&self.context, &self.cfg).unwrap_or_else(|_| panic!("digest cursor read"));
+        store.for_reader(KEY).digest_cursor(space).unwrap_or_else(|_| panic!("digest cursor read"))
     }
 
     fn replace_memory_store(&self) {
@@ -2036,129 +2036,324 @@ async fn extraction_responses_joint_wire_preserves_bounded_coverage_and_independ
         "memory-write",
         "checkpoint-write",
     ] {
-        let mut rig = rig(case, responses_rotation(), |_| {
-            panic!("unexpected synthetic model request")
-        })
-        .await;
-        rig.sharing();
-        rig.cfg["memory"]["digest"] = json!({"dailyTokenCap":1_000_000,"maxInputChars":100_000});
-        rig.save_config();
-        let positions: Vec<_> = (1..=3)
-            .map(|i| {
-                let row = rig.history_row(
-                    KEY,
-                    i,
-                    &format!("source-{i}-start {} end-{i}", "史".repeat(10_000)),
-                );
-                rig.history_seed(&format!("seed-{i}"), json!({"messages":[row]}))
-            })
-            .collect();
-        rig.sleep(10);
-
-        if case == "memory-write" {
-            drop(crate::memory::open_store(&rig.context, &rig.cfg).unwrap());
-            crate::memory::open_for_runtime(&rig.context)
-                .unwrap()
-                .execute_batch(
-                    "CREATE TRIGGER fail_digest BEFORE INSERT ON digest_cursor
-                 BEGIN SELECT RAISE(ABORT,'digest fault');END;",
-                )
-                .unwrap();
-        } else if case == "checkpoint-write" {
-            rig.db()
-                .execute_batch(
-                    "CREATE TRIGGER fail_adopt BEFORE INSERT ON events WHEN NEW.kind='checkpoint'
-                 BEGIN SELECT RAISE(ABORT,'adoption fault');END;",
-                )
-                .unwrap();
-        }
-        let mut packet = json!({"summary":"verified continuation #1"});
-        if case != "missing-memory" {
-            packet["memory"] = complete(&[1, 2]);
-        }
-        let server = serve(
-            rig.model.clone(),
-            vec![responses_fixture(&packet.to_string(), false)],
-        );
-        let context = RuntimeContext::from_root(&rig.root).unwrap();
-        let result = tokio::task::spawn_blocking(move || {
-            crate::digest::prepare_checkpoint(&context, KEY, &AtomicBool::new(false))
-        })
-        .await
-        .unwrap();
-        let wire = server.await.unwrap().remove(0);
-        assert_eq!(wire["stream"], false);
-        assert_eq!(wire["store"], false);
-        assert_eq!(wire["tools"], json!([]));
-        assert!(wire.get("previous_response_id").is_none());
-        let lines = responses_texts(&wire);
-        assert!(contains(&lines, "source-1-start") && contains(&lines, "source-2-start"));
-        assert!(
-            !contains(&lines, "source-3-start"),
-            "only the submitted prefix is covered"
-        );
-        if case == "memory-write" {
-            assert_eq!(result, Err(crate::digest::DigestError::Storage));
-            assert!(rig.memory_cursor("msg").is_none());
-        } else {
-            assert_eq!(result, Ok(true));
-            assert_eq!(
-                rig.memory_cursor("msg").map(|c| c.through),
-                (case != "missing-memory").then_some(2)
-            );
-        }
-        if case == "checkpoint-write" {
-            assert!(store::Store::open(&rig.context)
-                .unwrap()
-                .admit(&rig.request("failed-adoption", "pending"))
-                .is_err());
-            assert!(rig.events("checkpoint").is_empty());
-            rig.db().execute_batch("DROP TRIGGER fail_adopt").unwrap();
-        }
-        let body = rig
-            .turn("resume", "new correction", responses_fixture("yes", true))
-            .await;
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["store"], false);
-        assert!(contains(&responses_texts(&body), "verified continuation"));
-        assert!(contains(&responses_texts(&body), "new correction"));
-        let checkpoints = rig.events("checkpoint");
-        assert_eq!(checkpoints.len(), 1);
-        assert_eq!(checkpoints[0]["through"], positions[1]);
-        if case == "memory-write" {
-            crate::memory::open_for_runtime(&rig.context)
-                .unwrap()
-                .execute_batch("DROP TRIGGER fail_digest")
-                .unwrap();
-            rig.digest();
-            assert_eq!(rig.memory_cursor("msg").unwrap().through, 2);
-        }
-        let memory = crate::memory::open_for_runtime(&rig.context).unwrap();
-        let receipts: i64 = memory
-            .query_row(
-                "SELECT count(*) FROM digest_coverage WHERE gap IS NULL",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(receipts, if case == "missing-memory" { 0 } else { 2 });
-        if case == "missing-memory" {
-            assert!(rig.memory_cursor("msg").is_none());
-        }
-        let rows: Vec<Value> =
-            std::fs::read_to_string(rig.root.join("data/token-usage-rust.jsonl"))
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .filter(|row| row["job"] == "extraction")
-                .collect();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["k"], "request");
-        assert_eq!(rows[1]["k"], "turn");
-        assert_eq!(rows[0]["attemptId"], rows[1]["attemptId"]);
-        assert_eq!(rows[1]["usage"]["total"], 92);
-        assert_eq!(checkpoints[0]["extractionId"], rows[0]["attemptId"]);
+        responses_joint_case(case, false).await;
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extraction_responses_joint_busy_resumes_the_pending_prefix() {
+    const CHILD: &str = "HER_TEST_JOINT_BUSY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = crate::subprocess::command_without_console(
+            std::env::current_exe().unwrap_or_else(|_| panic!("busy fixture executable")),
+        )
+        .args([
+            "--exact",
+            "harness::handover_tests::extraction_tests::extraction_responses_joint_busy_resumes_the_pending_prefix",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap_or_else(|_| panic!("busy fixture launch"));
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).lines().any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;")),
+            "case=busy stage=admission control=failed"
+        );
+        return;
+    }
+    responses_joint_case("empty", true).await;
+}
+
+fn joint_window(rig: &Rig, turn: &str, outcome: &str, through: i64) -> bool {
+    rig.db()
+        .query_row(
+            "SELECT count(*),payload FROM events WHERE turn_id=?1 AND kind='history_window'",
+            [turn],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .is_ok_and(|(count, raw)| {
+            count == 1
+                && serde_json::from_str::<Value>(&raw).is_ok_and(|window| {
+                    window["candidate"] == outcome && window["through"] == through
+                })
+        })
+}
+
+impl store::extraction::CheckpointTrace {
+    fn require(&self, case: &str, stage: &str, expected: &[&str]) {
+        let events = std::mem::take(&mut *self.events.lock().unwrap());
+        assert!(
+            events == expected,
+            "case={case} stage={stage} policy={} append={}",
+            events.first().unwrap_or(&"unknown"),
+            events.get(1).unwrap_or(&"none")
+        );
+    }
+}
+
+async fn responses_joint_case(case: &'static str, busy: bool) {
+    let label = if busy { "busy" } else { case };
+    let mut rig = rig(case, responses_rotation(), |_| {
+        panic!("unexpected synthetic model request")
+    })
+    .await;
+    rig.sharing();
+    rig.cfg["memory"]["digest"] = json!({"dailyTokenCap":1_000_000,"maxInputChars":100_000});
+    rig.save_config();
+    let positions: Vec<_> = (1..=3)
+        .map(|i| {
+            let row = rig.history_row(
+                KEY,
+                i,
+                &format!("source-{i}-start {} end-{i}", "史".repeat(10_000)),
+            );
+            rig.history_seed(&format!("seed-{i}"), json!({"messages":[row]}))
+        })
+        .collect();
+    rig.sleep(10);
+
+    if case == "memory-write" {
+        drop(
+            crate::memory::open_store(&rig.context, &rig.cfg)
+                .unwrap_or_else(|_| panic!("case={label} stage=preparation reason=fixture")),
+        );
+        crate::memory::open_for_runtime(&rig.context)
+            .unwrap_or_else(|_| panic!("case={label} stage=preparation reason=fixture"))
+            .execute_batch(
+                "CREATE TRIGGER fail_digest BEFORE INSERT ON digest_cursor
+                 BEGIN SELECT RAISE(ABORT,'digest fault');END;",
+            )
+            .unwrap_or_else(|_| panic!("case={label} stage=preparation reason=fixture"));
+    } else if case == "checkpoint-write" {
+        rig.db()
+            .execute_batch(
+                "CREATE TRIGGER fail_adopt BEFORE INSERT ON events WHEN NEW.kind='checkpoint'
+                 BEGIN SELECT RAISE(ABORT,'adoption fault');END;",
+            )
+            .unwrap_or_else(|_| panic!("case={label} stage=preparation reason=fixture"));
+    }
+    let mut packet = json!({"summary":"verified continuation #1"});
+    if case != "missing-memory" {
+        packet["memory"] = complete(&[1, 2]);
+    }
+    let server = serve(
+        rig.model.clone(),
+        vec![responses_fixture(&packet.to_string(), false)],
+    );
+    let mut context = RuntimeContext::from_root(&rig.root)
+        .unwrap_or_else(|_| panic!("case={label} stage=preparation reason=reopen"));
+    let trace = Arc::new(store::extraction::CheckpointTrace::for_turn(if busy {
+        "busy"
+    } else if case == "checkpoint-write" {
+        "failed-adoption"
+    } else {
+        "resume"
+    }));
+    rig.context.checkpoint_trace = Arc::downgrade(&trace);
+    context.checkpoint_trace = rig.context.checkpoint_trace.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::digest::prepare_checkpoint(&context, KEY, &AtomicBool::new(false))
+    })
+    .await
+    .unwrap_or_else(|_| panic!("case={label} stage=preparation reason=worker"));
+    let outcome = match &result {
+        Ok(true) => "ready",
+        Ok(false) => "skipped",
+        Err(error) => error.step(),
+    };
+    let wire = server
+        .await
+        .unwrap_or_else(|_| {
+            panic!("case={label} stage=preparation outcome={outcome} reason=request")
+        })
+        .remove(0);
+    assert!(
+        wire["stream"] == false
+            && wire["store"] == false
+            && wire["tools"] == json!([])
+            && wire.get("previous_response_id").is_none(),
+        "case={label} stage=preparation reason=flags"
+    );
+    let lines = responses_texts(&wire);
+    assert!(
+        contains(&lines, "source-1-start")
+            && contains(&lines, "source-2-start")
+            && !contains(&lines, "source-3-start"),
+        "case={label} stage=preparation reason=prefix"
+    );
+    if case == "memory-write" {
+        assert!(
+            result == Err(crate::digest::DigestError::Storage)
+                && rig.memory_cursor("msg").is_none(),
+            "case={label} stage=preparation outcome={outcome} reason=memory"
+        );
+    } else {
+        assert!(
+            result == Ok(true)
+                && rig.memory_cursor("msg").map(|c| c.through)
+                    == (case != "missing-memory").then_some(2),
+            "case={label} stage=preparation outcome={outcome} reason=memory"
+        );
+    }
+    let pending = |rig: &Rig| {
+        rig.db()
+            .query_row(
+                "SELECT candidate FROM history_extraction WHERE conversation=?1",
+                [KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_else(|_| panic!("case={label} stage=admission reason=missing-candidate"))
+    };
+    let prepared = pending(&rig);
+    let packet: Value = serde_json::from_str(&prepared)
+        .unwrap_or_else(|_| panic!("case={label} stage=preparation reason=packet"));
+    let attempt = packet["checkpoint"]["extractionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .expect("missing extraction identity");
+    let charged = |rig: &Rig, state: &str| {
+        rig.db()
+            .query_row(
+                "SELECT outcome FROM checkpoint_attempts WHERE conversation=?1 AND id=?2",
+                [KEY, attempt],
+                |row| row.get::<_, String>(0),
+            )
+            .is_ok_and(|outcome| outcome == state)
+    };
+    assert!(
+        charged(&rig, "ready"),
+        "case={label} stage=preparation reason=charge"
+    );
+    if busy {
+        let permits = store::extraction::hold_ordinary_policy_checks();
+        let body = rig
+            .turn("busy", "pending", responses_fixture("yes", true))
+            .await;
+        drop(permits);
+        trace.require(label, "admission", &["busy"]);
+        assert!(
+            joint_window(&rig, "busy", "busy", 0),
+            "case=busy stage=admission reason=fallback"
+        );
+        let lines = responses_texts(&body);
+        assert!(
+            !contains(&lines, "verified continuation") && contains(&lines, "source-3-start"),
+            "case=busy stage=admission reason=wire"
+        );
+    }
+    if case == "checkpoint-write" {
+        let failed = store::Store::open(&rig.context)
+            .unwrap_or_else(|_| panic!("case={label} stage=admission reason=open"))
+            .admit(&rig.request("failed-adoption", "pending"))
+            .is_err();
+        trace.require(label, "admission", &["ready", "append-error"]);
+        assert!(failed, "case={label} stage=admission reason=expected-error");
+        assert!(
+            rig.memory_cursor("msg").is_some_and(|c| c.through == 2),
+            "case={label} stage=admission reason=memory"
+        );
+        assert!(
+            rig.db()
+                .query_row(
+                    "SELECT count(*) FROM events WHERE turn_id='failed-adoption'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .is_ok_and(|n| n == 0),
+            "case={label} stage=admission reason=rollback"
+        );
+    }
+    if busy || case == "checkpoint-write" {
+        assert!(
+            rig.events("checkpoint").is_empty()
+                && pending(&rig) == prepared
+                && charged(&rig, "ready"),
+            "case={label} stage=admission reason=lost-candidate"
+        );
+    }
+    if case == "checkpoint-write" {
+        rig.db()
+            .execute_batch("DROP TRIGGER fail_adopt")
+            .unwrap_or_else(|_| panic!("case={label} stage=admission reason=trigger"));
+    }
+    let trace = Arc::new(store::extraction::CheckpointTrace::for_turn("resume"));
+    rig.context.checkpoint_trace = Arc::downgrade(&trace);
+    let body = rig
+        .turn("resume", "new correction", responses_fixture("yes", true))
+        .await;
+    if case == "checkpoint-write" {
+        trace.require(label, "resume", &["ready", "append-ok"]);
+    }
+    assert!(
+        joint_window(&rig, "resume", "adopted", positions[1]) && charged(&rig, "adopted"),
+        "case={label} stage=resume reason=commit"
+    );
+    assert!(
+        body["stream"] == true && body["store"] == false,
+        "case={label} stage=resume reason=flags"
+    );
+    let lines = responses_texts(&body);
+    assert!(
+        contains(&lines, "verified continuation"),
+        "case={label} stage=resume reason=prefix"
+    );
+    assert!(
+        contains(&lines, "new correction"),
+        "case={label} stage=resume reason=correction"
+    );
+    let checkpoints = rig.events("checkpoint");
+    assert!(
+        checkpoints.len() == 1 && checkpoints[0]["through"] == positions[1],
+        "case={label} stage=resume reason=coverage"
+    );
+    if case == "memory-write" {
+        crate::memory::open_for_runtime(&rig.context)
+            .unwrap_or_else(|_| panic!("case={label} stage=resume reason=fixture"))
+            .execute_batch("DROP TRIGGER fail_digest")
+            .unwrap_or_else(|_| panic!("case={label} stage=resume reason=fixture"));
+        rig.digest();
+        assert!(
+            rig.memory_cursor("msg").is_some_and(|c| c.through == 2),
+            "case={label} stage=resume reason=digest"
+        );
+    }
+    let memory = crate::memory::open_for_runtime(&rig.context)
+        .unwrap_or_else(|_| panic!("case={label} stage=resume reason=fixture"));
+    let receipts: i64 = memory
+        .query_row(
+            "SELECT count(*) FROM digest_coverage WHERE gap IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| panic!("case={label} stage=resume reason=fixture"));
+    assert!(
+        receipts == if case == "missing-memory" { 0 } else { 2 },
+        "case={label} stage=resume reason=receipts"
+    );
+    if case == "missing-memory" {
+        assert!(
+            rig.memory_cursor("msg").is_none(),
+            "case={label} stage=resume reason=cursor"
+        );
+    }
+    let rows: Vec<Value> = std::fs::read_to_string(rig.root.join("data/token-usage-rust.jsonl"))
+        .unwrap_or_else(|_| panic!("case={label} stage=resume reason=fixture"))
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line)
+                .unwrap_or_else(|_| panic!("case={label} stage=resume reason=fixture"))
+        })
+        .filter(|row| row["job"] == "extraction")
+        .collect();
+    assert!(
+        rows.len() == 2
+            && rows[0]["k"] == "request"
+            && rows[1]["k"] == "turn"
+            && rows[0]["attemptId"] == rows[1]["attemptId"]
+            && rows[1]["usage"]["total"] == 92
+            && checkpoints[0]["extractionId"] == rows[0]["attemptId"]
+            && rows[0]["attemptId"] == attempt,
+        "case={label} stage=resume reason=metering"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
