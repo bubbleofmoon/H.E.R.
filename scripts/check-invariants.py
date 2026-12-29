@@ -9,17 +9,25 @@ Enforces:
    and her/src/backup.rs.
 4. evolution-db-direct-open: no Connection::open* on evolution.db / evolution_db_path
    outside her/src/evolution_store.rs and her/src/backup.rs.
-5. no-reqwest-blocking: no reqwest::blocking in non-test Rust sources under
+5. inbound-db-direct-open: no Connection::open* on inbound.db outside her/src/inbound.rs
+   and her/src/backup.rs.
+6. conversations-db-direct-open: no Connection::open* on conversations.db outside
+   her/src/harness/store.rs, her/src/turn_ledger.rs, her/src/backup.rs,
+   her/src/restore.rs, her/src/report.rs, her/src/faithfulness.rs, and
+   her/src/persona_suggestions.rs.
+7. send-outbox-direct-path: no "send-outbox.jsonl" literal in non-test her/src/
+   outside her/src/send_outbox.rs.
+8. no-reqwest-blocking: no reqwest::blocking in non-test Rust sources under
    her/src, her-memory/src, and her-voice/src.
-6. no-upward-console-import: no console::, console_agent, console_reply, or
+9. no-upward-console-import: no console::, console_agent, console_reply, or
    console_voice references in lower-layer modules (briefing, faithfulness, eval,
    runtime, voice_delivery, wake_snapshot, reply_timing).
-7. no-regression-gate-caller-cycle: no persona_suggestions, playbook, or hand_skills
-   module references in non-test code under her/src/regression_gate/.
-8. shrinking per-file ratchet (scripts/invariants-ratchet.json) across her/src,
-   her-memory/src, and her-voice/src for non-test `.unwrap()`, `.expect()`, and
-   undocumented `unsafe {` blocks (blocks lacking a `SAFETY:` comment on the same
-   line or within 5 preceding lines).
+10. no-regression-gate-caller-cycle: no persona_suggestions, playbook, or hand_skills
+    module references in non-test code under her/src/regression_gate/.
+11. shrinking per-file ratchet (scripts/invariants-ratchet.json) across her/src,
+    her-memory/src, and her-voice/src for non-test `.unwrap()`, `.expect()`, and
+    undocumented `unsafe {` blocks (blocks lacking a `SAFETY:` comment on the same
+    line or within 5 preceding lines).
 
 Run: python -I scripts/check-invariants.py [--root PATH] [--update-ratchet]
 """
@@ -51,6 +59,22 @@ EVOLUTION_DB_OPEN_ALLOWLIST = frozenset({
     "her/src/evolution_store.rs",
     "her/src/backup.rs",
 })
+INBOUND_DB_OPEN_ALLOWLIST = frozenset({
+    "her/src/inbound.rs",
+    "her/src/backup.rs",
+})
+CONVERSATIONS_DB_OPEN_ALLOWLIST = frozenset({
+    "her/src/harness/store.rs",
+    "her/src/turn_ledger.rs",
+    "her/src/backup.rs",
+    "her/src/restore.rs",
+    "her/src/report.rs",
+    "her/src/faithfulness.rs",
+    "her/src/persona_suggestions.rs",
+})
+SEND_OUTBOX_ALLOWLIST = frozenset({
+    "her/src/send_outbox.rs",
+})
 UPWARD_CONSOLE_RESTRICTED_FILES = frozenset({
     "her/src/briefing.rs",
     "her/src/faithfulness.rs",
@@ -70,6 +94,9 @@ OWNER_QQ_READ_RE = re.compile(
 CONN_OPEN_RE = re.compile(r"\bConnection::open\w*\s*\(")
 MEMORY_DB_CTX_RE = re.compile(r"memory\.db|RuntimeArea::Memory|\bmemory_db_path\b")
 EVOLUTION_DB_CTX_RE = re.compile(r"evolution\.db|\bevolution_db_path\b")
+INBOUND_DB_CTX_RE = re.compile(r"inbound\.db")
+CONVERSATIONS_DB_CTX_RE = re.compile(r"conversations\.db")
+SEND_OUTBOX_LITERAL_RE = re.compile(r'"send-outbox\.jsonl"')
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
 UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")
 REGRESSION_GATE_CYCLE_RE = re.compile(r"\b(?:persona_suggestions|playbook|hand_skills)\b")
@@ -532,6 +559,10 @@ def scan_repository(root: Path = ROOT) -> list[str]:
                     findings.append(
                         f"{rel}:{lineno}: owner-qq-direct-read: read ownerQQ via config::owner_id / config_tx / settings registry"
                     )
+                if rel not in SEND_OUTBOX_ALLOWLIST and SEND_OUTBOX_LITERAL_RE.search(line):
+                    findings.append(
+                        f"{rel}:{lineno}: send-outbox-direct-path: reference send-outbox.jsonl only via her/src/send_outbox.rs (ISOLATED_OUTBOX_FILE / send_outbox APIs)"
+                    )
                 if CONN_OPEN_RE.search(line):
                     window = "\n".join(wline for _, wline in lines[max(0, idx - 12) : min(len(lines), idx + 7)])
                     if rel not in MEMORY_DB_OPEN_ALLOWLIST and MEMORY_DB_CTX_RE.search(window):
@@ -541,6 +572,14 @@ def scan_repository(root: Path = ROOT) -> list[str]:
                     if rel not in EVOLUTION_DB_OPEN_ALLOWLIST and EVOLUTION_DB_CTX_RE.search(window):
                         findings.append(
                             f"{rel}:{lineno}: evolution-db-direct-open: open evolution.db only via her/src/evolution_store.rs or her/src/backup.rs"
+                        )
+                    if rel not in INBOUND_DB_OPEN_ALLOWLIST and INBOUND_DB_CTX_RE.search(window):
+                        findings.append(
+                            f"{rel}:{lineno}: inbound-db-direct-open: open inbound.db only via her/src/inbound.rs (Journal / SharedJournal) or her/src/backup.rs"
+                        )
+                    if rel not in CONVERSATIONS_DB_OPEN_ALLOWLIST and CONVERSATIONS_DB_CTX_RE.search(window):
+                        findings.append(
+                            f"{rel}:{lineno}: conversations-db-direct-open: open conversations.db only via her/src/harness/store.rs, her/src/turn_ledger.rs, or audited maintenance/diagnostic allowlist modules"
                         )
 
             check_console = _is_upward_console_restricted(rel)

@@ -95,7 +95,10 @@ class InvariantCheckTests(unittest.TestCase):
         self.write_src("her/src/config_tx.rs", 'fn owner(file: &Value) -> &Value { &file["ownerQQ"] }\n')
         self.write_src("her/src/memory.rs", 'fn open(root: &Path) { let p = root.join("memory.db"); let _ = Connection::open(&p); }\n')
         self.write_src("her/src/backup.rs", 'fn open(root: &Path) { let p = root.join("memory.db"); let _ = Connection::open(&p); }\n')
-        self.write_src("her/src/harness.rs", 'fn open(root: &Path) { let p = root.join("conversations.db"); let _ = Connection::open(&p); }\n')
+        self.write_src("her/src/harness/store.rs", 'fn open(root: &Path) { let p = root.join("conversations.db"); let _ = Connection::open(&p); }\n')
+        self.write_src("her/src/turn_ledger.rs", 'fn open(root: &Path) { let p = root.join("conversations.db"); let _ = Connection::open(&p); }\n')
+        self.write_src("her/src/inbound.rs", 'fn open(root: &Path) { let p = root.join("inbound.db"); let _ = Connection::open(&p); }\n')
+        self.write_src("her/src/send_outbox.rs", 'pub const ISOLATED_OUTBOX_FILE: &str = "send-outbox.jsonl";\n')
         self.assertEqual(mod.scan_repository(self.tmp), [])
 
     def test_ignores_comments_test_files_and_cfg_test_blocks_including_escaped_quotes_and_all(self):
@@ -476,6 +479,87 @@ class InvariantCheckTests(unittest.TestCase):
         self.assertIn("her/src/regression_gate/mod.rs:2: no-regression-gate-caller-cycle:", joined)
         self.assertIn("her/src/regression_gate/mod.rs:6: no-regression-gate-caller-cycle:", joined)
         self.assertIn("her/src/regression_gate/mod.rs:7: no-regression-gate-caller-cycle:", joined)
+
+    def test_flags_inbound_db_direct_open_outside_allowlist(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/rogue_inbound.rs",
+            "\n".join([
+                'fn open_in(root: &Path) {',
+                '    let p = root.join("data/inbound.db");',
+                '    let _ = rusqlite::Connection::open(&p);',
+                '}',
+                '#[cfg(test)]',
+                'mod tests {',
+                '    fn ok() { let p = root.join("inbound.db"); let _ = Connection::open(&p); }',
+                '}',
+            ]) + "\n",
+        )
+        self.write_src(
+            "her/src/inbound.rs",
+            'fn open(root: &Path) { let p = root.join("inbound.db"); let _ = Connection::open(&p); }\n',
+        )
+        self.write_src(
+            "her/src/backup.rs",
+            'fn open(root: &Path) { let p = root.join("inbound.db"); let _ = Connection::open_with_flags(&p, f); }\n',
+        )
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 1, joined)
+        self.assertIn("her/src/rogue_inbound.rs:3: inbound-db-direct-open:", joined)
+
+    def test_flags_conversations_db_direct_open_outside_allowlist(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/rogue_conv.rs",
+            "\n".join([
+                'fn open_conv(root: &Path) {',
+                '    let p = root.join("conversations.db");',
+                '    let _ = Connection::open_with_flags(&p, flags);',
+                '}',
+                '#[cfg(test)]',
+                'mod tests {',
+                '    fn ok() { let p = root.join("conversations.db"); let _ = Connection::open(&p); }',
+                '}',
+            ]) + "\n",
+        )
+        for allowed in (
+            "her/src/harness/store.rs",
+            "her/src/turn_ledger.rs",
+            "her/src/backup.rs",
+            "her/src/restore.rs",
+            "her/src/report.rs",
+            "her/src/faithfulness.rs",
+            "her/src/persona_suggestions.rs",
+        ):
+            self.write_src(
+                allowed,
+                'fn open(root: &Path) { let p = root.join("conversations.db"); let _ = Connection::open(&p); }\n',
+            )
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 1, joined)
+        self.assertIn("her/src/rogue_conv.rs:3: conversations-db-direct-open:", joined)
+
+    def test_flags_send_outbox_direct_path_outside_allowlist(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/rogue_outbox.rs",
+            "\n".join([
+                '// "send-outbox.jsonl" in comment is ignored',
+                'fn p(root: &Path) -> PathBuf { root.join("send-outbox.jsonl") }',
+                '#[cfg(test)]',
+                'mod tests { fn ok(root: &Path) { let _ = root.join("send-outbox.jsonl"); } }',
+            ]) + "\n",
+        )
+        self.write_src(
+            "her/src/send_outbox.rs",
+            'pub const ISOLATED_OUTBOX_FILE: &str = "send-outbox.jsonl";\n',
+        )
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 1, joined)
+        self.assertIn("her/src/rogue_outbox.rs:2: send-outbox-direct-path:", joined)
 
 
 if __name__ == "__main__":
