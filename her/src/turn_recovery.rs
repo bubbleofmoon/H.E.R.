@@ -4114,6 +4114,119 @@ mod tests {
     }
 
     #[test]
+    fn resolve_rejects_retry_for_paused_turn_with_finalization_claim_counterexample() {
+        for (verdict, detail) in [
+            ("cancel-requested", "turnTimeout"),
+            ("completion-observed", "turn completed"),
+        ] {
+            let root = crate::install_root::development_root(
+                std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-resolve-")),
+            );
+            for dir in ["config", "data", "resources", "user/dsh"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            std::fs::write(
+                root.join("config/config.json"),
+                r#"{"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("dependencies.json"),
+                r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("data/social-v2.json"),
+                r#"{"conversations":{"group:1":{"agentToken":"old-token"}}}"#,
+            )
+            .unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            let input = "group:1|message:9".to_string();
+            let rec = Recorder::begin(
+                &context,
+                "group:1",
+                "harness",
+                "atMention",
+                &crate::send_outbox::token_epoch("old-token"),
+                std::slice::from_ref(&input),
+                None,
+            )
+            .unwrap();
+            rec.attempt("rpc-1", "sid").unwrap();
+            rec.verified(verdict, detail).unwrap();
+            let pending = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+            assert!(matches!(
+                decide(&pending, &SendState::Unreadable("outbox unreadable".into()), Ok(())),
+                Verdict::Pause { ref reason, rotate: true, .. } if reason == "send-unresolved"
+            ));
+            rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+
+            assert_eq!(
+                resolve(&context, &rec.id, "retry", true, "console").unwrap_err().0,
+                409,
+                "confirmed retry must be rejected when finalization claim {verdict}/{detail} exists"
+            );
+            assert_eq!(
+                resolve(&context, &rec.id, "retry", false, "console").unwrap_err().0,
+                409
+            );
+            assert_eq!(
+                crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap().state,
+                State::Paused
+            );
+
+            let abandoned = resolve(&context, &rec.id, "abandon", false, "console").unwrap();
+            assert_eq!(abandoned["action"], "abandon");
+            let ended = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+            assert_eq!(ended.state, State::Resolved);
+            assert_eq!(ended.resolution.as_deref(), Some("abandon"));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        // Control: paused send-unresolved turn without a finalization claim accepts confirmed retry.
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-resolve-ctrl-")),
+        );
+        for dir in ["config", "data", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            r#"{"conversations":{"group:1":{"agentToken":"old-token"}}}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let rec = Recorder::begin(
+            &context,
+            "group:1",
+            "harness",
+            "atMention",
+            &crate::send_outbox::token_epoch("old-token"),
+            &[],
+            None,
+        )
+        .unwrap();
+        rec.attempt("rpc-1", "sid").unwrap();
+        rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+        let retried = resolve(&context, &rec.id, "retry", true, "console").unwrap();
+        assert_eq!(retried["action"], "retry");
+        let ended = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+        assert_eq!(ended.state, State::Resolved);
+        assert_eq!(ended.resolution.as_deref(), Some("retry"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn hf136_fix1_recovery_preserves_the_first_claim_after_a_crash() {
         for (verdict, detail, expected) in [
             ("completion-observed", "turn completed", Verdict::Complete("recorded outcome preserved".into())),

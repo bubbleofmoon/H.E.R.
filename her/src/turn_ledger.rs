@@ -3504,6 +3504,62 @@ mod tests {
     }
 
     #[test]
+    fn try_resolve_paused_rejects_retry_with_finalization_claim_and_allows_abandon() {
+        for (verdict, detail) in [
+            ("cancel-requested", "turnTimeout"),
+            ("cancel-requested", "observationSleep"),
+            ("completion-observed", "turn completed"),
+        ] {
+            let (root, context) = ledger_root("finalization-claim-retry-");
+            let turn = Recorder::begin(&context, "group:136", "harness", "atMention", "epoch", &[], None).unwrap();
+            turn.attempt("rpc-1", "sid").unwrap();
+            turn.verified(verdict, detail).unwrap();
+            turn.unknown("send-unresolved", "outbox unreadable").unwrap();
+            assert_eq!(
+                turn.try_resolve_paused("retry", "console", true, None::<fn(&Turn) -> bool>)
+                    .unwrap_err()
+                    .0,
+                409,
+                "confirmed retry must fail for finalization claim {verdict}/{detail}"
+            );
+            assert_eq!(
+                turn.try_resolve_paused("retry", "console", false, None::<fn(&Turn) -> bool>)
+                    .unwrap_err()
+                    .0,
+                409
+            );
+            assert_eq!(
+                read_turn(&context, &turn.id).unwrap().unwrap().state,
+                State::Paused
+            );
+            turn.try_resolve_paused("abandon", "console", false, None::<fn(&Turn) -> bool>)
+                .unwrap();
+            let resolved = read_turn(&context, &turn.id).unwrap().unwrap();
+            assert_eq!(resolved.state, State::Resolved);
+            assert_eq!(resolved.resolution.as_deref(), Some("abandon"));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        // Control: paused send-unresolved turn without a finalization claim still requires confirm:true then allows retry.
+        let (root, context) = ledger_root("finalization-claim-retry-control-");
+        let turn = Recorder::begin(&context, "group:136", "harness", "atMention", "epoch", &[], None).unwrap();
+        turn.attempt("rpc-1", "sid").unwrap();
+        turn.unknown("send-unresolved", "outbox unreadable").unwrap();
+        assert_eq!(
+            turn.try_resolve_paused("retry", "console", false, None::<fn(&Turn) -> bool>)
+                .unwrap_err()
+                .0,
+            409
+        );
+        turn.try_resolve_paused("retry", "console", true, None::<fn(&Turn) -> bool>)
+            .unwrap();
+        let resolved = read_turn(&context, &turn.id).unwrap().unwrap();
+        assert_eq!(resolved.state, State::Resolved);
+        assert_eq!(resolved.resolution.as_deref(), Some("retry"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn hf136_independent_writers_emit_one_terminal_record() {
         let (root, context) = ledger_root("hf136-terminal-");
         let turn = Recorder::begin(&context, "group:136", "dsh", "test", "epoch", &[], None).unwrap();
