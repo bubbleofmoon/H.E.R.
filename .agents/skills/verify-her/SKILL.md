@@ -23,7 +23,7 @@ node .agents/skills/verify-her/scripts/verify-her.mjs launch \
   --state <disposable-run-dir>/state.json
 ```
 
-`launch` seeds `config/config.json`, `dependencies.json` (loopback port `1` stubs), `data/mode.json`, `data/social-v2.json`, `data/lifecycle/desired.json`, `resources/audio`, and `user/dsh`, chooses an ephemeral loopback port on `127.0.0.1`, launches `her-cli --runtime-root <dir> --console-serve --console-port <port>`, waits until `GET /api/health` returns `ok: true` with matching `pid` and `port`, and confirms authenticated `GET /api/status` returns HTTP `200`.
+`launch` refuses protected paths (`C:/qqbot`, inherited `HER_INSTALL_ROOT` / `HER_RUNTIME_ROOT`, or paths overlapping `--evidence-dir`) and non-empty `--run-dir` before writing anything. It writes `.verify-her-owned.json`, seeds `config/config.json`, `dependencies.json` (loopback port `1` stubs), `data/mode.json`, `data/social-v2.json`, `data/lifecycle/desired-state.json` (`DesiredRecord` v1), `resources/audio`, and `user/dsh`, chooses an ephemeral loopback port on `127.0.0.1`, launches `her-cli --runtime-root <dir> --console-serve --console-port <port>` (`detached: true`, `windowsHide: true`), waits until `GET /api/health` returns `ok: true` with matching `pid` and `port`, and confirms authenticated `GET /api/status` returns HTTP `200` (terminating the child if startup fails).
 
 ## Doctor
 

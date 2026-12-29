@@ -561,6 +561,65 @@ class InvariantCheckTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, joined)
         self.assertIn("her/src/rogue_outbox.rs:2: send-outbox-direct-path:", joined)
 
+    def test_hardened_store_invariants_catch_bypasses_and_avoid_cross_fn_false_positives(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/prefixed_outbox.rs",
+            'fn p(root: &Path) -> PathBuf { root.join("data/send-outbox.jsonl") }\n',
+        )
+        self.write_src(
+            "her/src/multiline_open.rs",
+            "\n".join([
+                "fn bad_multi() {",
+                "    let _ = rusqlite::Connection::",
+                '        open("inbound.db");',
+                "    let _ = rusqlite::Connection::",
+                '        open("conversations.db");',
+                "}",
+            ]) + "\n",
+        )
+        self.write_src(
+            "her/src/const_open.rs",
+            "\n".join([
+                'const DB_NAME: &str = "inbound.db";',
+                "",
+                "fn open_via_const(ctx: &RuntimeContext) {",
+                "    let path = ctx.resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::WriteFile).unwrap();",
+                "    let _ = Connection::open_with_flags(&path, flags);",
+                "}",
+                "fn open_via_store_const(root: &Path) {",
+                "    let p = root.join(crate::harness::store::DB);",
+                "    let _ = Connection::open(&p);",
+                "}",
+            ]) + "\n",
+        )
+        self.write_src(
+            "her/src/helper_open.rs",
+            "\n".join([
+                "fn bad_helpers(root: &Path) {",
+                '    let _ = open_sqlite_read_only(root, "data", "inbound.db");',
+                '    let _ = open_sqlite_read_only(root, "data", "conversations.db");',
+                "}",
+            ]) + "\n",
+        )
+        self.write_src(
+            "her/src/unrelated_adj.rs",
+            "\n".join([
+                'fn list() { let _ = ["inbound.db", "conversations.db"]; }',
+                'fn cache() { let _ = rusqlite::Connection::open("cache.db"); }',
+            ]) + "\n",
+        )
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertIn("her/src/prefixed_outbox.rs:1: send-outbox-direct-path:", joined)
+        self.assertIn("her/src/multiline_open.rs:2: inbound-db-direct-open:", joined)
+        self.assertIn("her/src/multiline_open.rs:4: conversations-db-direct-open:", joined)
+        self.assertIn("her/src/const_open.rs:5: inbound-db-direct-open:", joined)
+        self.assertIn("her/src/const_open.rs:9: conversations-db-direct-open:", joined)
+        self.assertIn("her/src/helper_open.rs:2: inbound-db-direct-open:", joined)
+        self.assertIn("her/src/helper_open.rs:3: conversations-db-direct-open:", joined)
+        self.assertNotIn("unrelated_adj.rs", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,19 +26,23 @@ Always direct `/statechart` output to a scratch directory outside this repositor
 
 ## Coverage record
 
-- **Sync commit:** `her/verify-skills` (post-`95ecdfe5` fix)
+- **Sync commit:** `her/verify-skills` (post-`2536fcec` interrogate fixes)
 - **Baseline model-check result at sync commit:**
-  - `TypeOK`, `NoBlindReplayOnEffects`, `ConfirmedDeliveryNeverLost`, `FinalizationClaimPreserved`, `UnresolvedRetryRequiresConfirm`, `AttemptCrashNeverResumesWithoutConfirm`, and deadlock freedom hold across all 658 distinct reachable states (1,040 generated, depth 9).
+  - `TypeOK`, `NoBlindReplayOnEffects`, `ConfirmedDeliveryNeverLost`, `FinalizationClaimPreserved`, `UnresolvedRetryRequiresConfirm`, `AttemptCrashNeverResumesWithoutConfirm`, and deadlock freedom hold across all 3,989 distinct reachable states (6,174 generated, depth 11).
+  - Reachability check on the TLC state graph confirms all four `pauseReason` values are reachable: `none`, `send-unresolved`, `harness-interrupted`, and `dsh-retired`.
   - Pre-fix `FinalizationClaimPreserved` counterexample (6 states: `StartAttempt` -> `RecordCancelClaim` -> `Crash` with `outboxWritable = FALSE` -> `ReconcilePauseUnresolved` -> `OperatorRetryConfirmed`) is fixed by rejecting `retry` when `finalization_claim()` is present in `turn_recovery::resolve`, `turn_recovery::owner_command`, and `turn_ledger::try_resolve_paused`, plus guarding `resolutions()` replay.
-  - Mutation checks catch both dropping `claim = "none"` from `OperatorRetryConfirmed` (`FinalizationClaimPreserved`, 6 states) and dropping `SendState = "none"` from `ReconcileResume` (`NoBlindReplayOnEffects`, 5 states).
+  - Mutation checks catch all three deliberate faults:
+    - Dropping `claim = "none"` from `OperatorResolveRetry` violates `FinalizationClaimPreserved`.
+    - Dropping `SendState = "none"` from `ReconcileResume` violates `NoBlindReplayOnEffects`.
+    - Dropping `(pauseReason = "send-unresolved" => retryConfirmed)` from `OperatorResolveRetry` violates `UnresolvedRetryRequiresConfirm`.
 - **Covered files and functions:**
   - `her/src/send_outbox.rs`: `ItemState`, `resendable`, `needs_verification`
-  - `her/src/turn_recovery.rs`: `send_state`, `decide`, `preserve_finalization_claim`, `decide_evidence`, `reconcile_harness`, `apply_at`, `resolve`
+  - `her/src/turn_recovery.rs`: `send_state`, `decide`, `preserve_finalization_claim`, `decide_evidence`, `reconcile_harness`, `apply_at`, `resolve`, `resolutions`
   - `her/src/turn_ledger.rs`: turn state transitions (`open`, `paused`, `resumed`, `abandoned`, `completed`, `failed`, `cancelled`, `resolved`)
 
 ## Scope, bounds, and assumptions
 
-- **In scope:** one conversation turn, one outbox batch item (`none` -> `attempted` -> `confirmed` | `not_committed` | `unknown`), one harness tool state (`none` | settled | unsettled), readable vs unreadable outbox at restart, finalization claim (`none` | `cancel_requested` | `completion_observed`), validity bit, crash before ledger commit, crash at `HER_FAULT_EXIT_AFTER_RESUMED`, and operator `resolve` (`retry` confirmed vs `abandon`).
+- **In scope:** one conversation turn across `turnKind` (`mimic_harness` | `chat_harness` | `historic_dsh`), one outbox batch item (`none` -> `attempted` -> `confirmed` | `not_committed` | `unknown`), one harness tool state (`none` | settled | unsettled), readable vs unreadable outbox at restart, finalization claim (`none` | `cancel_requested` | `cancel_observation_sleep` | `completion_observed`, including `completion_observed` preserving `failed` after settled tool or send effects), validity bit, `voided` flag, crash before ledger commit, crash at `HER_FAULT_EXIT_AFTER_RESUMED`, and split operator resolution (`OperatorConfirmRetry`, `OperatorResolveRetry` / `OperatorResolveAbandon` into `phase = "resolving"`, then `ApplyResolutionReplay` / `ApplyResolutionHandled`).
 - **Out of scope:** multi-turn/multi-batch attribution (`retained_send`), `observationSleep` wake-timer rearming, SQLite lock/WAL contention, OS crash mid-`fsync`, and concurrent mode switches.
 - **One indivisible step** in the model corresponds to one durable append/commit (`append_record`, `end_reconciled`, `unknown`, `try_resolve_paused`, or `settle_events`).
 

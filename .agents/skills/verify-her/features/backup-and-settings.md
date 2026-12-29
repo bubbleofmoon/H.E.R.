@@ -18,7 +18,7 @@ Backup and settings exposes runtime lifecycle state and scheduled task inventory
 Preconditions:
 
 - `verify-her.mjs doctor --state <state.json>` exits `0`.
-- `data/lifecycle/desired.json` exists in `--run-dir`.
+- `data/lifecycle/desired-state.json` exists in `--run-dir`.
 
 - **Query CLI views.** Run `node .agents/skills/verify-her/scripts/verify-her.mjs drive --state <state.json> --feature backup-and-settings`. Captures exit codes and stdout from both `lifecycle status` and `tasks list`.
 - **Proof.** Inspect `<evidence-dir>/backup-and-settings/proof.json`.

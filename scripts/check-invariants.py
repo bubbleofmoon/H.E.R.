@@ -9,13 +9,14 @@ Enforces:
    and her/src/backup.rs.
 4. evolution-db-direct-open: no Connection::open* on evolution.db / evolution_db_path
    outside her/src/evolution_store.rs and her/src/backup.rs.
-5. inbound-db-direct-open: no Connection::open* on inbound.db outside her/src/inbound.rs
-   and her/src/backup.rs.
-6. conversations-db-direct-open: no Connection::open* on conversations.db outside
-   her/src/harness/store.rs, her/src/turn_ledger.rs, her/src/backup.rs,
-   her/src/restore.rs, her/src/report.rs, her/src/faithfulness.rs, and
-   her/src/persona_suggestions.rs.
-7. send-outbox-direct-path: no "send-outbox.jsonl" literal in non-test her/src/
+5. inbound-db-direct-open: no Connection::open* or open_sqlite_read_only on inbound.db
+   outside her/src/inbound.rs, her/src/backup.rs, and her/src/eval/dream_rsi.rs.
+6. conversations-db-direct-open: no Connection::open* or open_sqlite_read_only on
+   conversations.db outside her/src/harness/store.rs, her/src/turn_ledger.rs,
+   her/src/backup.rs, her/src/restore.rs, her/src/report.rs, her/src/faithfulness.rs,
+   her/src/faithfulness/model_fixture.rs, her/src/persona_suggestions.rs, and
+   her/src/eval/dream_rsi.rs.
+7. send-outbox-direct-path: no send-outbox.jsonl path literal in non-test her/src/
    outside her/src/send_outbox.rs.
 8. no-reqwest-blocking: no reqwest::blocking in non-test Rust sources under
    her/src, her-memory/src, and her-voice/src.
@@ -62,6 +63,7 @@ EVOLUTION_DB_OPEN_ALLOWLIST = frozenset({
 INBOUND_DB_OPEN_ALLOWLIST = frozenset({
     "her/src/inbound.rs",
     "her/src/backup.rs",
+    "her/src/eval/dream_rsi.rs",
 })
 CONVERSATIONS_DB_OPEN_ALLOWLIST = frozenset({
     "her/src/harness/store.rs",
@@ -70,7 +72,9 @@ CONVERSATIONS_DB_OPEN_ALLOWLIST = frozenset({
     "her/src/restore.rs",
     "her/src/report.rs",
     "her/src/faithfulness.rs",
+    "her/src/faithfulness/model_fixture.rs",
     "her/src/persona_suggestions.rs",
+    "her/src/eval/dream_rsi.rs",
 })
 SEND_OUTBOX_ALLOWLIST = frozenset({
     "her/src/send_outbox.rs",
@@ -91,12 +95,58 @@ MODE_EQ_RE = re.compile(rf'(?:==|!=)\s*{MODE_STRING}|{MODE_STRING}\s*(?:==|!=)')
 OWNER_QQ_READ_RE = re.compile(
     r'(?:\.get\(\s*"ownerQQ"\s*\)|\[\s*"ownerQQ"\s*\]|\.pointer\(\s*"/ownerQQ"\s*\))'
 )
-CONN_OPEN_RE = re.compile(r"\bConnection::open\w*\s*\(")
+CONN_OPEN_RE = re.compile(r"\b(?:Connection\s*::\s*open\w*|open_sqlite_read_only)\s*\(")
 MEMORY_DB_CTX_RE = re.compile(r"memory\.db|RuntimeArea::Memory|\bmemory_db_path\b")
 EVOLUTION_DB_CTX_RE = re.compile(r"evolution\.db|\bevolution_db_path\b")
 INBOUND_DB_CTX_RE = re.compile(r"inbound\.db")
-CONVERSATIONS_DB_CTX_RE = re.compile(r"conversations\.db")
-SEND_OUTBOX_LITERAL_RE = re.compile(r'"send-outbox\.jsonl"')
+CONVERSATIONS_DB_CTX_RE = re.compile(r"conversations\.db|crate::harness::store::DB\b")
+SEND_OUTBOX_LITERAL_RE = re.compile(r'send-outbox\.jsonl"')
+DB_CONST_RE = re.compile(
+    r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*[^=]+=\s*"[^"]*(memory\.db|evolution\.db|inbound\.db|conversations\.db)"'
+)
+
+
+def _find_call_args_end(text: str, open_paren_idx: int) -> int:
+    depth = 0
+    i = open_paren_idx
+    n = len(text)
+    while i < n:
+        lit_end = _match_any_literal(text, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return min(n, open_paren_idx + 240)
+
+
+def _scoped_db_context(text: str, call_start: int, open_paren_idx: int) -> str:
+    """Return the enclosing function body snippet up to the call plus its full argument list."""
+    args_end = _find_call_args_end(text, open_paren_idx)
+    # Limit lookback to at most 20 lines and never cross a previous top-level function closing brace.
+    line_start = call_start
+    newlines = 0
+    while line_start > 0 and newlines < 20:
+        line_start -= 1
+        if text[line_start] == "\n":
+            newlines += 1
+    prefix = text[line_start:call_start]
+    # Trim anything before the last top-level closing brace or fn header boundary.
+    last_fn = -1
+    for fm in re.finditer(r"\bfn\s+\w+", prefix):
+        last_fn = fm.start()
+    if last_fn != -1:
+        prefix = prefix[last_fn:]
+    else:
+        last_close = prefix.rfind("\n}")
+        if last_close != -1:
+            prefix = prefix[last_close + 2 :]
+    return prefix + text[call_start:args_end]
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
 UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")
 REGRESSION_GATE_CYCLE_RE = re.compile(r"\b(?:persona_suggestions|playbook|hand_skills)\b")
@@ -550,6 +600,9 @@ def scan_repository(root: Path = ROOT) -> list[str]:
 
         if rel.startswith("her/src/"):
             lines = [(idx, line) for idx, line in enumerate(non_test_code.splitlines(), 1)]
+            db_consts: dict[str, str] = {}
+            for cm in DB_CONST_RE.finditer(non_test_code):
+                db_consts[cm.group(1)] = cm.group(2)
             for idx, (lineno, line) in enumerate(lines):
                 if rel not in MODE_ALLOWLIST and MODE_EQ_RE.search(line):
                     findings.append(
@@ -563,24 +616,31 @@ def scan_repository(root: Path = ROOT) -> list[str]:
                     findings.append(
                         f"{rel}:{lineno}: send-outbox-direct-path: reference send-outbox.jsonl only via her/src/send_outbox.rs (ISOLATED_OUTBOX_FILE / send_outbox APIs)"
                     )
-                if CONN_OPEN_RE.search(line):
-                    window = "\n".join(wline for _, wline in lines[max(0, idx - 12) : min(len(lines), idx + 7)])
-                    if rel not in MEMORY_DB_OPEN_ALLOWLIST and MEMORY_DB_CTX_RE.search(window):
-                        findings.append(
-                            f"{rel}:{lineno}: memory-db-direct-open: open memory.db only via her/src/memory.rs or her/src/backup.rs"
-                        )
-                    if rel not in EVOLUTION_DB_OPEN_ALLOWLIST and EVOLUTION_DB_CTX_RE.search(window):
-                        findings.append(
-                            f"{rel}:{lineno}: evolution-db-direct-open: open evolution.db only via her/src/evolution_store.rs or her/src/backup.rs"
-                        )
-                    if rel not in INBOUND_DB_OPEN_ALLOWLIST and INBOUND_DB_CTX_RE.search(window):
-                        findings.append(
-                            f"{rel}:{lineno}: inbound-db-direct-open: open inbound.db only via her/src/inbound.rs (Journal / SharedJournal) or her/src/backup.rs"
-                        )
-                    if rel not in CONVERSATIONS_DB_OPEN_ALLOWLIST and CONVERSATIONS_DB_CTX_RE.search(window):
-                        findings.append(
-                            f"{rel}:{lineno}: conversations-db-direct-open: open conversations.db only via her/src/harness/store.rs, her/src/turn_ledger.rs, or audited maintenance/diagnostic allowlist modules"
-                        )
+
+            for m in CONN_OPEN_RE.finditer(non_test_code):
+                lineno = non_test_code.count("\n", 0, m.start()) + 1
+                open_paren = m.end() - 1
+                ctx = _scoped_db_context(non_test_code, m.start(), open_paren)
+                const_hits = {
+                    db_name for ident, db_name in db_consts.items()
+                    if re.search(rf"\b{re.escape(ident)}\b", ctx)
+                }
+                if rel not in MEMORY_DB_OPEN_ALLOWLIST and (MEMORY_DB_CTX_RE.search(ctx) or "memory.db" in const_hits):
+                    findings.append(
+                        f"{rel}:{lineno}: memory-db-direct-open: open memory.db only via her/src/memory.rs or her/src/backup.rs"
+                    )
+                if rel not in EVOLUTION_DB_OPEN_ALLOWLIST and (EVOLUTION_DB_CTX_RE.search(ctx) or "evolution.db" in const_hits):
+                    findings.append(
+                        f"{rel}:{lineno}: evolution-db-direct-open: open evolution.db only via her/src/evolution_store.rs or her/src/backup.rs"
+                    )
+                if rel not in INBOUND_DB_OPEN_ALLOWLIST and (INBOUND_DB_CTX_RE.search(ctx) or "inbound.db" in const_hits):
+                    findings.append(
+                        f"{rel}:{lineno}: inbound-db-direct-open: open inbound.db only via her/src/inbound.rs (Journal / SharedJournal) or her/src/backup.rs"
+                    )
+                if rel not in CONVERSATIONS_DB_OPEN_ALLOWLIST and (CONVERSATIONS_DB_CTX_RE.search(ctx) or "conversations.db" in const_hits):
+                    findings.append(
+                        f"{rel}:{lineno}: conversations-db-direct-open: open conversations.db only via her/src/harness/store.rs, her/src/turn_ledger.rs, or audited maintenance/diagnostic allowlist modules"
+                    )
 
             check_console = _is_upward_console_restricted(rel)
             check_reg_cycle = rel.startswith(REGRESSION_GATE_PREFIX)

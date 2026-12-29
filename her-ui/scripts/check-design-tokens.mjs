@@ -133,21 +133,37 @@ function normalizeDisplayPath(filePath) {
 }
 
 export function checkSourceContent(content, filePath) {
+  const normalizedPath = normalizeDisplayPath(filePath);
   const lines = content.split(/\r?\n/);
-  return collectLineRuleMatches(
-    lines,
-    [...SOURCE_RULES, INLINE_JSX_STYLE_RULE],
-    normalizeDisplayPath(filePath),
-  );
+  const violations = collectLineRuleMatches(lines, SOURCE_RULES, normalizedPath);
+  for (const hit of content.matchAll(/\bstyle\s*=\s*\{/g)) {
+    const line = content.slice(0, hit.index ?? 0).split('\n').length;
+    violations.push({
+      file: normalizedPath,
+      line,
+      rule: INLINE_JSX_STYLE_RULE.rule,
+      match: hit[0],
+      message: INLINE_JSX_STYLE_RULE.message(),
+    });
+  }
+  return violations;
 }
 
 export function checkHtmlContent(content, filePath) {
+  const normalizedPath = normalizeDisplayPath(filePath);
   const lines = content.split(/\r?\n/);
-  return collectLineRuleMatches(
-    lines,
-    [...SOURCE_RULES, INLINE_HTML_STYLE_RULE],
-    normalizeDisplayPath(filePath),
-  );
+  const violations = collectLineRuleMatches(lines, SOURCE_RULES, normalizedPath);
+  for (const hit of content.matchAll(/\bstyle\s*=/g)) {
+    const line = content.slice(0, hit.index ?? 0).split('\n').length;
+    violations.push({
+      file: normalizedPath,
+      line,
+      rule: INLINE_HTML_STYLE_RULE.rule,
+      match: hit[0],
+      message: INLINE_HTML_STYLE_RULE.message(),
+    });
+  }
+  return violations;
 }
 
 export function checkCssContent(content, filePath) {
