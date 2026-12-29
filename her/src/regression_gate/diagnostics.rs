@@ -63,7 +63,7 @@ pub(super) fn start(phase: &'static str) {
     });
 }
 
-fn unavailable_stage() -> String {
+pub(crate) fn unavailable_stage() -> String {
     match VERIFICATION_STAGE.get() {
         VerificationStage::Setup => "setup".to_owned(),
         VerificationStage::Scenario(op) => format!("{op:?}"),

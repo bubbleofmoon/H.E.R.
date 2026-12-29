@@ -652,8 +652,19 @@ pub(crate) fn before_commit() {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum PreflightControl {
+    Clean,
+    Slow,
+    Read,
+    Withdrawn,
+    Stale,
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct CheckpointTrace {
+    control: Option<PreflightControl>,
     turn: Option<&'static str>,
     // Leaf lock, always last after any store or fixture locks. Never held across calls.
     pub(crate) events: std::sync::Mutex<Vec<&'static str>>,
@@ -661,11 +672,42 @@ pub(crate) struct CheckpointTrace {
 
 #[cfg(test)]
 impl CheckpointTrace {
+    pub(crate) fn for_preflight(control: PreflightControl) -> Self {
+        Self {
+            control: Some(control),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn for_turn(turn: &'static str) -> Self {
         Self {
             turn: Some(turn),
             ..Self::default()
         }
+    }
+
+    fn preflight(
+        &self,
+        control: PreflightControl,
+        wait: std::sync::mpsc::Receiver<()>,
+        mut binding: Binding,
+        context: &RuntimeContext,
+        key: &str,
+    ) -> Result<Option<Policy>, PolicyError> {
+        self.record("", "entered");
+        match control {
+            PreflightControl::Slow => {
+                // No settings handle or conversation gate has been acquired.
+                // Disconnection is sticky, including for a late worker.
+                let _ = wait.recv();
+                self.record("", "released");
+            }
+            PreflightControl::Read => return Err(PolicyError::Read),
+            PreflightControl::Withdrawn => return Err(PolicyError::Withdrawn),
+            PreflightControl::Stale => binding.policy.clear(),
+            PreflightControl::Clean => {}
+        }
+        binding.preflight(context, key)
     }
 
     pub(crate) fn record(&self, turn: &str, event: &'static str) {
@@ -790,10 +832,32 @@ impl Store {
         let key = key.clone();
         let binding = packet.binding.clone();
         let (send, receive) = std::sync::mpsc::sync_channel(1);
+        // Only the admission worker can consume the control. Dropping the sole
+        // sender on any exit releases a blocked read before EvalServers drains
+        // the worker's permit, including during unwinding.
+        #[cfg(test)]
+        let (_release, probe) = context.checkpoint_trace.upgrade()
+            .and_then(|trace| trace.control.map(|control| {
+                let (release, wait) = std::sync::mpsc::channel();
+                (release, (trace, control, wait))
+            }))
+            .unzip();
         if std::thread::Builder::new()
             .name("checkpoint-policy".into())
             .spawn(move || {
                 let _permit = permit;
+                #[cfg(test)]
+                if let Some((trace, control, wait)) = probe {
+                    let result = trace.preflight(control, wait, binding, &context, &key);
+                    trace.record("", match &result {
+                        Ok(Some(_)) => "worker-ready",
+                        Ok(None) => "worker-stale",
+                        Err(PolicyError::Read) => "worker-read",
+                        Err(_) => "worker-policy",
+                    });
+                    let _ = send.send(result);
+                    return;
+                }
                 let _ = send.send(binding.preflight(&context, &key));
             })
             .is_err()

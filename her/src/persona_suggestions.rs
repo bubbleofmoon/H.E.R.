@@ -1849,7 +1849,8 @@ mod tests {
                 crate::parity_clock::now_ms()
             )));
             for dir in ["config", "data", "resources"] {
-                std::fs::create_dir_all(root.join(dir)).unwrap();
+                std::fs::create_dir_all(root.join(dir))
+                    .unwrap_or_else(|_| panic!("fixture setup failed"));
             }
             std::fs::write(
                 root.join("config/config.json"),
@@ -1860,15 +1861,18 @@ mod tests {
                 })
                 .to_string(),
             )
-            .unwrap();
-            std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-            std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+            .unwrap_or_else(|_| panic!("fixture setup failed"));
+            std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#)
+                .unwrap_or_else(|_| panic!("fixture setup failed"));
+            std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#)
+                .unwrap_or_else(|_| panic!("fixture setup failed"));
             std::fs::write(
                 root.join("dependencies.json"),
                 r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
             )
-            .unwrap();
-            let context = RuntimeContext::from_root(&root).unwrap();
+            .unwrap_or_else(|_| panic!("fixture setup failed"));
+            let context = RuntimeContext::from_root(&root)
+                .unwrap_or_else(|_| panic!("fixture setup failed"));
             Self { root, context }
         }
     }
@@ -2130,23 +2134,29 @@ mod tests {
     ) -> (Result<Value, Failure>, T) {
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let _guard = EvalHookGuard;
-        crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-                None
-            }));
-        });
         std::thread::scope(|scope| {
+            // Close the entry channel before joining, even on an early return
+            // or unwind before the evaluator takes its one-shot callback.
+            let guard = EvalHookGuard;
+            crate::regression_gate::PERSONA_EVALUATE_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    None
+                }));
+            });
             let worker = scope.spawn(move || {
-                entered_rx.recv().expect("evaluation hook did not fire");
+                entered_rx.recv().ok()?;
                 let out = during_eval();
                 let _ = release_tx.send(());
-                out
+                Some(out)
             });
             let result = approve(ctx, item, authority);
-            (result, worker.join().expect("concurrent worker panicked"))
+            drop(guard);
+            let action = worker
+                .join()
+                .unwrap_or_else(|_| panic!("concurrent worker failed"));
+            (result, action.expect("evaluation hook did not fire"))
         })
     }
 
@@ -2187,52 +2197,77 @@ mod tests {
         for blocked in [true, false] {
             let (fix, item) = pending_manual("revoked", blocked);
             let ctx = &fix.context;
-            let initial = crate::persona::load(ctx).unwrap();
+            let initial = diagnostics::library(ctx);
             let revoked = std::sync::atomic::AtomicBool::new(false);
             let authority = || {
                 if revoked.load(std::sync::atomic::Ordering::SeqCst) {
+                    diagnostics::settlement("authority-revoked");
                     return Err(fail(401, "session revoked"));
                 }
                 Ok(None)
             };
-            let (result, ()) = pause_evaluation_for(ctx, &item, &authority, || {
-                revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (((result, ()), detail), writes) = crate::evolution_store::observe_manual_writes(|| {
+                diagnostics::observe(|| {
+                    pause_evaluation_for(ctx, &item, &authority, || {
+                        revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    })
+                })
             });
-            assert_eq!(result.unwrap_err().0, 401);
-            assert_eq!(find_persona_suggestion(ctx, "ps1").unwrap().unwrap(), item);
-            assert_eq!(crate::persona::load(ctx).unwrap(), initial);
-            assert!(manual_outcomes(ctx).is_empty());
+            let verdict = if blocked { "gate=model-l2" } else { "gate=passed" };
+            let status = diagnostics::status(&result);
+            assert!(
+                matches!(result, Err((401, _)))
+                    && detail == format!("{verdict} settlement=authority-revoked")
+                    && writes.is_empty(),
+                "status={status} {detail} writes={writes:?}"
+            );
+            let reopened = diagnostics::reopen(&fix);
+            assert!(diagnostics::suggestion(&reopened) == item);
+            assert!(diagnostics::library(&reopened) == initial);
+            assert!(manual_outcomes(&reopened).is_empty());
+            let open = &crate::persona::open_authority;
             if blocked {
-                let open = &crate::persona::open_authority;
-                assert_eq!(approve(ctx, &item, open).unwrap_err().0, 409);
-                assert_eq!(approve(ctx, &item, open).unwrap_err().0, 409);
-                let stored = find_persona_suggestion(ctx, "ps1").unwrap().unwrap();
-                assert_eq!(stored["resolvedBy"], "regression_gate");
-                assert_eq!(stored["status"], "rejected");
-                assert_eq!(crate::persona::load(ctx).unwrap(), initial);
-                let events = manual_outcomes(ctx);
-                assert_eq!(events.len(), 1);
-                assert_eq!(
-                    events[0].status,
-                    crate::evolution_ledger::LedgerStatus::Rejected
+                diagnostics::approval(
+                    || approve(&reopened, &item, open),
+                    409,
+                    "gate=model-l2 settlement=rejected",
                 );
+            } else {
+                let (response, trace) = diagnostics::observe(|| approve(&reopened, &item, open));
+                assert!(
+                    response.is_ok_and(|row| row["activeVersion"] == 2) && trace == verdict,
+                    "{trace}"
+                );
+            }
+            let recovered = diagnostics::reopen(&fix);
+            diagnostics::approval(|| approve(&recovered, &item, open), 409, "gate=not-run");
+            let stored = diagnostics::suggestion(&recovered);
+            let events = manual_outcomes(&recovered);
+            assert!(events.len() == 1);
+            if blocked {
+                assert!(stored["resolvedBy"] == "regression_gate" && stored["status"] == "rejected");
+                assert!(diagnostics::library(&recovered) == initial);
+                assert!(events[0].status == crate::evolution_ledger::LedgerStatus::Rejected);
+            } else {
+                assert!(stored["resolvedBy"] == "owner" && stored["status"] == "approved");
+                assert!(diagnostics::library(&recovered)["personas"]["p1"]["activeVersion"] == 2);
+                assert!(events[0].status == crate::evolution_ledger::LedgerStatus::Accepted);
             }
 
             let (fix_ver, item_ver) = pending_manual("stale-version", blocked);
             let ctx_ver = &fix_ver.context;
-            let open = &crate::persona::open_authority;
-            let (res_ver, updated) = pause_evaluation_for(ctx_ver, &item_ver, open, || {
-                crate::persona::update(ctx_ver, &json!({"id":"p1","notes":"competing draft"}), open)
-                    .unwrap();
-                crate::persona::approve(ctx_ver, &json!({"id":"p1","version":2}), open).unwrap();
-                crate::persona::load(ctx_ver).unwrap()
+            let ((res_ver, updated), detail) = diagnostics::observe(|| {
+                pause_evaluation_for(ctx_ver, &item_ver, open, || {
+                    crate::persona::update(ctx_ver, &json!({"id":"p1","notes":"competing draft"}), open)
+                        .unwrap_or_else(|_| panic!("draft unavailable"));
+                    crate::persona::approve(ctx_ver, &json!({"id":"p1","version":2}), open)
+                        .unwrap_or_else(|_| panic!("selection failed"));
+                    diagnostics::library(ctx_ver)
+                })
             });
-            assert_eq!(res_ver.unwrap_err().0, 409);
-            assert_eq!(crate::persona::load(ctx_ver).unwrap(), updated);
-            assert_eq!(
-                find_persona_suggestion(ctx_ver, "ps1").unwrap().unwrap(),
-                item_ver
-            );
+            assert!(matches!(res_ver, Err((409, _))) && detail == verdict, "{detail}");
+            assert!(diagnostics::library(ctx_ver) == updated);
+            assert!(diagnostics::suggestion(ctx_ver) == item_ver);
             assert!(manual_outcomes(ctx_ver).is_empty());
         }
     }
@@ -2727,23 +2762,58 @@ mod tests {
         for phase in ["publishing", "approved"] {
             let (fix, item) = pending_manual("zero-rows", false);
             let ctx = &fix.context;
-            let db = Connection::open(fix.root.join("data/evolution.db")).unwrap();
+            let db = Connection::open(fix.root.join("data/evolution.db"))
+                .unwrap_or_else(|_| panic!("ledger open failed"));
             db.execute_batch(&format!(
                 "CREATE TRIGGER skip BEFORE UPDATE ON persona_suggestions
                  WHEN NEW.status='{phase}' BEGIN SELECT RAISE(IGNORE); END;"
             ))
-            .unwrap();
+            .unwrap_or_else(|_| panic!("write fault setup failed"));
             let open = &crate::persona::open_authority;
-            assert_eq!(approve(ctx, &item, open).unwrap_err().0, 503);
-            let doc = crate::persona::load(ctx).unwrap();
-            assert_eq!(
-                doc["personas"]["p1"]["activeVersion"],
-                if phase == "publishing" { 1 } else { 2 }
+            let reserve = phase == "publishing";
+            let ((result, gate), writes) = crate::evolution_store::observe_manual_writes(|| {
+                diagnostics::observe(|| approve(ctx, &item, open))
+            });
+            let expected: &[&str] = if reserve {
+                &["reserve-zero"]
+            } else {
+                &["reserve-one", "final-zero"]
+            };
+            let status = diagnostics::status(&result);
+            assert!(
+                matches!(result, Err((503, _))) && gate == "gate=passed" && writes == expected,
+                "armed={phase} status={status} {gate} writes={writes:?}"
             );
-            assert!(manual_outcomes(ctx).is_empty());
-            db.execute_batch("DROP TRIGGER skip").unwrap();
-            assert_eq!(approve(ctx, &item, open).unwrap()["activeVersion"], 2);
-            assert_eq!(manual_outcomes(ctx).len(), 1);
+            let reopened = diagnostics::reopen(&fix);
+            let doc = diagnostics::library(&reopened);
+            let row = diagnostics::suggestion(&reopened);
+            let receipt = &doc["lastManualApproval"];
+            assert!(receipt.as_str().is_some_and(|value| !value.is_empty()));
+            assert!(doc["personas"]["p1"]["activeVersion"] == if reserve { 1 } else { 2 });
+            if reserve {
+                assert!(row == item);
+            } else {
+                assert!(row["status"] == "publishing");
+                assert!(row["publication"]["token"] == *receipt);
+                assert!(row["publication"]["previous"] != *receipt);
+            }
+            assert!(manual_outcomes(&reopened).is_empty());
+            db.execute_batch("DROP TRIGGER skip")
+                .unwrap_or_else(|_| panic!("write fault cleanup failed"));
+            for repeated in [false, true] {
+                let recovered = diagnostics::reopen(&fix);
+                let result = approve(&recovered, &item, open);
+                if repeated {
+                    assert!(matches!(result, Err((409, _))));
+                } else {
+                    assert!(result.is_ok_and(|value| value["activeVersion"] == 2));
+                }
+                let current = diagnostics::library(&recovered);
+                assert!(current["personas"]["p1"]["activeVersion"] == 2);
+                assert!((current["lastManualApproval"] != *receipt) == reserve);
+                assert!(diagnostics::suggestion(&recovered)["status"] == "approved");
+                assert!(manual_outcomes(&recovered).len() == 1);
+            }
         }
     }
 

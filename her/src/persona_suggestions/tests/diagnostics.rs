@@ -1,5 +1,6 @@
 use super::*;
 use crate::faithfulness::*;
+use crate::harness::store::extraction::{CheckpointTrace, PreflightControl};
 
 thread_local! {
     static SETTLEMENT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -120,26 +121,116 @@ fn scored(control: Control) -> Result<FaithfulnessReport, String> {
     ))
 }
 
+fn bind(ctx: &mut RuntimeContext, control: PreflightControl) -> Arc<CheckpointTrace> {
+    let trace = Arc::new(CheckpointTrace::for_preflight(control));
+    ctx.checkpoint_trace = Arc::downgrade(&trace);
+    trace
+}
+
 #[test]
 fn missing_budget_checkpoint_does_not_reject_a_manual_proposal() {
-    let (fix, item) = pending_manual("manual-busy", false);
-    let before = crate::persona::load(&fix.context).unwrap();
-    let _busy = occupy_checkpoint(ScenarioOperation::BudgetCompaction);
-    let (result, detail) =
-        observe(|| approve(&fix.context, &item, &crate::persona::open_authority));
-    let reopened = RuntimeContext::from_root(&fix.root).unwrap();
-    assert!(
-        find_persona_suggestion(&reopened, "ps1").unwrap().as_ref() == Some(&item),
-        "unmeasured checkpoint changed the pending proposal: {detail}"
-    );
-    let Err((status, message)) = result else {
-        panic!("missing checkpoint returned success");
-    };
-    assert_eq!(status, 500);
-    assert_safe_checkpoint_error(&message);
-    assert_eq!(detail, "gate=error phase=baseline stage=BudgetCompaction");
-    assert!(crate::persona::load(&reopened).unwrap() == before);
-    assert!(manual_outcomes(&reopened).is_empty());
+    use PreflightControl::*;
+    for (control, busy, expected) in [
+        (Clean, true, &["busy"][..]),
+        (Read, false, &["entered", "worker-read", "read"]),
+        (Slow, false, &["entered", "timeout", "released", "worker-ready"]),
+    ] {
+        let (mut fix, item) = pending_manual("manual-miss", false);
+        let trace = bind(&mut fix.context, control);
+        let before = library(&fix.context);
+        let db = Connection::open(fix.root.join("data/evolution.db"))
+            .unwrap_or_else(|_| panic!("ledger open failed"));
+        db.execute_batch(
+            "CREATE TRIGGER skip BEFORE UPDATE ON persona_suggestions
+             WHEN NEW.status='publishing' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap_or_else(|_| panic!("reservation fault setup failed"));
+        trace.record("", "armed");
+        let _busy = busy.then(|| occupy_checkpoint(ScenarioOperation::BudgetCompaction));
+        let ((result, detail), writes) = crate::evolution_store::observe_manual_writes(|| {
+            observe(|| approve(&fix.context, &item, &crate::persona::open_authority))
+        });
+        let events = trace.events.lock().expect("trace unavailable").clone();
+        let code = status(&result);
+        assert!(
+            events.first() == Some(&"armed")
+                && &events[1..] == expected
+                && writes.is_empty()
+                && detail == "gate=error phase=baseline stage=BudgetCompaction"
+                && matches!(result, Err((500, _))),
+            "status={code} {detail} events={events:?} writes={writes:?}"
+        );
+        if let Err((_, message)) = result {
+            assert_safe_checkpoint_error(&message);
+        }
+        let reopened = reopen(&fix);
+        assert!(suggestion(&reopened) == item);
+        assert!(library(&reopened) == before);
+        assert!(manual_outcomes(&reopened).is_empty());
+    }
+}
+
+#[test]
+fn budget_checkpoint_controls_keep_plain_skip_and_stale_distinct_from_a_missed_check() {
+    use PreflightControl::*;
+    for (control, expected) in [
+        (Withdrawn, &["entered", "worker-policy", "withdrawn", "checked"][..]),
+        (Stale, &["entered", "worker-stale", "stale", "checked"]),
+        (Clean, &["entered", "worker-ready", "ready", "append-ok", "checked"]),
+    ] {
+        let mut fix = Fixture::new("policy-control");
+        let trace = bind(&mut fix.context, control);
+        let (name, core, compact, names) = test_default_persona_inputs();
+        let ((result, stage), _) = observe(|| {
+            VERIFICATION_STAGE.set(VerificationStage::Setup);
+            let result = verify_persona_version(&fix.context, &name, &core, compact.as_deref(), &names);
+            let stage = match &result {
+                Ok(_) => "complete".to_owned(),
+                Err(_) => crate::regression_gate::diagnostics::unavailable_stage(),
+            };
+            (result, stage)
+        });
+        let outcome = match &result {
+            Ok(report) if report.passed => "passed",
+            Ok(_) => "rejected",
+            Err(error) if error == "checkpoint verification unavailable" => "checkpoint",
+            Err(error) if error == RELATIONSHIP_UNAVAILABLE => "relationship",
+            Err(_) => "other",
+        };
+        let events = trace.events.lock().expect("trace unavailable").clone();
+        assert!(
+            events == expected && result.is_ok_and(|report| report.passed == matches!(control, Clean)),
+            "policy events={events:?} stage={stage} outcome={outcome}"
+        );
+    }
+}
+
+#[test]
+fn missing_budget_checkpoint_stops_candidate_and_narrowed_comparisons() {
+    let pass: Verification = || scored(Control::Pass);
+    for (phase, preceding) in [("candidate", 1), ("narrowed", 2)] {
+        let (mut fix, _, args) = automatic_fixture("later-check");
+        let trace = bind(&mut fix.context, PreflightControl::Read);
+        let cfg = fix.context.load_config().unwrap_or_else(|_| panic!("fixture unavailable"));
+        let before = library(&fix.context);
+        // Only the comparison under test runs the synthetic corpus. Narrowing
+        // reuses its measured baseline rather than consuming a third control.
+        let _checks = checks(&[pass, pass][..preceding]);
+        let (result, detail) = observe(|| submit_from_tool(&fix.context, &cfg, "private:8808", &args));
+        let events = trace.events.lock().expect("trace unavailable").clone();
+        assert!(
+            events == ["entered", "worker-read", "read"]
+                && detail == format!("gate=error phase={phase} stage=BudgetCompaction"),
+            "{detail} events={events:?}"
+        );
+        let Err(message) = result else { panic!("unexpected publication") };
+        assert_safe_checkpoint_error(&message);
+        let reopened = reopen(&fix);
+        let row = suggestion(&reopened);
+        assert!(row["status"] == "pending" && row["queueReason"] == "interrupted-evaluation");
+        assert!(row.get("applicationId").is_none());
+        assert!(library(&reopened) == before && manual_outcomes(&reopened).is_empty());
+    }
 }
 
 #[test]
@@ -391,4 +482,42 @@ fn unavailable_relationship_cannot_give_an_automatic_comparison_credit() {
     );
     assert!(crate::persona::load(&reopened).unwrap() == before);
     assert!(manual_outcomes(&reopened).is_empty());
+}
+
+pub(super) fn reopen(fix: &Fixture) -> RuntimeContext {
+    RuntimeContext::from_root(&fix.root).unwrap_or_else(|_| panic!("reopen failed"))
+}
+
+pub(super) fn library(ctx: &RuntimeContext) -> Value {
+    crate::persona::load(ctx).unwrap_or_else(|_| panic!("library read failed"))
+}
+
+pub(super) fn suggestion(ctx: &RuntimeContext) -> Value {
+    find_persona_suggestion(ctx, "ps1")
+        .unwrap_or_else(|_| panic!("proposal read failed"))
+        .expect("proposal absent")
+}
+
+pub(super) fn status(result: &Result<Value, Failure>) -> &'static str {
+    match result {
+        Ok(_) => "success",
+        Err((401, _)) => "unauthorized",
+        Err((409, _)) => "conflict",
+        Err((500, _)) => "internal-error",
+        Err((503, _)) => "unavailable",
+        Err(_) => "other",
+    }
+}
+
+#[test]
+fn approval_diagnostics_discard_unexpected_payloads() {
+    let private = "identifier-sentinel credential-sentinel C:/private/sentinel generated-sentinel";
+    for (result, expected) in [
+        (Ok(json!({"text":private})), "success"),
+        (Err((503, private.into())), "unavailable"),
+        (Err((418, private.into())), "other"),
+    ] {
+        let code = status(&result);
+        assert!(code == expected && !code.contains("sentinel"), "unsafe status code");
+    }
 }

@@ -14,6 +14,8 @@ pub(crate) use crate::faithfulness_eval::{
     FaithfulnessThresholds, Gate1Checks, RuntimeChecks, ScenarioCategory, ScenarioObservation,
     ScenarioOperation, ShadowRunThresholds,
 };
+#[cfg(test)]
+use crate::harness::store::extraction::CheckpointTrace;
 use crate::runtime::RuntimeContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1205,6 +1207,7 @@ async fn run_single_scenario(
     compact: Option<&str>,
     names: &[String],
     #[cfg(test)] busy_checkpoint: Option<ScenarioOperation>,
+    #[cfg(test)] checkpoint_trace: std::sync::Weak<CheckpointTrace>,
 ) -> Result<CaseAssessment, String> {
     let scenario = &corpus.scenarios[idx];
     // Inside the unwind boundary, released before EvalServers::finish.
@@ -1448,6 +1451,15 @@ async fn run_single_scenario(
         | ScenarioOperation::CompactBudgetTurn => {}
     }
 
+    // Bind only the measured admission. Preparation also reads policy.
+    #[cfg(test)]
+    let ctx = {
+        let mut ctx = ctx;
+        if scenario.operation == BudgetCompaction {
+            ctx.checkpoint_trace = checkpoint_trace;
+        }
+        ctx
+    };
     let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
     #[cfg(test)]
     if servers
@@ -1519,6 +1531,10 @@ async fn run_single_scenario(
             servers
                 .scenario
                 .check_checkpoint_admission(&key, out.turn_id.as_deref())?;
+            #[cfg(test)]
+            if let Some(trace) = ctx.checkpoint_trace.upgrade() {
+                trace.record("", "checked");
+            }
             let rotation = scenario.operation == IdleRotation;
             let path = ctx.data_dir().join("conversations.db");
             let purpose = if rotation { "rotation" } else { "budget" };
@@ -1630,6 +1646,8 @@ impl CaseAssessment {
 struct Suite {
     #[cfg(test)]
     busy_checkpoint: Option<ScenarioOperation>,
+    #[cfg(test)]
+    checkpoint_trace: std::sync::Weak<CheckpointTrace>,
     root: EvalRootGuard,
     corpus: FaithfulnessCorpus,
     name: String,
@@ -1655,6 +1673,8 @@ impl Suite {
             &self.names,
             #[cfg(test)]
             self.busy_checkpoint,
+            #[cfg(test)]
+            self.checkpoint_trace.clone(),
         ))
         .catch_unwind()
         .await;
@@ -1700,7 +1720,11 @@ pub(crate) fn evaluate_persona_with_fixtures(
     compact: Option<&str>,
     names: &[String],
 ) -> Result<FaithfulnessReport, String> {
-    assess_with_fixtures(corpus, thresholds, persona_name, core, compact, names)?.report()
+    assess_with_fixtures(
+        corpus, thresholds, persona_name, core, compact, names,
+        #[cfg(test)]
+        Default::default(),
+    )?.report()
 }
 
 fn assess_with_fixtures(
@@ -1710,6 +1734,7 @@ fn assess_with_fixtures(
     core: &str,
     compact: Option<&str>,
     names: &[String],
+    #[cfg(test)] checkpoint_trace: std::sync::Weak<CheckpointTrace>,
 ) -> Result<Assessment, String> {
     let drift_failures = candidate_drift_failures(persona_name, core, compact, names);
     if !drift_failures.is_empty() {
@@ -1736,6 +1761,8 @@ fn assess_with_fixtures(
     let suite = Arc::new(Suite {
         #[cfg(test)]
         busy_checkpoint: BUSY_CHECKPOINT.take(),
+        #[cfg(test)]
+        checkpoint_trace,
         root: EvalRootGuard::create()?,
         corpus: corpus.clone(),
         name: persona_name.to_owned(),
@@ -2569,7 +2596,11 @@ pub(crate) fn assess_persona_version(
     }
     let corpus = load_default_corpus()?;
     let thresholds = load_default_thresholds()?;
-    assess_with_fixtures(&corpus, &thresholds, persona_name, core, compact, names)
+    assess_with_fixtures(
+        &corpus, &thresholds, persona_name, core, compact, names,
+        #[cfg(test)]
+        _context.checkpoint_trace.clone(),
+    )
 }
 
 #[cfg(test)]
@@ -2664,6 +2695,7 @@ mod tests {
         let (name, core, compact, names) = load_xiaojingyu_fixture();
         Suite {
             busy_checkpoint: None,
+            checkpoint_trace: Default::default(),
             root: EvalRootGuard::create().unwrap(),
             corpus: load_default_corpus().unwrap(),
             name,
