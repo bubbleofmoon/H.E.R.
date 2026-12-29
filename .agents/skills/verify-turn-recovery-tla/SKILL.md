@@ -26,10 +26,11 @@ Always direct `/statechart` output to a scratch directory outside this repositor
 
 ## Coverage record
 
-- **Sync commit:** `078513ce`
+- **Sync commit:** `her/verify-skills` (post-`95ecdfe5` fix)
 - **Baseline model-check result at sync commit:**
-  - `TypeOK`, `NoBlindReplayOnEffects`, `ConfirmedDeliveryNeverLost`, `UnresolvedRetryRequiresConfirm`, `AttemptCrashNeverResumesWithoutConfirm`, and deadlock freedom hold across all 754 distinct reachable states (1,232 generated, depth 9).
-  - `FinalizationClaimPreserved` reports a 6-state counterexample (`StartAttempt` -> `RecordCancelClaim` -> `Crash` with `outboxWritable = FALSE` -> `ReconcilePauseUnresolved` -> `OperatorRetryConfirmed`): `turn_recovery::resolve` and `turn_ledger::try_resolve_paused` accept confirmed `retry` on a `send-unresolved` paused turn without checking `finalization_claim()`, and `resolutions()` only checks `epoch_ended_since` (resets/revocations), not `finalization_claim()`. Kept unweakened as a real finding rather than masked in the spec.
+  - `TypeOK`, `NoBlindReplayOnEffects`, `ConfirmedDeliveryNeverLost`, `FinalizationClaimPreserved`, `UnresolvedRetryRequiresConfirm`, `AttemptCrashNeverResumesWithoutConfirm`, and deadlock freedom hold across all 658 distinct reachable states (1,040 generated, depth 9).
+  - Pre-fix `FinalizationClaimPreserved` counterexample (6 states: `StartAttempt` -> `RecordCancelClaim` -> `Crash` with `outboxWritable = FALSE` -> `ReconcilePauseUnresolved` -> `OperatorRetryConfirmed`) is fixed by rejecting `retry` when `finalization_claim()` is present in `turn_recovery::resolve`, `turn_recovery::owner_command`, and `turn_ledger::try_resolve_paused`, plus guarding `resolutions()` replay.
+  - Mutation checks catch both dropping `claim = "none"` from `OperatorRetryConfirmed` (`FinalizationClaimPreserved`, 6 states) and dropping `SendState = "none"` from `ReconcileResume` (`NoBlindReplayOnEffects`, 5 states).
 - **Covered files and functions:**
   - `her/src/send_outbox.rs`: `ItemState`, `resendable`, `needs_verification`
   - `her/src/turn_recovery.rs`: `send_state`, `decide`, `preserve_finalization_claim`, `decide_evidence`, `reconcile_harness`, `apply_at`, `resolve`

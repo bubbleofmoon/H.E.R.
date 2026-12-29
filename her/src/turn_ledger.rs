@@ -3091,6 +3091,14 @@ impl Recorder {
                 return Err((409, "尚未到自动放弃时间".to_string()));
             }
         }
+        if action == "retry" {
+            if let Some((claim, _)) = turn.finalization_claim() {
+                return Err((
+                    409,
+                    format!("该回合已有终态声明（{claim}），不能重试；请使用 abandon 关闭"),
+                ));
+            }
+        }
         if action == "retry" && turn.pause_reason == "send-unresolved" && !confirmed {
             return Err((409, "该回合有发送结果未知的消息，重试可能重复发送；确认可以接受后请带 confirm:true 再次提交".to_string()));
         }

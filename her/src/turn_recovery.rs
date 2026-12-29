@@ -72,6 +72,14 @@ pub fn resolve(
     } else {
         None
     };
+    if action == "retry" {
+        if let Some((claim, _)) = turn.finalization_claim() {
+            return Err((
+                409,
+                format!("该回合已有终态声明（{claim}），不能重试；请使用 abandon 关闭"),
+            ));
+        }
+    }
     if action == "retry" && turn.pause_reason == "send-unresolved" && !confirmed {
         return Err((409, "该回合有发送结果未知的消息，重试可能重复发送；确认可以接受后请带 confirm:true 再次提交".to_string()));
     }
@@ -299,6 +307,12 @@ pub async fn owner_command(
             Some(turn) if matches.next().is_none() && turn.state == State::Paused => turn,
             _ => return Ok(Some("回合码不存在或已失效。".to_string())),
         };
+        if action == "retry" && turn.finalization_claim().is_some() {
+            return Ok(Some(format!(
+                "该回合已有终态声明，不能重试。放弃请发：放弃 {}",
+                turn.code()
+            )));
+        }
         if action == "retry" && turn.pause_reason == "send-unresolved" && !confirmed {
             return Ok(Some(format!(
                 "发送结果未知，重试可能重复发送。确认请发：重试 {} 确认",
@@ -958,12 +972,15 @@ impl Pass<'_> {
                 println!("[recovery] ❌ 管理员决定写不进账本，稍后重试：{error}");
                 continue;
             }
-            if action == "retry" && !voided {
+            let has_claim = turn.finalization_claim().is_some();
+            if action == "retry" && !voided && !has_claim {
                 hand_back(journal, &turn.inbound);
             } else {
                 settle(journal, &turn.inbound, "handled");
             }
-            if action == "retry" && voided {
+            if action == "retry" && has_claim {
+                println!("[recovery] 回合 {} 的重试已跳过：回合已有终态声明", turn.id);
+            } else if action == "retry" && voided {
                 println!("[recovery] 回合 {} 的重试已作废：会话在此之后已撤权或重置", turn.id);
             } else {
                 println!("[recovery] 管理员对回合 {} 选择 {action}", turn.id);

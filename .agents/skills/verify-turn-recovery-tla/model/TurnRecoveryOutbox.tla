@@ -254,6 +254,7 @@ OperatorRetryConfirmed ==
   /\ phase = "paused"
   /\ ledgerState = "paused"
   /\ pauseReason = "send-unresolved"
+  /\ claim = "none"
   /\ phase' = "resolved"
   /\ ledgerState' = "resolved"
   /\ resolution' = "retry"
@@ -337,9 +338,11 @@ ConfirmedDeliveryNeverLost ==
 
 FinalizationClaimPreserved ==
   /\ (claim = "cancel_requested" /\ ledgerState \notin {"open", "paused"}) =>
-       ledgerState = "cancelled"
+       (ledgerState = "cancelled" \/ (ledgerState = "resolved" /\ resolution = "abandon" /\ journalStage = "handled"))
   /\ (claim = "completion_observed" /\ ledgerState \notin {"open", "paused"}) =>
-       ledgerState = "completed"
+       (ledgerState = "completed" \/ (ledgerState = "resolved" /\ resolution = "abandon" /\ journalStage = "handled"))
+  /\ (claim # "none") =>
+       (resolution # "retry" /\ journalStage # "received_replay" /\ ledgerState # "resumed")
 
 UnresolvedRetryRequiresConfirm ==
   (resolution = "retry" /\ pauseReason = "send-unresolved") => retryConfirmed
