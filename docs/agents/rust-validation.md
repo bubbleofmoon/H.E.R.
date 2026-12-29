@@ -91,6 +91,8 @@ If the second compaction turn aborts while reading history, the evaluation skips
 
 Persona approval tests separate an evaluator error from a gate verdict and the outcome of settlement. A rejected proposal can still encounter a stale approval budget.
 
+On Windows, full-corpus approval diagnostics run one scenario at a time within the selected suite. Capture this choice on the approving test thread before entering the shared runtime. Keep the original per-case permits, admission deadlines and failure assertions throughout recovery and replay. Report only the fixed gate phase and stage for an unexpected evaluation error. Run the default persona, worker-capacity, overlap and drain controls separately with normal concurrency.
+
 For paired synthetic fixture tests, debug `parity-clock` builds accept `HER_TEST_PAIRED_TRACE=1` on the child process. The trace uses fixed stderr codes for read stages, admitted alerts and denied sends. Stages describe an arm, since a reader may finish late. Both action sources count toward `qqSends`. Neither implies delivery. Missing or contradictory evidence is shown as `?`. Never paste raw child output, identifiers, paths or preview content into assertion messages.
 
 ## Visual read diagnostics

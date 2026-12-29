@@ -129,6 +129,8 @@ fn bind(ctx: &mut RuntimeContext, control: PreflightControl) -> Arc<CheckpointTr
 
 #[test]
 fn missing_budget_checkpoint_does_not_reject_a_manual_proposal() {
+    #[cfg(windows)]
+    let _serial = serial_approval_cases();
     use PreflightControl::*;
     for (control, busy, expected) in [
         (Clean, true, &["busy"][..]),
@@ -172,6 +174,8 @@ fn missing_budget_checkpoint_does_not_reject_a_manual_proposal() {
 
 #[test]
 fn budget_checkpoint_controls_keep_plain_skip_and_stale_distinct_from_a_missed_check() {
+    #[cfg(windows)]
+    let _serial = serial_approval_cases();
     use PreflightControl::*;
     for (control, expected) in [
         (Withdrawn, &["entered", "worker-policy", "withdrawn", "checked"][..]),
@@ -207,6 +211,8 @@ fn budget_checkpoint_controls_keep_plain_skip_and_stale_distinct_from_a_missed_c
 
 #[test]
 fn missing_budget_checkpoint_stops_candidate_and_narrowed_comparisons() {
+    #[cfg(windows)]
+    let _serial = serial_approval_cases();
     let pass: Verification = || scored(Control::Pass);
     for (phase, preceding) in [("candidate", 1), ("narrowed", 2)] {
         let (mut fix, _, args) = automatic_fixture("later-check");
@@ -235,6 +241,8 @@ fn missing_budget_checkpoint_stops_candidate_and_narrowed_comparisons() {
 
 #[test]
 fn missing_idle_checkpoint_cannot_make_an_automatic_edit_look_better() {
+    #[cfg(windows)]
+    let _serial = serial_approval_cases();
     let (fix, _, args) = automatic_fixture("auto-busy");
     let before = crate::persona::load(&fix.context).unwrap();
     let cfg = fix.context.load_config().unwrap();
@@ -428,14 +436,29 @@ fn unreadable_card() -> Result<FaithfulnessReport, String> {
     )
 }
 
-fn assert_safe_relationship_error(message: &str) {
-    assert_eq!(message, RELATIONSHIP_UNAVAILABLE);
+fn assert_safe_relationship_error(message: &str, detail: &str) {
+    assert!(message == RELATIONSHIP_UNAVAILABLE, "{detail}");
     assert!(crate::model_text_policy::denied_terms(message).is_empty());
     assert!(crate::model_text_policy::denied_provider_terms(message).is_empty());
 }
 
 #[test]
+fn approval_diagnostics_report_the_gate_without_echoing_an_unexpected_error() {
+    let detail = "gate=error phase=baseline stage=IdleRotation";
+    let panic = std::panic::catch_unwind(|| {
+        assert_safe_relationship_error("unexpected fixture response", detail);
+    })
+    .expect_err("an unexpected error must fail the control");
+    assert!(
+        panic.downcast_ref::<String>().is_some_and(|line| line == detail),
+        "expected only the fixed gate diagnostic"
+    );
+}
+
+#[test]
 fn unavailable_relationship_does_not_reject_a_manual_proposal() {
+    #[cfg(windows)]
+    let _serial = serial_approval_cases();
     let (fix, item) = pending_manual("manual-card", false);
     let before = crate::persona::load(&fix.context).unwrap();
     let _checks = checks(&[unreadable_card]);
@@ -449,7 +472,7 @@ fn unavailable_relationship_does_not_reject_a_manual_proposal() {
     let Err((500, message)) = result else {
         panic!("expected unavailable: {detail}")
     };
-    assert_safe_relationship_error(&message);
+    assert_safe_relationship_error(&message, &detail);
     assert_eq!(
         detail,
         "gate=error phase=baseline stage=ScopeIsolationCards"
@@ -460,6 +483,8 @@ fn unavailable_relationship_does_not_reject_a_manual_proposal() {
 
 #[test]
 fn unavailable_relationship_cannot_give_an_automatic_comparison_credit() {
+    #[cfg(windows)]
+    let _serial = serial_approval_cases();
     let (fix, _, args) = automatic_fixture("automatic-card");
     let cfg = fix.context.load_config().unwrap();
     let before = crate::persona::load(&fix.context).unwrap();
@@ -475,7 +500,7 @@ fn unavailable_relationship_cannot_give_an_automatic_comparison_credit() {
     let Err(message) = result else {
         panic!("expected unavailable: {detail}")
     };
-    assert_safe_relationship_error(&message);
+    assert_safe_relationship_error(&message, &detail);
     assert_eq!(
         detail,
         "gate=error phase=baseline stage=ScopeIsolationCards"

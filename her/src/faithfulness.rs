@@ -1686,8 +1686,12 @@ impl Suite {
 async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String>>>(
     slots: &Arc<tokio::sync::Semaphore>,
     cases: impl Iterator<Item = (u32, impl FnOnce(tokio::sync::OwnedSemaphorePermit) -> F)>,
+    #[cfg(test)] case_limit: usize,
 ) -> Result<Vec<T>, (usize, String)> {
     use futures_util::{stream, StreamExt};
+
+    #[cfg(not(test))]
+    let case_limit = PARALLEL_CASES;
 
     // Acquire the whole weight at once so competing suites cannot hold one
     // permit each while waiting for another. Drain every case before dropping
@@ -1700,7 +1704,7 @@ async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String
             };
             (index, result)
         })
-        .buffer_unordered(PARALLEL_CASES)
+        .buffer_unordered(case_limit)
         .collect::<Vec<_>>()
         .await;
     results.sort_unstable_by_key(|(index, _)| *index);
@@ -1770,6 +1774,9 @@ fn assess_with_fixtures(
         compact: compact.map(str::to_owned),
         names: names.to_vec(),
     });
+    // The shared runtime may execute on a different thread.
+    #[cfg(test)]
+    let case_limit = suite_case_limit();
     let observations = crate::harness::routes::block_on_shared(async move {
         let cases = (0..suite.corpus.scenarios.len()).map(|idx| {
             let permits = case_permits(suite.corpus.scenarios[idx].operation);
@@ -1789,7 +1796,13 @@ fn assess_with_fixtures(
             };
             (permits, run)
         });
-        collect_evaluations(&CASE_SLOTS, cases).await
+        collect_evaluations(
+            &CASE_SLOTS,
+            cases,
+            #[cfg(test)]
+            case_limit,
+        )
+        .await
     })
     .map_err(|e| e.to_string())?
     .map_err(|(_index, error)| {
@@ -2542,6 +2555,8 @@ pub(crate) type Verification = fn() -> Result<FaithfulnessReport, String>;
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(windows)]
+    static SERIAL_APPROVAL_CASES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BUSY_CHECKPOINT: std::cell::Cell<Option<ScenarioOperation>> =
         const { std::cell::Cell::new(None) };
     pub(crate) static VERIFICATION_STAGE: std::cell::Cell<VerificationStage> =
@@ -2550,6 +2565,27 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
     pub(crate) static VERIFICATIONS: std::cell::RefCell<VecDeque<Verification>> =
         const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+#[cfg(test)]
+fn suite_case_limit() -> usize {
+    #[cfg(windows)]
+    if SERIAL_APPROVAL_CASES.get() {
+        return 1;
+    }
+    PARALLEL_CASES
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn serial_approval_cases() -> impl Drop {
+    // Only the calling test thread may restore its selection.
+    struct Restore(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SERIAL_APPROVAL_CASES.set(self.0);
+        }
+    }
+    Restore(SERIAL_APPROVAL_CASES.replace(true), std::marker::PhantomData)
 }
 
 #[cfg(test)]
@@ -2637,6 +2673,7 @@ mod tests {
                     };
                     (case_permits(operation), run)
                 }),
+                PARALLEL_CASES,
             )
         };
         let mut first = std::pin::pin!(batch([BudgetCompaction, NormalTurn]));
@@ -2672,6 +2709,7 @@ mod tests {
                     };
                     (case_permits(ScenarioOperation::NormalTurn), run)
                 }),
+                PARALLEL_CASES,
             )
         };
         let mut first = std::pin::pin!(batch());
@@ -2839,7 +2877,11 @@ mod tests {
             Ok(index)
         });
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
-        let mut results = std::pin::pin!(collect_evaluations(&slots, cases.map(|run| (1, run))));
+        let mut results = std::pin::pin!(collect_evaluations(
+            &slots,
+            cases.map(|run| (1, run)),
+            PARALLEL_CASES,
+        ));
         assert!(futures_util::poll!(&mut results).is_pending());
         assert_eq!(running.get(), 4);
         ready.notify_waiters();
@@ -2867,7 +2909,11 @@ mod tests {
             Err::<(), _>("second".to_owned())
         });
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
-        let mut results = std::pin::pin!(collect_evaluations(&slots, cases.map(|run| (1, run))));
+        let mut results = std::pin::pin!(collect_evaluations(
+            &slots,
+            cases.map(|run| (1, run)),
+            PARALLEL_CASES,
+        ));
         assert!(
             futures_util::poll!(&mut results).is_pending(),
             "do not drop the fixture root while other work can use it"
@@ -2875,6 +2921,47 @@ mod tests {
         release.notify_one();
         assert_eq!(results.await.unwrap_err(), (0, "first".to_owned()));
         assert!(finished.get());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn approval_diagnostics_isolate_only_the_selected_suite_and_drain_on_error() {
+        let limit = {
+            let _serial = serial_approval_cases();
+            assert_eq!(std::thread::spawn(suite_case_limit).join().unwrap(), PARALLEL_CASES);
+            suite_case_limit()
+        };
+        assert_eq!(suite_case_limit(), PARALLEL_CASES);
+        let unwind = std::panic::catch_unwind(|| {
+            let _serial = serial_approval_cases();
+            panic!("interrupted diagnostic");
+        });
+        assert!(unwind.is_err());
+        assert_eq!(suite_case_limit(), PARALLEL_CASES);
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
+        let started = &std::cell::Cell::new(0);
+        let release = &tokio::sync::Notify::new();
+        let cases = (0..3).map(|i| {
+            let run = move |permit| async move {
+                let _slot = permit;
+                started.set(started.get() + 1);
+                if i == 0 {
+                    release.notified().await;
+                    return Err("first".to_owned());
+                }
+                Ok(i)
+            };
+            (case_permits(ScenarioOperation::BudgetCompaction), run)
+        });
+        let mut results = std::pin::pin!(collect_evaluations(&slots, cases, limit));
+        assert!(futures_util::poll!(&mut results).is_pending());
+        assert_eq!(started.get(), 1, "approval diagnostic overlapped a second case");
+        assert_eq!(slots.available_permits(), 2);
+        release.notify_one();
+        assert_eq!(results.await.unwrap_err(), (0, "first".to_owned()));
+        assert_eq!(started.get(), 3);
+        assert_eq!(slots.available_permits(), PARALLEL_CASES);
     }
 
     #[tokio::test]

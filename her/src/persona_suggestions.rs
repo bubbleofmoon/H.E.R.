@@ -2194,6 +2194,8 @@ mod tests {
 
     #[test]
     fn manual_settlement_checks_fresh_authority_on_both_verdicts() {
+        #[cfg(windows)]
+        let _serial = crate::faithfulness::serial_approval_cases();
         for blocked in [true, false] {
             let (fix, item) = pending_manual("revoked", blocked);
             let ctx = &fix.context;
@@ -2759,6 +2761,8 @@ mod tests {
 
     #[test]
     fn manual_settlement_checks_reserved_and_final_write_counts() {
+        #[cfg(windows)]
+        let _serial = crate::faithfulness::serial_approval_cases();
         for phase in ["publishing", "approved"] {
             let (fix, item) = pending_manual("zero-rows", false);
             let ctx = &fix.context;
