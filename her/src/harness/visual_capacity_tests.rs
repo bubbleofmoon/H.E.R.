@@ -1407,7 +1407,7 @@ async fn group_read(case: GroupRead) {
     let mut rig = rig("visual-read", json!({"model":"qwen4-max"}), None).await;
     let key = "group:401";
     rig.cfg["allow"] = json!({"groups":[401]});
-    rig.cfg["rollout"] = json!({"rustGroups":[401]});
+    rig.cfg["rollout"] = json!({"rustGroups":[key]});
     rig.context
         .write_atomic(
             RuntimeArea::Config,

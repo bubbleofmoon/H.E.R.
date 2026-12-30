@@ -304,7 +304,8 @@ pub(crate) fn proactive_target_label_with_store(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClaimEnvironment {
+pub(crate) struct ClaimEnvironment<'a> {
+    pub cfg: &'a Value,
     pub admitted: bool,
     pub reserved2_mode: bool,
     pub paused: bool,
@@ -330,7 +331,7 @@ pub(crate) trait WakeStateStore {
     fn update_for_claim<T>(
         &self,
         key: &str,
-        f: impl FnOnce(&ClaimEnvironment, Option<&mut Conversation>) -> Result<T, SocialError>,
+        f: impl FnOnce(&ClaimEnvironment<'_>, Option<&mut Conversation>) -> Result<T, SocialError>,
     ) -> Result<T, SocialError>;
 
     fn conversation_keys(&self) -> Result<Vec<String>, SocialError>;
@@ -406,28 +407,20 @@ impl WakeStateStore for RuntimeWakeStore<'_> {
     fn update_for_claim<T>(
         &self,
         key: &str,
-        f: impl FnOnce(&ClaimEnvironment, Option<&mut Conversation>) -> Result<T, SocialError>,
+        f: impl FnOnce(&ClaimEnvironment<'_>, Option<&mut Conversation>) -> Result<T, SocialError>,
     ) -> Result<T, SocialError> {
+        let (gate, current, cfg) = social_state::acquire_wake_policy(self.context, false)?;
         ConversationState::for_runtime(self.context)
-            .update_document(|doc| {
-                let current = social_state::mode_stamp_now(self.context).map_err(SocialError::into_http)?;
-                let cfg = self
-                    .context
-                    .load_config_in_mode(Some(current.mode))
-                    .map_err(|e| (503, e.to_string()))?;
+            .update_wake_locked(&gate, key, None, |doc, conv| {
                 let env = ClaimEnvironment {
-                    admitted: social_state::inbound_admitted(&cfg, key),
+                    cfg: &cfg,
+                    admitted: social_state::mimic_admitted(&cfg, key),
                     reserved2_mode: current.mode == crate::config::Mode::Mimic
                         && self.expected_mode.is_none_or(|expected| expected == &current),
-                    paused: doc.paused(),
+                    paused: doc.verified_pause()?,
                     social_v2_enabled: crate::config::social_v2_enabled(&cfg),
                 };
-                let mut conv = doc.conversation(key);
-                let result = f(&env, conv.as_mut()).map_err(SocialError::into_http)?;
-                if let Some(updated) = conv {
-                    doc.set_conversation(key, updated);
-                }
-                Ok(result)
+                f(&env, conv).map_err(SocialError::into_http)
             })
             .map_err(SocialError::from_http)
     }
@@ -1000,22 +993,27 @@ pub(crate) fn finish_observation_sleep(
         .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rearm_interrupted_wake(
     store: &impl WakeStateStore,
-    cfg: &Value,
     key: &str,
     wake_claim: Option<&Value>,
     max_confirmed_at: Option<i64>,
     max_live_wake_at: Option<i64>,
     expected_token: Option<&str>,
+    expected_repair_marker: Option<&str>,
+    allow_future_restore: bool,
     now: i64,
     rand01: f64,
 ) -> Result<(), String> {
     store
         .update_for_claim(key, |env, conv| {
+            // Restore a consumed deadline even during suspension. This operation
+            // cannot issue a new wake or grant access to a withdrawn conversation.
             if !env.admitted || !env.reserved2_mode {
                 return Ok(());
             }
+            let cfg = env.cfg;
             let Some(conv) = conv else {
                 return Ok(());
             };
@@ -1024,7 +1022,15 @@ pub(crate) fn rearm_interrupted_wake(
                     return Ok(());
                 }
             }
+            if let Some(marker) = expected_repair_marker {
+                if conv.pending_wake_repair() != Some(marker) {
+                    return Ok(());
+                }
+            }
             let Some(existing_wc) = conv.wake_config() else {
+                if expected_repair_marker.is_some() {
+                    conv.clear_pending_wake_repair();
+                }
                 return Ok(());
             };
             let mut wake = existing_wc.to_value();
@@ -1041,18 +1047,28 @@ pub(crate) fn rearm_interrupted_wake(
                 true
             };
             if !same_wake || !same_config {
+                if expected_repair_marker.is_some() {
+                    conv.clear_pending_wake_repair();
+                }
                 return Ok(());
             }
             if existing_wc.sleep_retired()
                 || existing_wc.infinite() == Some(true)
                 || existing_wc.sleep_until_ms().is_some()
             {
+                if expected_repair_marker.is_some() {
+                    conv.clear_pending_wake_repair();
+                }
                 return Ok(());
             }
             if existing_wc.is_infinite_false() {
-                let restored_future = previous
-                    .and_then(|prev| prev["wakeConfig"]["sleepUntil"].as_str())
-                    .filter(|iso| crate::wake::parse_iso_ms(iso).is_some_and(|at| at > now));
+                let restored_future = allow_future_restore
+                    .then(|| {
+                        previous
+                            .and_then(|prev| prev["wakeConfig"]["sleepUntil"].as_str())
+                            .filter(|iso| crate::wake::parse_iso_ms(iso).is_some_and(|at| at > now))
+                    })
+                    .flatten();
                 if let Some(iso) = restored_future {
                     wake["sleepUntil"] = json!(iso);
                     crate::wake::clear_sleep_retired(&mut wake);
@@ -1066,6 +1082,8 @@ pub(crate) fn rearm_interrupted_wake(
                 if let Some(updated) = WakeConfigRecord::from_value(&wake) {
                     conv.set_wake_config(updated);
                 }
+            } else if expected_repair_marker.is_some() {
+                conv.clear_pending_wake_repair();
             }
             Ok(())
         })
@@ -1602,7 +1620,7 @@ mod tests {
         fn update_for_claim<T>(
             &self,
             key: &str,
-            f: impl FnOnce(&ClaimEnvironment, Option<&mut Conversation>) -> Result<T, SocialError>,
+            f: impl FnOnce(&ClaimEnvironment<'_>, Option<&mut Conversation>) -> Result<T, SocialError>,
         ) -> Result<T, SocialError> {
             let mut st = self.state.lock().unwrap();
             if st.fail_writes > 0 {
@@ -1610,6 +1628,7 @@ mod tests {
                 return Err(SocialError::Unavailable("synthetic write failure".into()));
             }
             let env = ClaimEnvironment {
+                cfg: &Value::Null,
                 admitted: st.admitted.contains(key),
                 reserved2_mode: st.reserved2_mode,
                 paused: st.paused,

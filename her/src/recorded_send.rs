@@ -39,6 +39,21 @@ pub fn send_chain() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Take transport authority after the send chain and durable attempt. No social
+/// write or outbox append may run under this guard. A rejected guard means no
+/// request started. Once transmission begins, preserve its transport classification.
+/// The caller reads the response and checks history after authority is released.
+pub(crate) fn guarded_submission(
+    context: &RuntimeContext,
+    check: impl FnOnce() -> Result<(), (u16, String)>,
+    transmit: impl FnOnce() -> Result<crate::onebot::PendingResponse, SendError>,
+) -> Result<Result<crate::onebot::PendingResponse, SendError>, (u16, String)> {
+    let _authority = context.authority_gate()
+        .map_err(|_| (503, "selected runtime authority is busy".to_string()))?;
+    check()?;
+    Ok(transmit())
+}
+
 /// Run a send that may wait for the chain (and then on the gateway) without holding a tokio
 /// worker (issue #82). On a multi-thread runtime the worker first hands its other tasks to
 /// another thread (`block_in_place`), so ingress keeps running while the send waits. On a plain
@@ -740,6 +755,77 @@ fn plain_text_of_message(message: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod service_fixture {
+    use crate::runtime::{tests::FixtureRoot, RuntimeContext};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+
+    pub(crate) const TOKEN: &str = "fixture-live-send";
+
+    pub(crate) fn group(id: u64, mode: crate::config::Mode) -> (FixtureRoot, RuntimeContext, String) {
+        let key = format!("group:{id}");
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-live-send-")),
+            &json!({
+                "consoleToken":"fixture-live-console", "allow":{"groups":[id]},
+                "rollout":{"rustGroups":[key]}, "socialV2":{"send":{"firstGapEnabled":false}}
+            }),
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        std::fs::write(root.0.join("data/mode.json"), json!({"mode":mode}).to_string()).unwrap();
+        let state = json!({"conversations":{(key.clone()):{
+            "agentToken":TOKEN, "unread":[], "recentMessages":[], "sendTimes":[]
+        }}});
+        std::fs::write(root.0.join("data/social-v2.json"), state.to_string()).unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        (root, context, key)
+    }
+
+    /// Publish the service withdrawal between the last pre-attempt check and the
+    /// durable append. Only the separate sender holds the outbox lock.
+    pub(crate) fn withdraw_during_attempt<T: Send>(
+        context: &RuntimeContext,
+        index: usize,
+        send: impl FnOnce() -> T + Send,
+    ) -> T {
+        let (entered, locked) = std::sync::mpsc::channel();
+        let (release, published) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(move || {
+                let mut paused = false;
+                crate::runtime::APPEND_TEST_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move |stage, bytes| {
+                        if !paused && stage == "locked" {
+                            let row: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                            if row["k"] == "attempt" && row["idx"] == index {
+                                paused = true;
+                                entered.send(()).map_err(|e| e.to_string())?;
+                                published.recv_timeout(timeout).map_err(|e| e.to_string())?;
+                            }
+                        }
+                        Ok(())
+                    }));
+                });
+                let result = send();
+                crate::runtime::APPEND_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+                result
+            });
+            locked.recv_timeout(timeout).expect("sender reached the selected durable attempt");
+            let saved = {
+                let _gate = crate::social_state::acquire_gate(context).unwrap();
+                crate::settings::reset(context, "rollout.rustGroups", "administrator")
+            };
+            release.send(()).unwrap();
+            let result = sender.join().unwrap();
+            saved.unwrap();
+            assert_eq!(context.load_config().unwrap()["rollout"]["rustGroups"], json!([]));
+            result
+        })
     }
 }
 

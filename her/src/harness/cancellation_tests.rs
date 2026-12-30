@@ -243,6 +243,125 @@ async fn revoked_authority_settles_a_submitted_send_without_starting_the_next_ca
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn global_reset_repeat_must_report_only_prior_cleanup_during_and_after_a_live_send() {
+    use crate::conversation_state::PENDING_GLOBAL_RESET;
+    use crate::social_state::{capture_admission, ensure_or_rotate, generation, set_paused, token};
+    use crate::turn_ledger::{self, Recorder};
+    use crate::turn_recovery::recover_history_pass;
+
+    let model = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let endpoint = format!("http://{}", model.local_addr().unwrap());
+    let cfg = json!({
+        "ownerQQ":8808, "consoleToken":"synthetic-reset-console",
+        "harness":{"model":"fake-chat"}
+    });
+    let root = crate::runtime::tests::runtime_fixture(
+        std::env::temp_dir().join(turn_ledger::mint_id("global-reset-send-")),
+        &cfg,
+        &json!({"model":endpoint, "onebot":endpoint}),
+    );
+    std::fs::write(root.0.join("config/harness-api-key"), "synthetic-reset-key").unwrap();
+    std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+    let ctx = RuntimeContext::from_root(&root.0).unwrap()
+        .with_console_port(console.local_addr().unwrap().port());
+    let key = "private:8808";
+    let original = ensure_or_rotate(&ctx, key, false).unwrap();
+    let epoch = generation(&original);
+    let journal = crate::inbound::Journal::open(&ctx).unwrap();
+    let recorder = Recorder::begin(&ctx, key, "harness", "mention", &epoch, &[], None).unwrap();
+    recorder.attempt("live-send", "").unwrap();
+    let harness = Harness::open(&ctx).unwrap();
+    let mut turn = harness.admit(TurnRequest {
+        id: recorder.id.clone(),
+        conversation: key.into(),
+        generation: epoch.clone(),
+        prompt: "send once".into(),
+        media: Vec::new(),
+        profile: "closed-agent".into(),
+        route: ModelRoute::from_runtime(&ctx, &cfg).unwrap(),
+        deadline: Duration::from_secs(20),
+        tools: Tools::capture(&ctx, &cfg, crate::config::Mode::ClosedAgent, key, &epoch).unwrap(),
+        limits: Limits::from_config(&cfg),
+    }).unwrap();
+    recorder.accepted("live-send").unwrap();
+    let call = json!({
+        "index":0, "id":"live-send", "type":"function",
+        "function":{"name":"qq_send_private_message","arguments":json!({"userId":8808,"message":"submitted"}).to_string()}
+    });
+    let chunk = json!({"id":"reset","object":"chat.completion.chunk","model":"fake-chat",
+        "choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[call]},"finish_reason":null}]});
+    let end = json!({"id":"reset","object":"chat.completion.chunk","model":"fake-chat",
+        "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+    let body = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    assert_eq!(respond_once(model, response, || {}).await["stream"], true);
+
+    let reset = || crate::console::admin_request(&ctx, "POST", "/api/socialV2/reset", Some(&json!({})));
+    let mut observed = None;
+    // Hold the real tool response until both requests have completed. The
+    // Harness owns the turn throughout, independently of ledger cancellation.
+    let send = respond_once(
+        console,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".into(),
+        || {
+            assert!(turn_is_live(&ctx, &recorder.id).unwrap());
+            let first = reset();
+            assert_eq!(first.0, 200);
+            assert_eq!(first.1["ok"], true);
+            let installed = ctx.read_social_state().unwrap();
+            assert_eq!(installed[PENDING_GLOBAL_RESET]["wiped"], true);
+            let fresh = ensure_or_rotate(&ctx, key, false).unwrap();
+            assert_ne!(fresh, original);
+            let admission = capture_admission(&ctx, key).unwrap();
+            journal.record_received_with_admission_sync("later", key, "{}", 1, Some(&admission)).unwrap();
+            let next = Recorder::begin(&ctx, key, "harness", "mention", &generation(&fresh), &["later".into()], None).unwrap();
+            set_paused(&ctx, true, Some(false)).unwrap();
+            let before = ctx.read_social_state().unwrap();
+            let live = reset();
+            recover_history_pass(&ctx).unwrap();
+            assert_eq!(ctx.read_social_state().unwrap(), before);
+            assert!(matches!(harness.status(&recorder.id).unwrap(), Some(Status::Running)));
+            observed = Some((first, live, fresh, next.id, installed["resetEpoch"].clone()));
+        },
+    ).await;
+    assert_eq!(send["message"], "submitted");
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait()).await.unwrap();
+    assert!(result.is_err() && turn.sent_tool_reply());
+    assert!(matches!(turn.status(), Status::Cancelled));
+    assert!(!turn_is_live(&ctx, &recorder.id).unwrap());
+
+    let (first, live, fresh, next, installed) = observed.unwrap();
+    let finished = reset();
+    let current = ctx.read_social_state().unwrap();
+    assert!(current.get(PENDING_GLOBAL_RESET).is_none());
+    assert_eq!(current["resetEpoch"], installed);
+    assert_eq!(current["paused"], true);
+    assert_eq!(token(&ctx, key).unwrap(), Some(fresh));
+    assert_eq!(journal.stage_of("later").unwrap().as_deref(), Some("received"));
+    assert!(turn_ledger::read_turn(&ctx, &next).unwrap().unwrap().state.is_open());
+    assert_eq!(turn_ledger::read_resets(&ctx).unwrap().len(), 1);
+    recover_history_pass(&ctx).unwrap();
+    recover_history_pass(&ctx).unwrap();
+    assert_eq!(ctx.read_social_state().unwrap(), current);
+    assert_eq!(
+        [live.0, finished.0], [409, 409],
+        "an explicit repeat claimed a new reset while only servicing the earlier marker"
+    );
+    for response in [&live.1, &finished.1] {
+        assert_eq!(response["ok"], false);
+        assert!(response["error"].as_str().unwrap().contains("未重置"));
+    }
+    assert_ne!(live.1["error"], finished.1["error"]);
+    assert_eq!(first.1["cleanupPending"], true);
+
+    // A separate request after cleanup may now act on the newer state.
+    assert_eq!(reset(), (200, json!({"ok":true})));
+    assert_eq!(turn_ledger::read_resets(&ctx).unwrap().len(), 2);
+    assert_eq!(journal.stage_of("later").unwrap().as_deref(), Some("handled"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn cancelled_stream_after_response_end_still_records_usage_and_revokes_generation() {
     let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
         "her-259-cancel-usage-{}",
@@ -336,4 +455,138 @@ async fn cancelled_stream_after_response_end_still_records_usage_and_revokes_gen
     assert_eq!(rows[0]["b"]["cacheMiss"], 30);
     assert_eq!(rows[0]["b"]["output"], 7);
     assert!(rows[0]["attemptId"].as_str().is_some_and(|s| s.starts_with("model-attempt-")));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn global_reset_a12_joint_live_handler_during_later_access_and_clear() {
+    use crate::conversation_state::PENDING_GLOBAL_RESET;
+    use crate::social_state::{
+        capture_admission, clear_history, ensure_or_rotate, generation,
+        recover_global_reset_under_restore, recover_history_clear,
+        recover_reminders_under_restore, token,
+    };
+    use crate::turn_ledger::{self, Recorder};
+
+    let model = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let console = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let endpoint = format!("http://{}", model.local_addr().unwrap());
+    let cfg = json!({
+        "ownerQQ": 8808,
+        "consoleToken": "synthetic-a12-reset-console",
+        "allow": { "groups": [9009], "private": [8808] },
+        "rollout": { "enabled": true, "rustGroups": ["group:9009"] },
+        "harness": { "model": "fake-chat" }
+    });
+    let root = crate::runtime::tests::runtime_fixture(
+        std::env::temp_dir().join(turn_ledger::mint_id("a12-joint-global-")),
+        &cfg,
+        &json!({"model": endpoint, "onebot": endpoint}),
+    );
+    std::fs::write(root.0.join("config/harness-api-key"), "synthetic-reset-key").unwrap();
+    std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+    let ctx = RuntimeContext::from_root(&root.0)
+        .unwrap()
+        .with_console_port(console.local_addr().unwrap().port());
+    let key = "private:8808";
+    let other_key = "group:9009";
+    let original = ensure_or_rotate(&ctx, key, false).unwrap();
+    let epoch = generation(&original);
+    let _other_tok = ensure_or_rotate(&ctx, other_key, false).unwrap();
+    let journal = crate::inbound::Journal::open(&ctx).unwrap();
+    let recorder = Recorder::begin(&ctx, key, "harness", "mention", &epoch, &[], None).unwrap();
+    recorder.attempt("live-send-a12", "").unwrap();
+    let harness = Harness::open(&ctx).unwrap();
+    let mut turn = harness
+        .admit(TurnRequest {
+            id: recorder.id.clone(),
+            conversation: key.into(),
+            generation: epoch.clone(),
+            prompt: "send once".into(),
+            media: Vec::new(),
+            profile: "closed-agent".into(),
+            route: ModelRoute::from_runtime(&ctx, &cfg).unwrap(),
+            deadline: Duration::from_secs(20),
+            tools: Tools::capture(&ctx, &cfg, crate::config::Mode::ClosedAgent, key, &epoch)
+                .unwrap(),
+            limits: Limits::from_config(&cfg),
+        })
+        .unwrap();
+    recorder.accepted("live-send-a12").unwrap();
+    let call = json!({
+        "index": 0, "id": "live-send-a12", "type": "function",
+        "function": {"name": "qq_send_private_message", "arguments": json!({"userId": 8808, "message": "submitted"}).to_string()}
+    });
+    let chunk = json!({"id": "reset", "object": "chat.completion.chunk", "model": "fake-chat",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}, "finish_reason": null}]});
+    let end = json!({"id": "reset", "object": "chat.completion.chunk", "model": "fake-chat",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    let body = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    assert_eq!(respond_once(model, response, || {}).await["stream"], true);
+
+    let reset = || crate::console::admin_request(&ctx, "POST", "/api/socialV2/reset", Some(&json!({})));
+    let mut observed = None;
+    let send = respond_once(
+        console,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".into(),
+        || {
+            assert!(turn_is_live(&ctx, &recorder.id).unwrap());
+            let first = reset();
+            assert_eq!(first.0, 200);
+            assert_eq!(first.1["cleanupPending"], json!(true));
+            let installed = ctx.read_social_state().unwrap();
+            assert_eq!(installed[PENDING_GLOBAL_RESET]["wiped"], true);
+
+            // Repeat while live handler owns its turn -> 409 without replacing state.
+            let repeat = reset();
+            assert_eq!(repeat.0, 409);
+            assert_eq!(repeat.1["ok"], false);
+            assert_eq!(ctx.read_social_state().unwrap()["resetEpoch"], installed["resetEpoch"]);
+
+            // Interleave Clear on a separate key + fresh admission/turn on the primary key.
+            let _other_after_reset = ensure_or_rotate(&ctx, other_key, false).unwrap();
+            let clear_res = clear_history(&ctx, other_key);
+            assert!(clear_res.is_ok(), "clear on separate key failed: {clear_res:?}");
+            let fresh = ensure_or_rotate(&ctx, key, false).unwrap();
+            assert_ne!(fresh, original);
+            let admission = capture_admission(&ctx, key).unwrap();
+            journal
+                .record_received_with_admission_sync("later-a12", key, "{}", 1, Some(&admission))
+                .unwrap();
+            let next = Recorder::begin(
+                &ctx,
+                key,
+                "harness",
+                "mention",
+                &generation(&fresh),
+                &["later-a12".into()],
+                None,
+            )
+            .unwrap();
+            assert!(matches!(harness.status(&recorder.id).unwrap(), Some(Status::Running)));
+            observed = Some((fresh, next.id, installed["resetEpoch"].clone()));
+        },
+    )
+    .await;
+    assert_eq!(send["message"], "submitted");
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.wait()).await.unwrap();
+    assert!(result.is_err() && turn.sent_tool_reply());
+    assert!(matches!(turn.status(), Status::Cancelled));
+
+    let (fresh, next_id, installed_epoch) = observed.unwrap();
+    recover_global_reset_under_restore(&ctx).unwrap();
+    recover_history_clear(&ctx).unwrap();
+    recover_reminders_under_restore(&ctx);
+
+    let current = ctx.read_social_state().unwrap();
+    assert!(current.get(PENDING_GLOBAL_RESET).is_none());
+    assert_eq!(current["resetEpoch"], installed_epoch);
+    assert_eq!(token(&ctx, key).unwrap(), Some(fresh));
+    assert_eq!(journal.stage_of("later-a12").unwrap().as_deref(), Some("received"));
+    assert!(turn_ledger::read_turn(&ctx, &next_id).unwrap().unwrap().state.is_open());
+
+    // After marker removal, a subsequent POST can start a brand-new reset.
+    let second = reset();
+    assert_eq!(second.0, 200);
+    assert_ne!(ctx.read_social_state().unwrap()["resetEpoch"], installed_epoch);
 }

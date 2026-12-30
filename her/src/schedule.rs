@@ -8,11 +8,12 @@ use crate::runtime::{RuntimeArea, RuntimeContext};
 use crate::settings::{
     REMINDER_CONVERSATION_CAP, REMINDER_HORIZON, REMINDER_REPEAT_FLOOR, REMINDER_TOTAL_CAP,
 };
+use crate::social_state::ModeStamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::time::{Duration, Instant};
 
-const STORE_FILE: &str = "schedule.json";
+pub(crate) const STORE_FILE: &str = "schedule.json";
 const TIMERS_FILE: &str = "schedule-timers.json";
 // Lock ordering: always load config / enter `config_gate` before taking `locks/schedule.lock`;
 // never call `load_config_requiring_settings` or touch `settings.db` inside `self.update`.
@@ -249,6 +250,26 @@ pub struct PendingApproval {
     pub created_at: i64,
 }
 
+/// Bind a queued notice to the exact request without keeping another copy of its raw text.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ApprovalNotice {
+    pub(crate) id: String,
+    digest: [u8; 32],
+}
+
+impl PendingApproval {
+    pub(crate) fn notice(&self, selection: &ModeStamp) -> Result<ApprovalNotice, StoreError> {
+        use sha2::{Digest, Sha256};
+
+        let bytes = serde_json::to_vec(&(&selection.reminder_retirement, self))
+            .map_err(|_| StoreError::Unavailable("reminder approval unavailable".into()))?;
+        Ok(ApprovalNotice {
+            id: self.id.clone(),
+            digest: Sha256::digest(bytes).into(),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PendingApprovalRequest {
     Create(NewItem),
@@ -273,6 +294,18 @@ struct Document {
     history: Vec<HistoryRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_approvals: Vec<PendingApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_retirement")]
+    reminder_retirement: Option<String>,
+}
+
+// Only an absent field denotes a legacy queue. Damaged evidence must never
+// become permission to display an approval or discard it during repair.
+fn read_retirement<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(input)?;
+    if value.trim().is_empty() {
+        return Err(serde::de::Error::custom("invalid reminder retirement"));
+    }
+    Ok(Some(value))
 }
 
 impl Document {
@@ -284,7 +317,45 @@ impl Document {
             timer_cancels: Vec::new(),
             history: Vec::new(),
             pending_approvals: Vec::new(),
+            reminder_retirement: None,
         }
+    }
+
+    // A single queue belongs to the last retirement seen by its writer. Older
+    // installations have neither marker, even when mode.json has a revision.
+    fn current_queue(&self, selection: &ModeStamp) -> Result<bool, StoreError> {
+        if self.reminder_retirement.is_some() && selection.reminder_retirement.is_none() {
+            return Err(StoreError::Unavailable("reminder retirement is unavailable".into()));
+        }
+        Ok(self.reminder_retirement == selection.reminder_retirement)
+    }
+
+    fn apply_retirement(&mut self, selection: &ModeStamp) -> Result<bool, StoreError> {
+        if self.current_queue(selection)? {
+            return Ok(false);
+        }
+        self.pending_approvals.clear();
+        if !selection.mode.supports_reminders() {
+            self.set_mode_pause(true);
+        }
+        self.reminder_retirement.clone_from(&selection.reminder_retirement);
+        Ok(true)
+    }
+
+    fn set_mode_pause(&mut self, pause: bool) -> usize {
+        let mut count = 0;
+        for item in &mut self.items {
+            if pause && item.status == ItemStatus::Active {
+                item.status = ItemStatus::Paused;
+            } else if !pause && item.status == ItemStatus::Paused && item.paused_by_mode {
+                item.status = ItemStatus::Active;
+            } else {
+                continue;
+            }
+            item.paused_by_mode = pause;
+            count += 1;
+        }
+        count
     }
 }
 
@@ -571,13 +642,37 @@ pub struct ScheduleStore {
     context: RuntimeContext,
 }
 
+/// Resolve owner overrides and reminder limits against the same mode selection
+/// already checked by the caller under the social gate.
+pub(crate) fn reminder_config(context: &RuntimeContext, selection: &ModeStamp) -> Result<Value, StoreError> {
+    let scoped = context.without_read_retries();
+    let deadline = Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT;
+    let raw = scoped.load_config_document_now(deadline, None)
+        .map_err(|_| StoreError::Unavailable("reminder configuration unavailable".into()))?;
+    scoped.normalized_in_mode(&raw, Some(selection.mode))
+        .map_err(|error| StoreError::Unavailable(error.into()))
+}
+
 impl ScheduleStore {
     pub fn new(context: &RuntimeContext) -> Self {
         Self { context: context.clone() }
     }
 
+    fn selection(&self) -> Result<ModeStamp, StoreError> {
+        crate::social_state::mode_stamp_now(&self.context)
+            .map_err(|_| StoreError::Unavailable("reminder mode unavailable".into()))
+    }
+
     fn read(&self) -> Result<Document, StoreError> {
-        match self.context.read_optional_text(RuntimeArea::Data, STORE_FILE) {
+        Self::read_document(&self.context)
+    }
+
+    fn read_once(&self) -> Result<Document, StoreError> {
+        Self::read_document(&self.context.without_read_retries())
+    }
+
+    fn read_document(context: &RuntimeContext) -> Result<Document, StoreError> {
+        match context.read_optional_text(RuntimeArea::Data, STORE_FILE) {
             Err(error) => Err(StoreError::Unavailable(error.to_string())),
             Ok(None) => Ok(Document::empty()),
             Ok(Some(text)) => {
@@ -594,24 +689,35 @@ impl ScheduleStore {
     }
 
     fn update<T>(&self, change: impl FnOnce(&mut Document) -> Result<T, StoreError>) -> Result<T, StoreError> {
-        self.update_locked(self.lock()?, change)
+        self.update_locked(self.lock()?, None, change)
     }
 
-    // Approval and denial already hold the social gate for authorization.
-    // Take the schedule lock in that order, without waiting on another writer.
-    fn update_approval<T>(&self, change: impl FnOnce(&mut Document) -> Result<T, StoreError>) -> Result<T, StoreError> {
-        let gate = self.context.open_locked_file(RuntimeArea::Data, LOCK_FILE)
-            .map_err(StoreError::Unavailable)?;
-        self.update_locked(gate, change)
+    fn try_lock(&self) -> Result<std::fs::File, StoreError> {
+        self.context.open_locked_file(RuntimeArea::Data, LOCK_FILE)
+            .map_err(StoreError::Unavailable)
+    }
+
+    // Reminder writers already hold social authority. Consume an outstanding
+    // retirement before the new intent, in the very same schedule replacement.
+    fn update_reminder<T>(
+        &self,
+        selection: &ModeStamp,
+        change: impl FnOnce(&mut Document) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.update_locked(self.try_lock()?, Some(selection), change)
     }
 
     fn update_locked<T>(
         &self,
         _gate: std::fs::File,
+        selection: Option<&ModeStamp>,
         change: impl FnOnce(&mut Document) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let mut doc = self.read()?;
+        let mut doc = if selection.is_some() { self.read_once()? } else { self.read()? };
         let before = serde_json::to_string(&doc).map_err(|error| StoreError::Unavailable(error.to_string()))?;
+        if let Some(selection) = selection {
+            doc.apply_retirement(selection)?;
+        }
         let finished_before: Vec<String> =
             doc.items.iter().filter(|item| is_finished(item.status)).map(|item| item.id.clone()).collect();
         let value = change(&mut doc)?;
@@ -619,9 +725,46 @@ impl ScheduleStore {
         let after = serde_json::to_string(&doc).map_err(|error| StoreError::Unavailable(error.to_string()))?;
         if after != before {
             let bytes = serde_json::to_vec_pretty(&doc).map_err(|error| StoreError::Unavailable(error.to_string()))?;
-            self.context.write_atomic(RuntimeArea::Data, STORE_FILE, &bytes)?;
+            if selection.is_some() {
+                self.context.write_schedule_once(&bytes)?;
+            } else {
+                self.context.write_atomic(RuntimeArea::Data, STORE_FILE, &bytes)?;
+            }
         }
         Ok(value)
+    }
+
+    /// The caller holds the interaction lock through selection and settlement.
+    /// Only the outstanding retirement can pause items. A later owner resume wins.
+    pub(crate) fn settle_mode(&self, selection: &ModeStamp) -> Result<(), StoreError> {
+        if !Self::exists(&self.context)? {
+            return Ok(());
+        }
+        let scoped = self.context.without_read_retries();
+        let resume = selection.mode.supports_reminders()
+            && !crate::conversation_state::ConversationState::for_runtime(&scoped)
+                .read_optional_document()
+                .and_then(|doc| doc.verified_pause())
+                .map_err(|(_, error)| StoreError::Unavailable(error))?;
+        let _gate = self.try_lock()?;
+        let mut doc = self.read_once()?;
+        if doc.items.is_empty() && doc.pending_approvals.is_empty() {
+            return Ok(());
+        }
+        let retired = doc.apply_retirement(selection)?;
+        let resumed = resume && doc.set_mode_pause(false) > 0;
+        if retired || resumed {
+            let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            scoped.write_schedule_once(&bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exists(context: &RuntimeContext) -> Result<bool, StoreError> {
+        context.resolve_path(RuntimeArea::Data, STORE_FILE, crate::runtime::PathIntent::ReadOptionalFile)
+            .map_err(|error| StoreError::Unavailable(error.into()))?
+            .try_exists()
+            .map_err(|_| StoreError::Unavailable("schedule unavailable".into()))
     }
 
     /// The store lock (`locks/schedule.lock`), retried for up to 2 s.
@@ -638,7 +781,20 @@ impl ScheduleStore {
         }
     }
 
+    #[cfg(test)]
     pub fn create(&self, new: NewItem, now: i64) -> Result<Item, StoreError> {
+        let selection = self.selection()?;
+        let cfg = reminder_config(&self.context, &selection)?;
+        self.create_in(&selection, &cfg, new, now)
+    }
+
+    pub(crate) fn create_in(
+        &self,
+        selection: &ModeStamp,
+        cfg: &Value,
+        new: NewItem,
+        now: i64,
+    ) -> Result<Item, StoreError> {
         if new.creator == Creator::System {
             return Err(StoreError::Invalid("系统任务不能创建提醒".into()));
         }
@@ -666,14 +822,9 @@ impl ScheduleStore {
             target_name,
             paused_by_mode: false,
         };
-        let her_cfg = if item.creator == Creator::Her {
-            Some(self.context.load_config_requiring_settings()?)
-        } else {
-            None
-        };
         let stored = item.clone();
-        self.update(|doc| {
-            if let Some(cfg) = her_cfg.as_ref() {
+        self.update_reminder(selection, |doc| {
+            if item.creator == Creator::Her {
                 check_her_capacity(cfg, &doc.items, &doc.pending_approvals, &item.conversation)?;
                 check_her_timing(cfg, Some(item.next_at), Some(item.repeat), now)?;
             }
@@ -691,19 +842,21 @@ impl ScheduleStore {
     }
 
     pub(crate) fn list_her(&self, conversation: &str) -> Result<Vec<Item>, StoreError> {
-        let _gate = self.lock()?;
+        let _gate = self.try_lock()?;
         Ok(self
-            .read()?
+            .read_once()?
             .items
             .into_iter()
             .filter(|item| her_reminder_in(item, conversation) && !is_finished(item.status))
             .collect())
     }
 
+    #[cfg(test)]
     pub fn update_item(&self, id: &str, change: ItemChange, now: i64) -> Result<Item, StoreError> {
-        self.update_item_for(id, change, now, None)
+        self.update_item_for(&self.selection()?, id, change, now, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn change_her(
         &self,
         conversation: &str,
@@ -711,23 +864,21 @@ impl ScheduleStore {
         change: ItemChange,
         now: i64,
     ) -> Result<Item, StoreError> {
-        self.update_item_for(id, change, now, Some(conversation))
+        let selection = self.selection()?;
+        let cfg = reminder_config(&self.context, &selection)?;
+        self.update_item_for(&selection, id, change, now, Some((conversation, &cfg)))
     }
 
-    fn update_item_for(
+    pub(crate) fn update_item_for(
         &self,
+        selection: &ModeStamp,
         id: &str,
         change: ItemChange,
         now: i64,
-        her_origin: Option<&str>,
+        her_origin: Option<(&str, &Value)>,
     ) -> Result<Item, StoreError> {
-        let her_cfg = if her_origin.is_some() && (change.at.is_some() || change.repeat.is_some()) {
-            Some(self.context.load_config_requiring_settings()?)
-        } else {
-            None
-        };
-        self.update(|doc| {
-            let item = find_mut(doc, id, her_origin)?;
+        self.update_reminder(selection, |doc| {
+            let item = find_mut(doc, id, her_origin.map(|(conversation, _)| conversation))?;
             if is_finished(item.status) {
                 return Err(finished_conflict());
             }
@@ -746,7 +897,7 @@ impl ScheduleStore {
             if let Some(repeat) = change.repeat {
                 repeat.validate()?;
             }
-            if let Some(cfg) = her_cfg.as_ref() {
+            if let Some((_, cfg)) = her_origin {
                 check_her_timing(cfg, change.at, change.repeat, now)?;
             }
             if let Some(text) = text {
@@ -768,8 +919,18 @@ impl ScheduleStore {
         })
     }
 
+    #[cfg(test)]
     pub fn set_item_paused(&self, id: &str, paused: bool) -> Result<Item, StoreError> {
-        self.update(|doc| {
+        self.set_item_paused_in(&self.selection()?, id, paused)
+    }
+
+    pub(crate) fn set_item_paused_in(
+        &self,
+        selection: &ModeStamp,
+        id: &str,
+        paused: bool,
+    ) -> Result<Item, StoreError> {
+        self.update_reminder(selection, |doc| {
             let item = find_mut(doc, id, None)?;
             match item.status {
                 ItemStatus::Done | ItemStatus::Cancelled => return Err(finished_conflict()),
@@ -800,17 +961,7 @@ impl ScheduleStore {
         {
             return Ok(0);
         }
-        self.update(|doc| {
-            let mut count = 0usize;
-            for item in &mut doc.items {
-                if item.status == ItemStatus::Active {
-                    item.status = ItemStatus::Paused;
-                    item.paused_by_mode = true;
-                    count += 1;
-                }
-            }
-            Ok(count)
-        })
+        self.update(|doc| Ok(doc.set_mode_pause(true)))
     }
 
     /// Resume reminders that were paused by a mode switch or global pause, leaving owner-paused items paused.
@@ -823,23 +974,68 @@ impl ScheduleStore {
         {
             return Ok(0);
         }
-        self.update(|doc| {
-            let mut count = 0usize;
-            for item in &mut doc.items {
-                if item.status == ItemStatus::Paused && item.paused_by_mode {
-                    item.status = ItemStatus::Active;
-                    item.paused_by_mode = false;
-                    count += 1;
-                }
-            }
-            Ok(count)
-        })
+        self.update(|doc| Ok(doc.set_mode_pause(false)))
     }
 
+    // Filter projections without modifying the stored queue. With an empty
+    // queue the reminder source is known even if mode selection is unavailable.
+    fn visible_document(&self) -> Result<(Document, Option<crate::config::Mode>), StoreError> {
+        let mut doc = self.read()?;
+        if doc.pending_approvals.is_empty() {
+            return Ok((doc, None));
+        }
+        let selection = self.selection()?;
+        if !doc.current_queue(&selection)? {
+            doc.pending_approvals.clear();
+        }
+        Ok((doc, Some(selection.mode)))
+    }
+
+    pub(crate) fn visible_approvals(&self) -> Result<(Vec<PendingApproval>, Option<crate::config::Mode>), StoreError> {
+        let (doc, mode) = self.visible_document()?;
+        Ok((doc.pending_approvals, mode))
+    }
+
+    /// Verify the recipient configuration and pending request together. The
+    /// shared alert worker must release both gates before logging or sending.
+    pub(crate) fn notice_config(
+        &self,
+        notice: &ApprovalNotice,
+    ) -> Result<Option<Value>, StoreError> {
+        let _gate = crate::conversation_state::try_acquire(&self.context)
+            .map_err(|_| StoreError::Unavailable("reminder authority unavailable".into()))?;
+        let current = self.selection()?;
+        let cfg = reminder_config(&self.context, &current)?;
+        let _schedule = self.try_lock()?;
+        let doc = self.read_once()?;
+        if !doc.current_queue(&current)? {
+            return Ok(None);
+        }
+        let mut matches = doc
+            .pending_approvals
+            .iter()
+            .filter(|row| row.id == notice.id);
+        let Some(request) = matches.next() else {
+            return Ok(None);
+        };
+        Ok((matches.next().is_none() && request.notice(&current)? == *notice).then_some(cfg))
+    }
+
+    fn approvals_in(&self, selection: &ModeStamp) -> Result<Vec<PendingApproval>, StoreError> {
+        let doc = self.read_once()?;
+        if doc.current_queue(selection)? {
+            Ok(doc.pending_approvals)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(test)]
     pub fn pending_approvals(&self) -> Result<Vec<PendingApproval>, StoreError> {
         Ok(self.read()?.pending_approvals)
     }
 
+    #[cfg(test)]
     pub fn pending_approval(&self, id: &str) -> Result<Option<PendingApproval>, StoreError> {
         Ok(self
             .read()?
@@ -848,12 +1044,24 @@ impl ScheduleStore {
             .find(|entry| entry.id == id))
     }
 
+    #[cfg(test)]
     pub(crate) fn request_group_approval(
         &self,
         req: PendingApprovalRequest,
         now: i64,
     ) -> Result<PendingApproval, StoreError> {
-        let her_cfg = self.context.load_config_requiring_settings()?;
+        let selection = self.selection()?;
+        let cfg = reminder_config(&self.context, &selection)?;
+        self.request_group_approval_in(&selection, &cfg, req, now)
+    }
+
+    pub(crate) fn request_group_approval_in(
+        &self,
+        selection: &ModeStamp,
+        her_cfg: &Value,
+        req: PendingApprovalRequest,
+        now: i64,
+    ) -> Result<PendingApproval, StoreError> {
         match req {
             PendingApprovalRequest::Create(new) => {
                 if new.creator != Creator::Her {
@@ -868,7 +1076,7 @@ impl ScheduleStore {
                 let target_name = clean_target_name(new.target_name.as_deref())?;
                 check_at(new.at, now)?;
                 new.repeat.validate()?;
-                check_her_timing(&her_cfg, Some(new.at), Some(new.repeat), now)?;
+                check_her_timing(her_cfg, Some(new.at), Some(new.repeat), now)?;
                 let approval = PendingApproval {
                     id: crate::turn_ledger::mint_id("remapp-"),
                     kind: ApprovalKind::Create,
@@ -883,9 +1091,9 @@ impl ScheduleStore {
                     clear_target_name: false,
                     created_at: now,
                 };
-                self.update(|doc| {
+                self.update_reminder(selection, |doc| {
                     check_her_capacity(
-                        &her_cfg,
+                        her_cfg,
                         &doc.items,
                         &doc.pending_approvals,
                         &approval.conversation,
@@ -924,7 +1132,7 @@ impl ScheduleStore {
                     repeat.validate()?;
                 }
                 if change.at.is_some() || change.repeat.is_some() {
-                    check_her_timing(&her_cfg, change.at, change.repeat, now)?;
+                    check_her_timing(her_cfg, change.at, change.repeat, now)?;
                 }
                 let approval = PendingApproval {
                     id: crate::turn_ledger::mint_id("remapp-"),
@@ -940,7 +1148,7 @@ impl ScheduleStore {
                     clear_target_name,
                     created_at: now,
                 };
-                self.update(|doc| {
+                self.update_reminder(selection, |doc| {
                     let item = find_mut(doc, &item_id, Some(&conversation))?;
                     if is_finished(item.status) {
                         return Err(finished_conflict());
@@ -955,16 +1163,16 @@ impl ScheduleStore {
     pub fn approve_group_approval(
         &self,
         id: &str,
-        mode: crate::config::Mode,
+        selection: &ModeStamp,
         her_cfg: &Value,
         now: i64,
     ) -> Result<(PendingApproval, Item), StoreError> {
-        let paused_by_mode = !mode.supports_reminders()
-            || crate::conversation_state::ConversationState::for_runtime(&self.context)
+        let paused_by_mode = !selection.mode.supports_reminders()
+            || crate::conversation_state::ConversationState::for_runtime(&self.context.without_read_retries())
                 .read_optional_document()
-                .map_err(|(_, message)| StoreError::Unavailable(message))?
-                .paused();
-        self.update_approval(|doc| {
+                .and_then(|doc| doc.verified_pause())
+                .map_err(|(_, message)| StoreError::Unavailable(message))?;
+        self.update_reminder(selection, |doc| {
             let pos = doc
                 .pending_approvals
                 .iter()
@@ -1051,8 +1259,8 @@ impl ScheduleStore {
         })
     }
 
-    pub fn deny_group_approval(&self, id: &str, now: i64) -> Result<PendingApproval, StoreError> {
-        self.update_approval(|doc| {
+    pub fn deny_group_approval(&self, id: &str, selection: &ModeStamp, now: i64) -> Result<PendingApproval, StoreError> {
+        self.update_reminder(selection, |doc| {
             let pos = doc
                 .pending_approvals
                 .iter()
@@ -1070,37 +1278,23 @@ impl ScheduleStore {
         })
     }
 
-    pub fn retire_pending_approvals(&self) -> Result<usize, StoreError> {
-        if self
-            .context
-            .read_optional_text(RuntimeArea::Data, STORE_FILE)
-            .map_err(|e| StoreError::Unavailable(e.to_string()))?
-            .is_none()
-        {
-            return Ok(0);
-        }
-        self.update(|doc| {
-            let count = doc.pending_approvals.len();
-            doc.pending_approvals.clear();
-            Ok(count)
-        })
-    }
-
+    #[cfg(test)]
     pub fn cancel(&self, id: &str, now: i64) -> Result<Item, StoreError> {
-        self.cancel_for(id, now, None)
+        self.cancel_for(&self.selection()?, id, now, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel_her(
         &self,
         conversation: &str,
         id: &str,
         now: i64,
     ) -> Result<Item, StoreError> {
-        self.cancel_for(id, now, Some(conversation))
+        self.cancel_for(&self.selection()?, id, now, Some(conversation))
     }
 
-    fn cancel_for(&self, id: &str, now: i64, her_origin: Option<&str>) -> Result<Item, StoreError> {
-        self.update(|doc| {
+    pub(crate) fn cancel_for(&self, selection: &ModeStamp, id: &str, now: i64, her_origin: Option<&str>) -> Result<Item, StoreError> {
+        self.update_reminder(selection, |doc| {
             let item = find_mut(doc, id, her_origin)?;
             if is_finished(item.status) {
                 return Err(finished_conflict());
@@ -1120,8 +1314,13 @@ impl ScheduleStore {
         })
     }
 
+    #[cfg(test)]
     pub fn run_now(&self, id: &str) -> Result<Item, StoreError> {
-        self.update(|doc| {
+        self.run_now_in(&self.selection()?, id)
+    }
+
+    pub(crate) fn run_now_in(&self, selection: &ModeStamp, id: &str) -> Result<Item, StoreError> {
+        self.update_reminder(selection, |doc| {
             let item = find_mut(doc, id, None)?;
             if is_finished(item.status) {
                 return Err(finished_conflict());
@@ -1133,7 +1332,30 @@ impl ScheduleStore {
 
     /// Items due at `now`, at most one per conversation, earliest first. Each claimed item is marked
     /// as run before it is returned, so a crash after the claim loses the run rather than repeating it.
+    #[cfg(test)]
     pub fn claim_due(&self, now: i64, zone: &jiff::tz::TimeZone, deliverable: impl Fn(&str) -> bool) -> Result<Vec<Item>, StoreError> {
+        self.claim_due_with(
+            now,
+            zone,
+            || {
+                crate::social_state::mode_stamp(&self.context)
+                    .ok()
+                    .map(|stamp| ((), stamp))
+            },
+            |_, key| deliverable(key),
+        )
+    }
+
+    /// Prepare authority only if something is due. Keep it across the locked
+    /// reread and publication, applying any pending mode retirement first
+    /// under the same nonblocking schedule lock.
+    pub(crate) fn claim_due_with<G>(
+        &self,
+        now: i64,
+        zone: &jiff::tz::TimeZone,
+        prepare: impl FnOnce() -> Option<(G, ModeStamp)>,
+        deliverable: impl Fn(&G, &str) -> bool,
+    ) -> Result<Vec<Item>, StoreError> {
         let is_due = |item: &Item| {
             (item.run_now && matches!(item.status, ItemStatus::Active | ItemStatus::Paused))
                 || (item.status == ItemStatus::Active && item.next_at <= now)
@@ -1141,7 +1363,10 @@ impl ScheduleStore {
         if !self.read()?.items.iter().any(is_due) {
             return Ok(Vec::new());
         }
-        self.update(|doc| {
+        let Some((authority, selection)) = prepare() else {
+            return Ok(Vec::new());
+        };
+        self.update_reminder(&selection, |doc| {
             let mut order: Vec<usize> = (0..doc.items.len()).collect();
             order.sort_by_key(|&index| doc.items[index].next_at);
             let mut seen: Vec<String> = Vec::new();
@@ -1149,7 +1374,7 @@ impl ScheduleStore {
             let mut history = Vec::new();
             for index in order {
                 let item = &mut doc.items[index];
-                if !is_due(item) || seen.contains(&item.conversation) || !deliverable(&item.conversation) {
+                if !is_due(item) || seen.contains(&item.conversation) || !deliverable(&authority, &item.conversation) {
                     continue;
                 }
                 seen.push(item.conversation.clone());
@@ -1275,9 +1500,18 @@ impl ScheduleStore {
             .unwrap_or((0, Vec::new()))
     }
 
-    /// Every entry on the Schedule page: system jobs, owner and HER reminders, and HER's timers, soonest first.
+    #[cfg(test)]
     pub fn entries(&self, jobs: &[SystemJob], now: i64) -> Result<Vec<Entry>, StoreError> {
-        let doc = self.read()?;
+        self.entries_and_approvals(jobs, now).map(|(entries, _)| entries)
+    }
+
+    /// Both Schedule projections must use the same queue and mode selection.
+    pub(crate) fn entries_and_approvals(
+        &self,
+        jobs: &[SystemJob],
+        now: i64,
+    ) -> Result<(Vec<Entry>, Vec<PendingApproval>), StoreError> {
+        let (doc, _) = self.visible_document()?;
         let mut entries = Vec::new();
         for job in jobs {
             let paused = doc.system_paused.iter().any(|name| name == job.id);
@@ -1397,7 +1631,7 @@ impl ScheduleStore {
             });
         }
         entries.sort_by_key(|entry| (entry.next_run_at.is_none(), entry.next_run_at));
-        Ok(entries)
+        Ok((entries, doc.pending_approvals))
     }
 
     /// Past runs and cancellations, newest first.
@@ -1483,6 +1717,7 @@ pub(crate) fn format_pending_approval_summary(
 pub(crate) enum OwnerApprovalOutcome {
     NotCommand,
     Reply(String),
+    Pending(String),
     DeferToClosedAgent,
 }
 
@@ -1515,37 +1750,19 @@ pub(crate) fn resolve_owner_approval_command(
         Some(w) if w.eq_ignore_ascii_case("/deny") => false,
         _ => return OwnerApprovalOutcome::NotCommand,
     };
-    let id = words.next();
-    let extra = words.next();
-    let Some(id) = id.filter(|_| extra.is_none()) else {
-        if crate::social_state::mode_stamp(context).as_ref() != Ok(admitted) {
-            return OwnerApprovalOutcome::NotCommand;
-        }
-        if admitted.mode == crate::config::Mode::ClosedAgent {
-            return OwnerApprovalOutcome::DeferToClosedAgent;
-        }
-        return match ScheduleStore::new(context).pending_approvals() {
-            Ok(list) if list.len() == 1 => OwnerApprovalOutcome::Reply(format!(
-                "回复 /approve {} 或 /deny {}",
-                list[0].id, list[0].id
-            )),
-            Ok(list) if !list.is_empty() => {
-                let ids = list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join("、");
-                OwnerApprovalOutcome::Reply(format!(
-                    "待审批群聊提醒：{ids}\n回复 /approve <编号> 或 /deny <编号>"
-                ))
-            }
-            _ => OwnerApprovalOutcome::Reply("没有待处理的请求。".to_string()),
-        };
-    };
+    // Listing requests and forwarding to the Admin mailbox require the same
+    // fresh owner and selection as a decision on a named request.
     let Ok(_gate) = crate::social_state::acquire_config_gate(context) else {
         return OwnerApprovalOutcome::Reply("⚠️ 系统繁忙，请稍后再试。".to_string());
     };
-    if crate::social_state::mode_stamp_now(context).as_ref() != Ok(admitted) {
+    let Ok(current) = crate::social_state::mode_stamp_now(context) else {
+        return OwnerApprovalOutcome::NotCommand;
+    };
+    if &current != admitted {
         return OwnerApprovalOutcome::NotCommand;
     }
-    let Ok(latest) = context.load_config_in_mode(Some(admitted.mode)) else {
-        return OwnerApprovalOutcome::Reply("⚠️ 配置不可用，请稍后再试。".to_string());
+    let Ok(latest) = reminder_config(context, &current) else {
+        return OwnerApprovalOutcome::Pending("owner configuration is unavailable".to_string());
     };
     if !crate::config::owner_id(&latest)
         .is_some_and(|owner| owner.matches_conversation(key) && owner.matches_sender(sender))
@@ -1553,11 +1770,34 @@ pub(crate) fn resolve_owner_approval_command(
         return OwnerApprovalOutcome::NotCommand;
     }
     let store = ScheduleStore::new(context);
-    match store.pending_approval(id) {
-        Ok(Some(_)) => {
+    let Some(id) = words.next().filter(|_| words.next().is_none()) else {
+        if current.mode == crate::config::Mode::ClosedAgent {
+            return OwnerApprovalOutcome::DeferToClosedAgent;
+        }
+        return match store.approvals_in(&current) {
+            Ok(list) if list.len() == 1 => OwnerApprovalOutcome::Reply(format!(
+                "回复 /approve {} 或 /deny {}",
+                list[0].id, list[0].id
+            )),
+            Ok(list) if !list.is_empty() => {
+                let ids = list
+                    .iter()
+                    .map(|a| a.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                OwnerApprovalOutcome::Reply(format!(
+                    "待审批群聊提醒：{ids}\n回复 /approve <编号> 或 /deny <编号>"
+                ))
+            }
+            Ok(_) => OwnerApprovalOutcome::Reply("没有待处理的请求。".to_string()),
+            Err(_) => OwnerApprovalOutcome::Reply("暂时无法读取待审批列表。".to_string()),
+        };
+    };
+    match store.approvals_in(&current) {
+        Ok(entries) if entries.iter().any(|entry| entry.id == id) => {
             let now = crate::parity_clock::now_ms();
             if approve {
-                match store.approve_group_approval(id, admitted.mode, &latest, now) {
+                match store.approve_group_approval(id, &current, &latest, now) {
                     Ok((approval, item)) => OwnerApprovalOutcome::Reply(format!(
                         "已批准群聊提醒（{}）：{}「{}」",
                         approval.id, item.conversation, item.text
@@ -1565,7 +1805,7 @@ pub(crate) fn resolve_owner_approval_command(
                     Err(err) => OwnerApprovalOutcome::Reply(format!("批准失败：{}", err.message())),
                 }
             } else {
-                match store.deny_group_approval(id, now) {
+                match store.deny_group_approval(id, &current, now) {
                     Ok(approval) => OwnerApprovalOutcome::Reply(format!(
                         "已拒绝群聊提醒申请（{}）：{}",
                         approval.id, approval.conversation
@@ -1574,7 +1814,7 @@ pub(crate) fn resolve_owner_approval_command(
                 }
             }
         }
-        Ok(None) => {
+        Ok(_) => {
             if admitted.mode == crate::config::Mode::ClosedAgent {
                 OwnerApprovalOutcome::DeferToClosedAgent
             } else {
@@ -2328,13 +2568,168 @@ mod tests {
     }
 
     #[test]
+    fn reminder_owner_lookup_rechecks_bare_and_extra_arguments_against_current_owner() {
+        use crate::config::Mode;
+        use crate::runtime::MODE_READ_TEST_HOOK;
+
+        struct Restore(Option<Box<dyn FnMut(Duration)>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                MODE_READ_TEST_HOOK.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+
+        for mode in [Mode::Mimic, Mode::ChatOnly, Mode::ClosedAgent] {
+            let fixture = Fixture::new();
+            let context = fixture.context();
+            std::fs::write(
+                context.data_dir().join("mode.json"),
+                serde_json::json!({"mode":mode,"revision":"unchanged"}).to_string(),
+            )
+            .unwrap();
+            let set_owner = |owner: i64| {
+                let target = if mode == Mode::ClosedAgent {
+                    context.data_dir().join("closed-agent-owner.json")
+                } else {
+                    fixture.0.join("config/config.json")
+                };
+                std::fs::write(
+                    target,
+                    serde_json::json!({"consoleToken":"synthetic-schedule","ownerQQ":owner})
+                        .to_string(),
+                )
+                .unwrap();
+            };
+            set_owner(8808);
+            let original = context.load_config_in_mode(Some(mode)).unwrap();
+            let admitted = crate::social_state::mode_stamp(&context).unwrap();
+            let store = ScheduleStore::new(&context);
+            let pending = store
+                .request_group_approval(
+                    PendingApprovalRequest::Create(her_reminder("group:42")),
+                    NOW,
+                )
+                .unwrap();
+            set_owner(7001);
+            let latest = context.load_config_in_mode(Some(mode)).unwrap();
+            let resolve = |cfg: &Value, sender: &str, text: &str| {
+                let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let record = waits.clone();
+                let _restore = Restore(MODE_READ_TEST_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move |wait| record.borrow_mut().push(wait))))
+                }));
+                let result = resolve_owner_approval_command(
+                    &context,
+                    cfg,
+                    &admitted,
+                    &format!("private:{sender}"),
+                    sender,
+                    text,
+                );
+                (result, waits.take())
+            };
+            for text in ["/approve", "/deny", "/approve a b", "/deny a b"] {
+                let (stale, waits) = resolve(&original, "8808", text);
+                assert!(
+                    matches!(stale, OwnerApprovalOutcome::NotCommand),
+                    "stale owner command consumed in {mode}"
+                );
+                assert_eq!(waits, [Duration::ZERO]);
+                let (current, waits) = resolve(&latest, "7001", text);
+                assert_eq!(waits, [Duration::ZERO]);
+                if mode == Mode::ClosedAgent {
+                    assert_eq!(current, OwnerApprovalOutcome::DeferToClosedAgent);
+                } else {
+                    assert!(
+                        matches!(current, OwnerApprovalOutcome::Reply(s) if s.contains(&pending.id))
+                    );
+                }
+            }
+            let (stale, waits) = resolve(&original, "8808", &format!("/deny {}", pending.id));
+            assert_eq!(waits, [Duration::ZERO]);
+            assert_eq!(stale, OwnerApprovalOutcome::NotCommand);
+            assert_eq!(store.pending_approvals().unwrap(), [pending]);
+            assert!(store.items().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn owner_mailbox_schedule_write_attempt_is_never_replayed_as_a_config_read() {
+        use crate::guarded_file::STEP_HOOK;
+        struct Restore(Option<Box<dyn FnMut(&'static str) -> std::io::Result<()>>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                STEP_HOOK.with(|hook| hook.replace(self.0.take()));
+            }
+        }
+
+        for fault in [Some("leaf/replace"), Some("dir/sync"), None] {
+            let fixture = Fixture::new();
+            std::fs::write(
+                fixture.0.join("config/config.json"),
+                r#"{"ownerQQ":42,"consoleToken":"synthetic-schedule"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                fixture.0.join("data/mode.json"),
+                r#"{"mode":"closed-agent"}"#,
+            )
+            .unwrap();
+            let context = fixture.context();
+            let cfg = context.load_config().unwrap();
+            let admitted = crate::social_state::mode_stamp(&context).unwrap();
+            let store = ScheduleStore::new(&context);
+            let request = store
+                .request_group_approval(
+                    PendingApprovalRequest::Create(her_reminder("group:88")),
+                    NOW,
+                )
+                .unwrap();
+            let injected = std::rc::Rc::new(std::cell::Cell::new(false));
+            let fired = injected.clone();
+            let restore = Restore(STEP_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move |phase| {
+                    if Some(phase) == fault {
+                        fired.set(true);
+                        return Err(std::io::Error::other("schedule fixture"));
+                    }
+                    Ok(())
+                })))
+            }));
+            let result = resolve_owner_approval_command(
+                &context,
+                &cfg,
+                &admitted,
+                "private:42",
+                "42",
+                &format!("/deny {}", request.id),
+            );
+            drop(restore);
+            assert_eq!(injected.get(), fault.is_some());
+            let prefix = if fault.is_some() {
+                "拒绝失败"
+            } else {
+                "已拒绝"
+            };
+            assert!(
+                matches!(result, OwnerApprovalOutcome::Reply(ref text) if text.starts_with(prefix))
+            );
+            let reopened = ScheduleStore::new(&fixture.context());
+            assert_eq!(
+                reopened.pending_approvals().unwrap().len(),
+                usize::from(fault == Some("leaf/replace"))
+            );
+        }
+    }
+
+    #[test]
     fn mode_approval_refuses_a_busy_schedule_without_holding_up_other_writers() {
         let fixture = Fixture::new();
         let context = fixture.context();
         let store = ScheduleStore::new(&context);
         let busy = store.lock().unwrap();
         let start = Instant::now();
-        let result = store.deny_group_approval("missing", NOW);
+        let result = store.deny_group_approval("missing", &crate::social_state::mode_stamp_now(&context).unwrap(), NOW);
         let elapsed = start.elapsed();
         drop(busy);
         assert!(matches!(result, Err(StoreError::Unavailable(_))));
@@ -2378,7 +2773,8 @@ mod tests {
 
         // Approve long after `at` passed (> LATE_GRACE_MS); must still activate and fire once late.
         let delayed_now = NOW + LATE_GRACE_MS + 120_000;
-        let (_, item) = store.approve_group_approval(&group_req.id, crate::config::Mode::Mimic, &context.load_config().unwrap(), delayed_now).unwrap();
+        let selection = crate::social_state::mode_stamp_now(&context).unwrap();
+        let (_, item) = store.approve_group_approval(&group_req.id, &selection, &context.load_config().unwrap(), delayed_now).unwrap();
         let view = serde_json::json!({"socialV2":{"context":{"stripFromModelText":["SECRET"]}}});
         let rendered = reminder_line_for_model(&context, &format!("reminder:{}", item.id), &view);
         assert!(!rendered.contains("SECRET"), "targetName and text must both be redacted in single pass: {rendered}");
@@ -2406,7 +2802,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.pending_approvals().unwrap().len(), 1);
         assert!(store.pending_approval(&extra_req.id).unwrap().is_some());
-        assert_eq!(store.retire_pending_approvals().unwrap(), 1);
+        crate::social_state::set_mode(&context, "chatonly", None, None).unwrap();
         assert!(store.pending_approvals().unwrap().is_empty());
     }
 }

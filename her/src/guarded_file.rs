@@ -268,6 +268,12 @@ pub(crate) struct Staged {
     retry: Retry,
 }
 
+/// An error after the rename leaves a visible replacement with uncertain durability.
+pub(crate) enum CommitFailure {
+    NotReplaced(Failure),
+    Replaced(Failure),
+}
+
 /// Write `input` to a new sibling temporary file and fsync it. `unix_mode` sets the temporary
 /// file's permissions on Unix (default: the process umask); Windows ignores it.
 pub(crate) fn stage(
@@ -349,11 +355,49 @@ impl Staged {
         &self.temp
     }
 
+    /// Publish a completed sibling without taking over a racing destination.
+    /// A failed directory sync leaves the published file available for proof.
+    pub(crate) fn publish_new_once(
+        mut self,
+        recheck: impl FnOnce(&Path, &Path) -> Result<(), String>,
+    ) -> Result<(), Failure> {
+        if !matches!(self.retry, Retry::Never)
+            || self.temp == self.target
+            || folder(&self.temp) != folder(&self.target)
+        {
+            return Err(Failure::Refused("invalid new-file staging pair".into()));
+        }
+        recheck(&self.temp, &self.target).map_err(Failure::Refused)?;
+        rename_new(&self.temp, &self.target).map_err(io_failure("leaf/create"))?;
+        self.published = true;
+        sync_parent(&self.target)
+    }
+
     /// Replace the target, then fsync its folder. `before_each` runs before every attempt and its
     /// refusal is never retried; normal staging retries only Windows access/sharing/lock violations for up to one second.
     /// A file opened by `stage_once` is attempted only once.
     pub(crate) fn commit(
+        self,
+        before_each: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), Failure> {
+        self.commit_with_status(before_each)
+            .map_err(|failure| match failure {
+                CommitFailure::NotReplaced(error) | CommitFailure::Replaced(error) => error,
+            })
+    }
+
+    pub(crate) fn commit_with_status(
         mut self,
+        before_each: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), CommitFailure> {
+        self.replace_checked(before_each)
+            .map_err(CommitFailure::NotReplaced)?;
+        self.published = true;
+        sync_parent(&self.target).map_err(CommitFailure::Replaced)
+    }
+
+    fn replace_checked(
+        &self,
         before_each: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), Failure> {
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -362,7 +406,7 @@ impl Staged {
             check_target(&self.target, self.retry)?;
             match step("leaf/replace").and_then(|()| replace(&self.temp, &self.target, self.retry))
             {
-                Ok(()) => break,
+                Ok(()) => return Ok(()),
                 Err(error)
                     if matches!(self.retry, Retry::Transient)
                         && transient(&error)
@@ -378,8 +422,6 @@ impl Staged {
                 }
             }
         }
-        self.published = true;
-        sync_parent(&self.target)
     }
 }
 
@@ -421,26 +463,97 @@ pub(crate) fn transient(error: &io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 303))
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_new(temp: &Path, target: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(temp.as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: Both checked sibling paths are NUL-free Unix byte strings with
+    // owned terminators that live through this call. No destination is replaced.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn rename_new(temp: &Path, target: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(temp.as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: Invokes SYS_renameat2 with NUL-free owned C paths that live
+    // through this call and RENAME_NOREPLACE so no destination is replaced.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+)))]
+fn rename_new(_temp: &Path, _target: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "exclusive file publication unavailable",
+    ))
+}
+
 #[cfg(windows)]
-fn replace(temp: &Path, target: &Path, retry: Retry) -> io::Result<()> {
+fn move_write_through(temp: &Path, target: &Path, replace_existing: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
     let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both vectors are NUL-terminated and live through the call.
-    if unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } != 0
-    {
-        return Ok(());
+    let mut flags = MOVEFILE_WRITE_THROUGH;
+    if replace_existing {
+        flags |= MOVEFILE_REPLACE_EXISTING;
     }
-    let error = io::Error::last_os_error();
+    // SAFETY: The same-directory paths are UTF-16 with owned terminating NULs.
+    // Both vectors live through the synchronous call. No cross-volume copy is allowed.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rename_new(temp: &Path, target: &Path) -> io::Result<()> {
+    move_write_through(temp, target, false)
+}
+
+#[cfg(windows)]
+fn replace(temp: &Path, target: &Path, retry: Retry) -> io::Result<()> {
+    let error = match move_write_through(temp, target, true) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
     if matches!(retry, Retry::Never) || error.raw_os_error() != Some(5) {
         return Err(error);
     }
@@ -466,6 +579,12 @@ pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
 /// The hard links of an open file.
 #[cfg(windows)]
 pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
+    file_links_and_size(file).map(|(links, _)| links)
+}
+
+/// Inspect the size and link count on the same checked handle.
+#[cfg(windows)]
+pub(crate) fn file_links_and_size(file: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -476,7 +595,8 @@ pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(u64::from(information.nNumberOfLinks))
+    let size = (u64::from(information.nFileSizeHigh) << 32) | u64::from(information.nFileSizeLow);
+    Ok((u64::from(information.nNumberOfLinks), size))
 }
 
 /// Volume and full file ID of the checked handle. ReFS uses all 128 bits.
@@ -1164,5 +1284,37 @@ mod tests {
         }
         assert_eq!(sweep_stale_temps(&linked_dir), 0);
         assert!(outside_stale.exists());
+    }
+
+    #[test]
+    fn publish_new_once_accepts_bare_relative_parent() {
+        let dir = PathBuf::from(format!("bare-parent-{}", std::process::id()));
+        let temp = Path::new("./.bare-target.her-tmp.1.1.1.tmp");
+        let target = Path::new("bare-target");
+        // Verify publish_new_once passes the parent check for bare relative target
+        // and "./<temp>" without touching the process working directory.
+        let mut rechecked = false;
+        let matching = Staged {
+            temp: temp.to_path_buf(),
+            target: target.to_path_buf(),
+            published: true,
+            retry: Retry::Never,
+        };
+        let result = matching.publish_new_once(|_, _| {
+            rechecked = true;
+            Err("stop-before-rename".into())
+        });
+        assert!(rechecked, "parent check rejected bare relative target");
+        assert!(matches!(result, Err(Failure::Refused(msg)) if msg == "stop-before-rename"));
+        let mismatched = Staged {
+            temp: dir.join(".bare-target.tmp"),
+            target: target.to_path_buf(),
+            published: true,
+            retry: Retry::Never,
+        };
+        assert!(matches!(
+            mismatched.publish_new_once(|_, _| Ok(())),
+            Err(Failure::Refused(msg)) if msg == "invalid new-file staging pair"
+        ));
     }
 }

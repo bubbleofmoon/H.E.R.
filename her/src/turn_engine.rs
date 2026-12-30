@@ -354,8 +354,23 @@ impl TurnControl {
         key: &str,
         expected_token: &str,
     ) -> Result<Option<String>, String> {
+        self.revoke_epoch_for_repair(context, key, expected_token, None)
+    }
+
+    pub(crate) fn revoke_epoch_for_repair(
+        &self,
+        context: &RuntimeContext,
+        key: &str,
+        expected_token: &str,
+        repair_turn_id: Option<&str>,
+    ) -> Result<Option<String>, String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let replacement = crate::social_state::revoke_if_current(context, key, expected_token)?;
+        let replacement = crate::social_state::revoke_if_current_for_repair(
+            context,
+            key,
+            expected_token,
+            repair_turn_id,
+        )?;
         if let Some(token) = &replacement {
             state.minted_token = Some(token.clone());
         }
@@ -1079,7 +1094,7 @@ impl TurnEngine {
             recorder.set_budget(active.turn_began, deadline, cap_ms, ceiling)?;
             if let Some((at, previous)) = active.dispatch_wake.take() {
                 active.claimed_wake = Some((at, previous.clone()));
-                let claim = serde_json::json!({ "at": at, "previous": previous });
+                let claim = serde_json::json!({ "version": 1, "at": at, "previous": previous });
                 active.recorder.as_ref().unwrap().wake_claim(&claim)?;
                 crate::social_state::consume_reserved2_deadline(
                     &self.context,
@@ -1396,6 +1411,21 @@ impl TurnEngine {
         {
             hook();
         }
+        let _access = crate::social_state::access_admission(&self.context, &active.key)
+            .map_err(LedgerAdmissionError::Deferred)?;
+        // Policy publication can precede token rotation and the ledger reset. Check
+        // the effective grant before recording a hold or initializing a conversation.
+        let deadline = active.chat_deadline.unwrap_or_else(|| {
+            std::time::Instant::now() + crate::conversation_state::SOCIAL_STATE_GATE_WAIT
+        });
+        let current = self.context.without_read_retries();
+        let raw = current.load_config_document_now(deadline, None)
+            .map_err(|_| LedgerAdmissionError::Deferred("会话检查未完成".into()))?;
+        let cfg = current.normalized_in_mode(&raw, Some(active.mode))
+            .map_err(|_| LedgerAdmissionError::Deferred("会话检查未完成".into()))?;
+        if !crate::social_state::participation_admitted(&cfg, active.mode, &active.key) {
+            return Err(LedgerAdmissionError::Cancelled("会话已不在服务范围内".into()));
+        }
         let expected_resets = active.admission.as_ref().map(|adm| adm.reset_count as usize);
         if let Some(blocking) = crate::turn_ledger::blocking_turn_for(&self.context, &active.key)? {
             use crate::turn_ledger::HeldPublication;
@@ -1669,7 +1699,7 @@ impl TurnEngine {
             .conversation(&probe.key)
             .and_then(|c| c.token().map(str::to_string));
         if current_mode != Mode::Mimic
-            || !crate::social_state::inbound_admitted(cfg, &probe.key)
+            || !crate::social_state::mimic_admitted(cfg, &probe.key)
             || !crate::config::social_v2_enabled(cfg)
             || doc.paused()
             || conv_token.as_deref() != Some(probe.turn_token.as_str())
@@ -1799,7 +1829,7 @@ impl TurnEngine {
                 eprintln!("[turn] expired timeout retirement failed: {error}");
                 if no_open_turn {
                     let epoch = crate::send_outbox::token_epoch(token);
-                    let claim = serde_json::json!({ "at": *at, "previous": previous });
+                    let claim = serde_json::json!({ "version": 1, "at": *at, "previous": previous });
                     let fallback = (|| -> Result<(), String> {
                         let rec = crate::turn_ledger::Recorder::begin_reserved2(
                             &self.context,
@@ -1842,10 +1872,15 @@ impl TurnEngine {
                 eprintln!("[turn] expired wake note failed: {error}");
             }
         }
-        if let Err(error) = active
-            .control
-            .revoke_epoch(&self.context, &active.key, &active.turn_token)
-        {
+        let repair_turn_id = (active.reason != "timeout")
+            .then(|| active.recorder.as_ref().map(|r| r.id.as_str()))
+            .flatten();
+        if let Err(error) = active.control.revoke_epoch_for_repair(
+            &self.context,
+            &active.key,
+            &active.turn_token,
+            repair_turn_id,
+        ) {
             eprintln!("[turn] expired wake revocation failed: {error}");
         }
         self.finish_turn(active, "cancelled", "turnTimeout");
@@ -1853,10 +1888,13 @@ impl TurnEngine {
     }
 
     fn revoke_admitted_turn(&self, active: &ActiveTurn) {
-        if let Err(error) = active
-            .control
-            .revoke_epoch(&self.context, &active.key, &active.turn_token)
-        {
+        let repair_turn_id = active.recorder.as_ref().map(|r| r.id.as_str());
+        if let Err(error) = active.control.revoke_epoch_for_repair(
+            &self.context,
+            &active.key,
+            &active.turn_token,
+            repair_turn_id,
+        ) {
             eprintln!("[turn] turn revocation failed: {error}");
         }
     }
@@ -1986,7 +2024,7 @@ impl TurnEngine {
         let guard = |stage| {
             let cfg = self.context.load_config().map_err(str::to_string)?;
             if probe.mode == Mode::Mimic {
-                if !crate::social_state::inbound_admitted(&cfg, key) {
+                if !crate::social_state::mimic_admitted(&cfg, key) {
                     return Err("conversation access changed".into());
                 }
                 if probe.reserved2_budget.is_some()
@@ -4674,6 +4712,22 @@ mod tests {
             assert!(crate::turn_ledger::held_events_of(&fix.context, key).unwrap().is_empty());
             blocking.end("completed", "done").unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn historical_repair_rechecks_after_preliminary_admission_before_mint() {
+        let (fix, _, _) = media_peers().await;
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+        let file = fix.root.join("data").join(crate::social_state::PENDING_REVOCATIONS);
+        engine.set_after_preliminary_admission_hook(Box::new(move || {
+            std::fs::write(file, json!({"pending":[{
+                "before":{"allow":{"groups":[42]}},"after":{},"mode":"chat"
+            }]}).to_string()).unwrap();
+        }));
+        let outcome = engine.run(media_request(&fix, &TurnControl::default_harness())).await;
+        assert!(outcome.is_deferred(), "{outcome:?}");
+        assert!(fix.turns().is_empty());
+        assert!(crate::social_state::token(&fix.context, "group:42").unwrap().is_none());
     }
 
     #[tokio::test]
@@ -7368,6 +7422,124 @@ mod tests {
             Some("persona failure line blocked by outbound policy"),
             "expected config/harness-api-key leak to be blocked: {report_disk:?}"
         );
+    }
+
+    #[test]
+    fn service_loss_ledger_rechecks_last_explicit_entry_and_retains_independent_grants() {
+        check_ledger_permission_change(Mode::ChatOnly, false);
+        check_ledger_permission_change(Mode::ClosedAgent, false);
+        check_ledger_permission_change(Mode::Mimic, false);
+    }
+
+    #[test]
+    fn service_loss_ledger_rechecks_chat_deny() {
+        check_ledger_permission_change(Mode::ChatOnly, true);
+    }
+
+    #[test]
+    fn service_loss_ledger_rechecks_mimic_deny() {
+        check_ledger_permission_change(Mode::Mimic, true);
+    }
+
+    fn check_ledger_permission_change(mode: Mode, deny: bool) {
+        let key = "private:91";
+        let mut config = json!({
+            "consoleToken":"synthetic-current-grant", "ownerQQ":92, "allowAllWhenEmpty":true,
+            "allow":{"privates":[91]}
+        });
+        if deny {
+            config["rollout"] = json!({"rustGroups":[key]});
+        }
+        let fix = EngineFixture::new("current-grant", mode.as_str(), config);
+        if mode == Mode::ClosedAgent {
+            std::fs::write(fix.root.join("data/closed-agent-owner.json"), br#"{"ownerQQ":91}"#).unwrap();
+        }
+        let cfg = fix.cfg();
+        assert!(crate::live_bridge::replay_admitted(mode, &cfg, key));
+        let engine = TurnEngine::new(&fix.context, &cfg, false).unwrap();
+        let payload = if mode == Mode::Mimic {
+            TurnPayload::Reserved2 {
+                harness_prompt: String::new(), self_identity: None, dispatch_token: None,
+                dispatch_deadline: None, dispatch_wake: None, retries_remaining: None,
+            }
+        } else {
+            TurnPayload::Chat {
+                prompt: crate::chat::Prompt::from("pending"), mode, media: vec![], ack: None, before_turn: None,
+            }
+        };
+        let mut active = ActiveTurn::new(key, "private", &cfg, &payload, TurnControl::default_harness());
+        active.admission = Some(crate::social_state::capture_admission(&fix.context, key).unwrap());
+        active.journal_bound = true;
+        let writer = fix.context.clone();
+        engine.set_after_preliminary_admission_hook(Box::new(move || {
+            let (setting, value) = if deny { ("deny.private", json!([91])) } else { ("allow.private", json!([])) };
+            crate::settings::apply(&writer, setting, &value, "administrator", "console").unwrap();
+        }));
+        let result = engine.begin_ledger_turn(
+            &mut active, "harness", mode == Mode::Mimic, vec![format!("{key}|message:1")], None,
+        );
+        let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+        let after = reopened.load_config().unwrap();
+        assert_eq!(cfg.pointer("/rollout/rustGroups"), after.pointer("/rollout/rustGroups"));
+        assert_eq!(crate::turn_ledger::reset_count(&reopened, key).unwrap(), 0);
+        assert!(!crate::social_state::inbound_admitted(&after, key));
+        let retained = !deny && mode != Mode::Mimic;
+        assert_eq!(crate::live_bridge::replay_admitted(mode, &after, key), retained);
+        if retained {
+            assert!(result.is_ok(), "independent {mode} permission was lost");
+        } else {
+            assert!(matches!(result, Err(LedgerAdmissionError::Cancelled(_))),
+                "withdrawn {mode} permission reached the ledger, deny={deny}");
+        }
+        assert_eq!(crate::social_state::token(&reopened, key).unwrap().is_some(), retained);
+        assert_eq!(crate::turn_ledger::read_turns(&reopened).unwrap().len(), usize::from(retained));
+    }
+
+    #[test]
+    fn service_loss_after_preliminary_admission_cannot_initialize_or_hold_a_turn() {
+        let key = "group:91";
+        for mode in [Mode::ChatOnly, Mode::Mimic] {
+            for blocked in [false, true] {
+                let fix = EngineFixture::new("service-admission", mode.as_str(), json!({
+                    "consoleToken":"synthetic-service-admission", "allow":{"groups":[91]},
+                    "rollout":{"rustGroups":[key]}
+                }));
+                let cfg = fix.cfg();
+                let engine = TurnEngine::new(&fix.context, &cfg, false).unwrap();
+                let payload = if mode == Mode::ChatOnly {
+                    TurnPayload::Chat {
+                        prompt: crate::chat::Prompt::from("pending"),
+                        mode, media: vec![], ack: None, before_turn: None,
+                    }
+                } else {
+                    TurnPayload::Reserved2 {
+                        harness_prompt: String::new(), self_identity: None, dispatch_token: None,
+                        dispatch_deadline: None, dispatch_wake: None, retries_remaining: None,
+                    }
+                };
+                let mut active = ActiveTurn::new(key, "mention", &cfg, &payload, TurnControl::default_harness());
+                active.admission = Some(crate::social_state::capture_admission(&fix.context, key).unwrap());
+                active.journal_bound = true;
+                if blocked {
+                    crate::turn_ledger::Recorder::begin(&fix.context, key, "harness", "mention", "earlier", &[], None).unwrap();
+                }
+                let context = fix.context.clone();
+                engine.set_after_preliminary_admission_hook(Box::new(move || {
+                    crate::settings::reset(&context, "rollout.rustGroups", "administrator").unwrap();
+                }));
+                let result = engine.begin_ledger_turn(
+                    &mut active, "harness", mode == Mode::Mimic, vec![format!("{key}|message:1")], None,
+                );
+                let reopened = RuntimeContext::from_root(&fix.root).unwrap();
+                assert_eq!(reopened.load_config().unwrap()["rollout"]["rustGroups"], json!([]));
+                assert_eq!(crate::turn_ledger::reset_count(&reopened, key).unwrap(), 0);
+                assert!(matches!(result, Err(LedgerAdmissionError::Cancelled(_))),
+                    "publication must fence {mode} before ledger mutation, blocked={blocked}");
+                assert!(crate::social_state::token(&reopened, key).unwrap().is_none());
+                assert_eq!(crate::turn_ledger::read_turns(&reopened).unwrap().len(), usize::from(blocked));
+                assert!(crate::turn_ledger::held_events_of(&reopened, key).unwrap().is_empty());
+            }
+        }
     }
 
     #[tokio::test]

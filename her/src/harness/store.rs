@@ -27,6 +27,26 @@ const TRY_READ_WAIT: Duration = Duration::from_millis(250);
 const STORAGE_ERROR: &str = "harness conversation storage is unavailable";
 const UNSUPPORTED_VERSION_ERROR: &str = "unsupported harness conversation database version";
 
+/// SQLite contention and Windows sidecar replacement have independent wait policies.
+struct ReadWait {
+    busy: Duration,
+    path: Duration,
+}
+
+impl ReadWait {
+    const ONCE: Self = Self {
+        busy: Duration::ZERO,
+        path: Duration::ZERO,
+    };
+
+    fn ordinary(busy: Duration) -> Self {
+        Self {
+            busy,
+            path: busy.max(TRY_READ_WAIT),
+        }
+    }
+}
+
 /// One completed turn's replayed facts, in order, and the event sequence of its last fact.
 #[derive(Clone, Debug)]
 pub(crate) struct Round {
@@ -127,7 +147,9 @@ pub(crate) fn seed_completed_briefing_on(conn: &mut Connection, record: &Value) 
     eprintln!("completed briefing SQL commit={:?}", commit.elapsed());
 }
 
-pub(crate) fn ensure_schema_in_tx(tx: &Transaction<'_>) -> Result<(), String> {
+/// Return the pre-upgrade version so import can distinguish a genuine
+/// older conversation store from a newly created database.
+pub(crate) fn ensure_schema_in_tx(tx: &Transaction<'_>) -> Result<i64, String> {
     let version: i64 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|_| STORAGE_ERROR)?;
@@ -280,7 +302,7 @@ pub(crate) fn ensure_schema_in_tx(tx: &Transaction<'_>) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS unfinished_by_conversation ON turns(conversation) WHERE state IN ('running','paused');
          CREATE INDEX IF NOT EXISTS completed_by_session ON turns(session_id) WHERE state='completed';",
     ).map_err(|_| STORAGE_ERROR)?;
-    Ok(())
+    Ok(version)
 }
 
 /// Write-capable connection to `data/conversations.db` (WAL, `synchronous=FULL`, `foreign_keys=ON`,
@@ -308,10 +330,26 @@ pub(crate) fn database_path(
 fn database_path_with_wait(
     context: &RuntimeContext,
     intent: PathIntent,
-    #[cfg_attr(not(windows), allow(unused_variables))] wait: Duration,
+    wait: Duration,
 ) -> Result<std::path::PathBuf, String> {
+    checked_database(context, intent, wait).map(|(path, _)| path)
+}
+
+/// Reuse the confinement checks to distinguish missing, zero-length and
+/// populated files without another filesystem read on each ledger write.
+fn checked_database(
+    context: &RuntimeContext,
+    intent: PathIntent,
+    #[cfg_attr(not(windows), allow(unused_variables))] wait: Duration,
+) -> Result<(std::path::PathBuf, Option<u64>), String> {
+    #[cfg(test)]
+    INSPECT_PATH_WAIT_OBSERVER.with(|cell| {
+        if let Some(observer) = cell.borrow_mut().as_mut() {
+            observer(wait);
+        }
+    });
     #[cfg(unix)]
-    let checked = |name: &str, _sidecar: bool| -> Result<std::path::PathBuf, String> {
+    let checked = |name: &str, _sidecar: bool| -> Result<_, String> {
         let path = context
             .resolve_path(RuntimeArea::Data, name, intent)
             .map_err(|_| STORAGE_ERROR)?;
@@ -319,13 +357,13 @@ fn database_path_with_wait(
         // SQLite byte-range locks. Inspect the directory entry instead.
         use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.nlink() == 1 => Ok(path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => Ok((path, Some(meta.len()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((path, None)),
             _ => Err(STORAGE_ERROR.into()),
         }
     };
     #[cfg(windows)]
-    let checked = |name: &str, sidecar: bool| -> Result<std::path::PathBuf, bool> {
+    let checked = |name: &str, sidecar: bool| -> Result<_, bool> {
         use crate::runtime::PathResolutionError::{Canonicalize, LeafMetadata};
         use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 
@@ -346,23 +384,18 @@ fn database_path_with_wait(
             })?;
         let file = match crate::guarded_file::open_no_follow_regular(&path, false) {
             Ok(Some(file)) => file,
-            Ok(None) => return Ok(path),
+            Ok(None) => return Ok((path, None)),
             Err(err) => return Err(crate::guarded_file::transient(&err)),
         };
-        match crate::guarded_file::file_link_count(&file) {
-            Ok(1) => Ok(path),
-            Ok(0) => Err(sidecar),
+        match crate::guarded_file::file_links_and_size(&file) {
+            Ok((1, size)) => Ok((path, Some(size))),
+            Ok((0, _)) => Err(sidecar),
             Err(err) => Err(crate::guarded_file::transient(&err)),
             Ok(_) => Err(false),
         }
     };
     #[cfg(windows)]
-    let deadline = std::time::Instant::now()
-        + if wait.is_zero() {
-            TRY_READ_WAIT
-        } else {
-            wait.min(Duration::from_millis(500))
-        };
+    let deadline = std::time::Instant::now() + wait.min(Duration::from_millis(500));
     for (name, sidecar) in [
         ("conversations.db-wal", true),
         ("conversations.db-shm", true),
@@ -384,14 +417,14 @@ fn database_path_with_wait(
             let path = loop {
                 match checked(name, sidecar) {
                     Ok(path) => break path,
-                    Err(true) => {
+                    Err(true) if !wait.is_zero() => {
                         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                         std::thread::sleep(remaining.min(Duration::from_millis(5)));
                         if std::time::Instant::now() >= deadline {
                             return Err(STORAGE_ERROR.into());
                         }
                     }
-                    Err(false) => return Err(STORAGE_ERROR.into()),
+                    Err(_) => return Err(STORAGE_ERROR.into()),
                 }
             };
             if name == DB {
@@ -402,16 +435,65 @@ fn database_path_with_wait(
     unreachable!("checked loop always returns on DB")
 }
 
+fn check_legacy_schema(conn: &Connection, version: i64) -> Result<(), String> {
+    // A version number alone cannot establish that a returned file is a
+    // pre-ledger conversation store. Validate the columns without reading rows.
+    for (table, query) in [
+        ("sessions", "SELECT id,conversation,generation FROM sessions"),
+        ("turns", "SELECT id,session_id,conversation,profile,state,begun_ms,ended_ms,result FROM turns"),
+        ("model_attempts", "SELECT id,turn_id,model,endpoint,state,begun_ms,ended_ms,response FROM model_attempts"),
+        ("events", "SELECT seq,session_id,turn_id,attempt_id,kind,payload,created_ms FROM events"),
+        ("tool_runs", "SELECT id,turn_id,attempt_id,call_id,name,arguments,state,begun_ms,ended_ms,result FROM tool_runs"),
+    ] {
+        if table == "tool_runs" && version == 1 {
+            continue;
+        }
+        if !conn.table_exists(Some("main"), table).map_err(|_| STORAGE_ERROR)? {
+            return Err(STORAGE_ERROR.into());
+        }
+        let _statement = conn.prepare(query).map_err(|_| STORAGE_ERROR)?;
+    }
+    Ok(())
+}
+
 fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Connection, String> {
-    let path = database_path_with_wait(context, PathIntent::WriteFile, wait)?;
-    let mut conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| STORAGE_ERROR)?;
-    enable_wal(&conn, wait)?;
+    // Existing zero-busy writers still tolerate transient sidecar removal;
+    // bound access/global writers use try_open_existing_ledger_writer instead.
+    let path_wait = if wait.is_zero() { TRY_READ_WAIT } else { wait };
+    let (path, size) = checked_database(context, PathIntent::WriteFile, path_wait)?;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    if size.unwrap_or_default() == 0 {
+        crate::turn_ledger::check_cold_ledger(context, 0).map_err(|_| STORAGE_ERROR)?;
+        if size.is_none() {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
+    }
+    let mut conn = Connection::open_with_flags(path, flags).map_err(|_| STORAGE_ERROR)?;
+    // Refusing an empty schema must not convert a DELETE-mode probe to
+    // WAL. Keep this inspection and WAL selection on one wait budget.
+    let started = std::time::Instant::now();
+    if size.is_some_and(|len| len > 0) {
+        conn.busy_timeout(wait).map_err(|_| STORAGE_ERROR)?;
+        let inspection = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+        let version: i64 = inspection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|_| STORAGE_ERROR)?;
+        if !(0..=SCHEMA_VERSION).contains(&version) {
+            return Err(UNSUPPORTED_VERSION_ERROR.into());
+        }
+        let migrated = version >= LEDGER_VERSION && ledger_migrated(&inspection)?;
+        if (1..LEDGER_VERSION).contains(&version) {
+            check_legacy_schema(&inspection, version)?;
+        }
+        inspection.commit().map_err(|_| STORAGE_ERROR)?;
+        if !migrated {
+            crate::turn_ledger::check_cold_ledger(context, version).map_err(|_| STORAGE_ERROR)?;
+        }
+    }
+    enable_wal(&conn, wait.saturating_sub(started.elapsed()))?;
+    conn.busy_timeout(wait).map_err(|_| STORAGE_ERROR)?;
+    #[cfg(test)]
+    observe_writer_timeout(&conn);
     #[cfg(test)]
     AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
         if let Some(run) = hook.take() {
@@ -423,10 +505,61 @@ fn open_write_with_wait(context: &RuntimeContext, wait: Duration) -> Result<Conn
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| STORAGE_ERROR)?;
-    ensure_schema_in_tx(&tx)?;
-    let _migrated = crate::turn_ledger::migrate_legacy_in_tx(context, &tx)?;
+    let version = ensure_schema_in_tx(&tx)?;
+    let _migrated = crate::turn_ledger::migrate_legacy_in_tx(context, &tx, version)?;
     tx.commit().map_err(|_| STORAGE_ERROR)?;
     crate::turn_ledger::retire_legacy_files(context);
+    Ok(conn)
+}
+
+#[cfg(test)]
+fn observe_writer_timeout(conn: &Connection) {
+    OBSERVED_WRITER_TIMEOUTS.with_borrow_mut(|observed| {
+        if let Some(timeouts) = observed {
+            timeouts.push(conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap_or(-1));
+        }
+    });
+}
+
+/// An existing decision can only be checked on a migrated ledger. Keep the
+/// selected handle throughout. A missing file or busy sidecar defers recovery.
+fn try_existing_ledger(context: &RuntimeContext, intent: PathIntent) -> Result<Connection, String> {
+    let path = database_path_with_wait(&context.without_read_retries(), intent, Duration::ZERO)?;
+    let flags = if matches!(intent, PathIntent::WriteFile) {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(|_| STORAGE_ERROR)?;
+    conn.busy_timeout(Duration::ZERO).map_err(|_| STORAGE_ERROR)?;
+    #[cfg(test)]
+    INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
+        if let Some(observer) = cell.borrow_mut().as_mut() {
+            observer(0);
+        }
+    });
+    let version: i64 = conn.query_one("PRAGMA user_version", [], |row| row.get(0)).map_err(|_| STORAGE_ERROR)?;
+    let mode: String = conn.query_one("PRAGMA journal_mode", [], |row| row.get(0)).map_err(|_| STORAGE_ERROR)?;
+    if !(LEDGER_VERSION..=SCHEMA_VERSION).contains(&version)
+        || !mode.eq_ignore_ascii_case("wal")
+        || !ledger_migrated(&conn)?
+    {
+        return Err(STORAGE_ERROR.into());
+    }
+    Ok(conn)
+}
+
+pub(crate) fn try_open_existing_ledger_reader(context: &RuntimeContext) -> Result<Connection, String> {
+    try_existing_ledger(context, PathIntent::ReadOptionalFile)
+}
+
+pub(crate) fn try_open_existing_ledger_writer(context: &RuntimeContext) -> Result<Connection, String> {
+    let conn = try_existing_ledger(context, PathIntent::WriteFile)?;
+    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+        .map_err(|_| STORAGE_ERROR)?;
+    #[cfg(test)]
+    observe_writer_timeout(&conn);
     Ok(conn)
 }
 
@@ -482,46 +615,72 @@ fn enable_wal_with(
 pub(crate) fn open_read_only_if_migrated(
     context: &RuntimeContext,
 ) -> Result<Option<Connection>, String> {
-    open_read_only_if_migrated_with_wait(context, BUSY_WAIT)
+    open_read_only_if_migrated_with_wait(context, ReadWait::ordinary(BUSY_WAIT), false)
 }
 
 pub(crate) fn try_open_read_only_if_migrated(
     context: &RuntimeContext,
 ) -> Result<Option<Connection>, String> {
-    open_read_only_if_migrated_with_wait(context, TRY_READ_WAIT)
+    open_read_only_if_migrated_with_wait(context, ReadWait::ordinary(TRY_READ_WAIT), false)
 }
 
 /// A revocation already owns the restore gate and can retain the work for retry.
 pub(crate) fn open_revocation_ledger(
     context: &RuntimeContext,
 ) -> Result<Option<Connection>, String> {
-    open_read_only_if_migrated_with_wait(context, Duration::ZERO)
+    open_read_only_if_migrated_with_wait(context, ReadWait::ordinary(Duration::ZERO), false)
+}
+
+/// Inspect the live file before a restore which keeps pending access
+/// policies. An existing pre-ledger database must still be recognizable.
+pub(crate) fn open_retained_ledger(
+    context: &RuntimeContext,
+    required: bool,
+) -> Result<Option<Connection>, String> {
+    open_read_only_if_migrated_with_wait(context, ReadWait::ordinary(Duration::ZERO), required)
+}
+
+/// Wake publication holds the social gate. Neither SQLite nor a transient
+/// Windows sidecar may hold that gate across a retry.
+pub(crate) fn open_wake_ledger_once(
+    context: &RuntimeContext,
+) -> Result<Option<Connection>, String> {
+    open_read_only_if_migrated_with_wait(context, ReadWait::ONCE, false)
 }
 
 fn open_read_only_if_migrated_with_wait(
     context: &RuntimeContext,
-    wait: Duration,
+    wait: ReadWait,
+    require_existing: bool,
 ) -> Result<Option<Connection>, String> {
     // Before migration the retained ledger is authoritative, including during restore
     // of a database without the Harness schema. Do not initialize it during inspection.
-    let Some((conn, version)) = Store::inspect_read_only(context, wait)? else {
+    let Some((conn, version)) = Store::inspect_read_only_with_deadline(context, wait, None)? else {
+        if require_existing {
+            return Err("existing access ledger required".into());
+        }
         return Ok(None);
     };
-    if version < LEDGER_VERSION {
-        return Ok(None);
-    }
-    let migrated: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_ledger_meta')
-             AND EXISTS(SELECT 1 FROM turn_ledger_meta WHERE key='legacy_migrated' AND value='1')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|_| STORAGE_ERROR.to_string())?;
-    if !migrated {
+    if version < LEDGER_VERSION || !ledger_migrated(&conn)? {
+        if require_existing {
+            if !(1..LEDGER_VERSION).contains(&version) {
+                return Err("existing access ledger required".into());
+            }
+            check_legacy_schema(&conn, version)?;
+        }
         return Ok(None);
     }
     Ok(Some(conn))
+}
+
+fn ledger_migrated(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_ledger_meta')
+         AND EXISTS(SELECT 1 FROM turn_ledger_meta WHERE key='legacy_migrated' AND value='1')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|_| STORAGE_ERROR.to_string())
 }
 
 #[cfg(test)]
@@ -531,6 +690,10 @@ std::thread_local! {
     static AFTER_EMPTY_VERSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static INSPECT_BUSY_TIMEOUT_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut(i64)>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static OBSERVED_WRITER_TIMEOUTS: std::cell::RefCell<Option<Vec<i64>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static INSPECT_PATH_WAIT_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut(Duration)>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -544,9 +707,15 @@ impl WakeHistory {
         deadline: Option<std::time::Instant>,
     ) -> Result<Self, String> {
         let wait = match deadline {
-            Some(end) => end.checked_duration_since(std::time::Instant::now())
-                .filter(|d| !d.is_zero()).ok_or("wake briefing read budget expired")?,
-            None => Duration::ZERO,
+            // A progress hook cannot interrupt SQLite's per-statement busy sleep.
+            Some(end) => ReadWait {
+                busy: Duration::ZERO,
+                path: end
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or("wake briefing read budget expired")?,
+            },
+            None => ReadWait::ordinary(Duration::ZERO),
         };
         let db = Store::inspect_read_only_with_deadline(context, wait, deadline)?;
         Ok(Self(db.filter(|(_, version)| *version > 0)))
@@ -634,18 +803,15 @@ impl Store {
     }
 
     fn inspect_read_only(context: &RuntimeContext, wait: Duration) -> Result<Option<(Connection, i64)>, String> {
-        Self::inspect_read_only_with_deadline(context, wait, None)
+        Self::inspect_read_only_with_deadline(context, ReadWait::ordinary(wait), None)
     }
 
     fn inspect_read_only_with_deadline(
         context: &RuntimeContext,
-        wait: Duration,
+        wait: ReadWait,
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<(Connection, i64)>, String> {
-        // A short SQLite busy timeout need not shorten Windows sidecar
-        // validation. A timed Wake must still use only its remaining budget.
-        let path_wait = if deadline.is_some() { wait } else { wait.max(TRY_READ_WAIT) };
-        let path = database_path_with_wait(context, PathIntent::ReadOptionalFile, path_wait)?;
+        let path = database_path_with_wait(context, PathIntent::ReadOptionalFile, wait.path)?;
         if !path.try_exists().map_err(|_| STORAGE_ERROR)? {
             return Ok(None);
         }
@@ -654,11 +820,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| STORAGE_ERROR.to_string())?;
-        // SQLite restarts busy_timeout on each statement, including later
-        // Checkpoint and anchor reads. The VM progress hook cannot interrupt
-        // that wait. Only ordinary readers may use the connection's wait policy.
-        let busy_wait = if deadline.is_some() { Duration::ZERO } else { wait };
-        conn.busy_timeout(busy_wait)
+        conn.busy_timeout(wait.busy)
             .map_err(|_| STORAGE_ERROR.to_string())?;
         #[cfg(test)]
         INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
@@ -721,7 +883,14 @@ impl Store {
         context: &RuntimeContext,
         wait: Duration,
     ) -> Result<Option<Connection>, String> {
-        let Some((conn, version)) = Self::inspect_read_only(context, wait)? else {
+        Self::open_read_only_with_wait(context, ReadWait::ordinary(wait))
+    }
+
+    fn open_read_only_with_wait(
+        context: &RuntimeContext,
+        wait: ReadWait,
+    ) -> Result<Option<Connection>, String> {
+        let Some((conn, version)) = Self::inspect_read_only_with_deadline(context, wait, None)? else {
             return Ok(None);
         };
         if version == 0 {
@@ -730,40 +899,83 @@ impl Store {
         Ok(Some(conn))
     }
 
+    /// A previously present file can still belong to the first writer.
+    /// Defer if it disappeared, is version zero or a lock hides its version.
+    /// Other errors keep the original presence requirement and permit
+    /// emergency revocation even when the existing ledger is damaged.
+    pub(crate) fn unfinished_for_access(context: &RuntimeContext) -> bool {
+        let Ok((path, size)) = checked_database(context, PathIntent::ReadOptionalFile, Duration::ZERO) else {
+            return false;
+        };
+        if size.is_none_or(|bytes| bytes == 0) {
+            return true;
+        }
+        let version = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ).and_then(|conn| {
+            conn.busy_timeout(Duration::ZERO)?;
+            conn.query_one("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+        });
+        match version {
+            Ok(version) => version == 0,
+            Err(error) => matches!(error.sqlite_error_code(), Some(
+                rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+                    | rusqlite::ErrorCode::FileLockingProtocolFailed
+            )),
+        }
+    }
+
     /// Resolve only the session belonging to each currently authorized token generation.
     /// Runs outside `locks/social-v2.lock`, so allow `BUSY_WAIT` for concurrent WAL recovery.
     pub(crate) fn live_sessions(
         context: &RuntimeContext,
         generations: std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
-        Self::read_sessions(context, generations, BUSY_WAIT)
+        Self::read_sessions(context, &generations, ReadWait::ordinary(BUSY_WAIT))
     }
 
-    /// Short-bounded sibling for callers holding `locks/social-v2.lock`. Uses `TRY_READ_WAIT`
-    /// to ride out transient WAL auto-checkpoint/unlink rather than queuing for `BUSY_WAIT`.
+    /// Stopped-runtime inspection tolerates a brief WAL checkpoint or sidecar unlink.
     pub(crate) fn try_live_sessions(
         context: &RuntimeContext,
         generations: std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
-        Self::read_sessions(context, generations, TRY_READ_WAIT)
+        Self::read_sessions(context, &generations, ReadWait::ordinary(TRY_READ_WAIT))
+    }
+
+    /// Publication holds the social gate. Release it before retrying any conflict.
+    pub(crate) fn live_sessions_once(
+        context: &RuntimeContext,
+        generations: std::collections::BTreeMap<String, String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Self::read_sessions(context, &generations, ReadWait::ONCE)
     }
 
     pub(crate) fn revocation_sessions(
         context: &RuntimeContext,
-        generations: std::collections::BTreeMap<String, String>,
+        generations: &std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
-        Self::read_sessions(context, generations, Duration::ZERO)
+        Self::read_sessions(context, generations, ReadWait::ordinary(Duration::ZERO))
     }
 
     fn read_sessions(
         context: &RuntimeContext,
-        generations: std::collections::BTreeMap<String, String>,
-        wait: Duration,
+        generations: &std::collections::BTreeMap<String, String>,
+        wait: ReadWait,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let Some(conn) = Self::open_read_only_with_wait(context, wait)? else {
+            return Ok(std::collections::BTreeMap::new());
+        };
+        Self::sessions_on(&conn, generations)
+    }
+
+    /// Resolve session identities on the caller's existing read snapshot.
+    pub(crate) fn sessions_on(
+        conn: &Connection,
+        generations: &std::collections::BTreeMap<String, String>,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
         let mut sessions = std::collections::BTreeMap::new();
-        let Some(conn) = Self::open_read_only(context, wait)? else {
-            return Ok(sessions);
-        };
         let mut query = conn
             .prepare("SELECT id FROM sessions WHERE conversation=?1 AND generation=?2")
             .map_err(|_| STORAGE_ERROR)?;
@@ -774,7 +986,7 @@ impl Store {
                 if id.is_empty() || rows.next().map_err(|_| STORAGE_ERROR)?.is_some() {
                     return Err(STORAGE_ERROR.into());
                 }
-                sessions.insert(key, id);
+                sessions.insert(key.clone(), id);
             }
         }
         Ok(sessions)
@@ -2093,6 +2305,46 @@ impl Store {
         confirm_recalled: Option<&[i64]>,
         memory_incarnation: Option<&str>,
     ) -> Result<(), String> {
+        self.finish_checked(
+            turn,
+            status,
+            assistant,
+            reason,
+            (confirm_recalled, memory_incarnation),
+            None,
+        )
+    }
+
+    /// The caller holds the exact turn owner. An attempt that never entered
+    /// this store only needs a fresh read after acquisition.
+    pub(super) fn settle_global_reset(
+        context: &RuntimeContext,
+        turn: &crate::turn_ledger::GlobalResetTurn<'_>,
+    ) -> Result<(), String> {
+        if !turn.has_store_row() {
+            let conn = try_open_existing_ledger_reader(context)?;
+            let tx = conn.unchecked_transaction().map_err(|_| STORAGE_ERROR)?;
+            if turn.needs_settlement(&tx)? {
+                return Err(STORAGE_ERROR.into());
+            }
+            return Ok(());
+        }
+        let store = Self {
+            context: context.clone(),
+            conn: Mutex::new(try_open_existing_ledger_writer(context)?),
+        };
+        store.finish_checked(&turn.id, &Status::Cancelled, None, None, (None, None), Some(turn))
+    }
+
+    fn finish_checked(
+        &self,
+        turn: &str,
+        status: &Status,
+        assistant: Option<&Event>,
+        reason: Option<&str>,
+        (confirm_recalled, memory_incarnation): (Option<&[i64]>, Option<&str>),
+        reset: Option<&crate::turn_ledger::GlobalResetTurn<'_>>,
+    ) -> Result<(), String> {
         let pause;
         let (state, result) = match status {
             Status::Running => return Err("cannot finish a running harness turn".into()),
@@ -2105,12 +2357,23 @@ impl Store {
                 ("paused", pause.as_str())
             }
         };
-        let known = record_credentials(&self.context)?;
+        // Global cancellation writes fixed labels, counters and existing local
+        // attempt IDs. Never open settings or social storage under its owner.
+        let known = if reset.is_some() {
+            Vec::new()
+        } else {
+            record_credentials(&self.context)?
+        };
         let result = safe_text(&known, result);
         let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| STORAGE_ERROR)?;
+        if let Some(claim) = reset {
+            if !claim.needs_settlement(&tx)? {
+                return Ok(());
+            }
+        }
         let (session, began): (String, i64) = tx
             .query_row(
                 "SELECT session_id,begun_ms FROM turns WHERE id=?1 AND state IN ('running','paused')",
@@ -3501,6 +3764,269 @@ mod tests {
     }
 
     #[test]
+    fn historical_repair_cold_creation_cannot_become_its_own_missing_ledger() {
+        use crate::{config_tx, social_state, turn_ledger};
+        let (root, _) = startup_fixture("her-access-cold-init-");
+        let key = "group:31";
+        std::fs::write(root.0.join("config/config.json"), json!({
+            "consoleToken":"fixture-console", "allow":{"groups":[31]},
+            "rollout":{"enabled":true,"rustGroups":[key]}
+        }).to_string()).unwrap();
+        std::fs::write(root.0.join("data/recovery-reported.json"), r#"["prior-notice"]"#).unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        assert!(social_state::inbound_admitted(&context.load_config().unwrap(), key));
+        assert!(!context.data_dir().join(DB).exists());
+        let other = context.clone();
+        let attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = attempted.clone();
+        AFTER_WAL_BEFORE_SCHEMA.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let db = Connection::open_with_flags(
+                    other.data_dir().join(DB),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                ).unwrap();
+                assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+                drop(db);
+                let edit = std::thread::spawn(move || config_tx::change_conversation_scope(&other, key, "remove"));
+                if let Err(error) = edit.join().unwrap() {
+                    assert!(matches!(error.http_status(), 500 | 503));
+                }
+                observed.store(true, std::sync::atomic::Ordering::Release);
+            }));
+        });
+        let startup = turn_ledger::ensure_migrated_if_legacy(&context);
+        assert!(attempted.load(std::sync::atomic::Ordering::Acquire));
+        let reopened = RuntimeContext::from_root(&root.0).unwrap();
+        assert!(Store::open(&reopened).is_ok(),
+            "the access intent permanently rejected the first writer's own version-zero ledger");
+        assert!(startup.is_ok());
+        if social_state::inbound_admitted(&reopened.load_config().unwrap(), key) {
+            config_tx::change_conversation_scope(&reopened, key, "remove").unwrap();
+        }
+        assert!(social_state::finish_pending_revocations(&reopened).unwrap().1.is_empty());
+        assert_eq!(turn_ledger::reset_count(&reopened, key).unwrap(), 1);
+        assert!(!social_state::inbound_admitted(&reopened.load_config().unwrap(), key));
+        let live = turn_ledger::snapshot_live(&reopened).unwrap();
+        assert!(live.reported.iter().any(|(event, _)| event == "prior-notice"));
+    }
+
+    #[test]
+    fn historical_repair_cold_access_manual_retry_does_not_publish_an_unfinished_store() {
+        let (root, context) = cold_access_fixture("manual-legacy");
+        let begun = json!({"k":"begun","turn":"original","key":"group:32","epoch":"old",
+            "backend":"harness","reason":"atMention","t":1,"inbound":[]});
+        let paused = json!({"k":"unknown","turn":"original","reason":"harness-interrupted","t":2});
+        std::fs::write(root.0.join("data/turn-ledger.jsonl"), format!("{begun}\n{paused}\n")).unwrap();
+        let other = context.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let edit = std::thread::spawn(move || {
+                    crate::config_tx::change_conversation_scope(&other, "group:31", "remove")
+                });
+                send.send(edit.join().unwrap()).unwrap();
+            }));
+        });
+        let result = crate::console::handle_turns_resolve(
+            &context, r#"{"turnId":"original","action":"retry","confirm":true}"#,
+        );
+        AFTER_WAL_BEFORE_SCHEMA.with(|hook| hook.borrow_mut().take());
+        let edit = receive.recv().unwrap();
+        assert!(result.is_ok(), "a concurrent access intent stranded the console's first ledger migration");
+        assert_eq!(edit.unwrap_err().http_status(), 503);
+        assert_eq!(crate::turn_ledger::read_turn(&context, "original").unwrap().unwrap().state,
+            crate::turn_ledger::State::Resolved);
+        retry_cold_access(&context);
+    }
+
+    fn cold_access_fixture(label: &str) -> (crate::runtime::tests::FixtureRoot, RuntimeContext) {
+        let (root, _) = startup_fixture(label);
+        std::fs::write(root.0.join("config/config.json"), json!({
+            "consoleToken":"fixture-console","allow":{"groups":[31,32]},
+            "rollout":{"enabled":true,"rustGroups":["group:31","group:32"]}
+        }).to_string()).unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        assert!(crate::social_state::inbound_admitted(&context.load_config().unwrap(), "group:31"));
+        assert!(!context.data_dir().join(DB).exists());
+        (root, context)
+    }
+
+    fn retry_cold_access(context: &RuntimeContext) {
+        assert!(crate::social_state::inbound_admitted(&context.load_config().unwrap(), "group:31"));
+        assert!(!context.data_dir().join(crate::social_state::PENDING_REVOCATIONS).exists());
+        crate::config_tx::change_conversation_scope(context, "group:31", "remove").unwrap();
+        assert_eq!(crate::turn_ledger::reset_count(context, "group:31").unwrap(), 1);
+    }
+
+    #[test]
+    fn historical_repair_cold_access_rechecks_a_missing_store_when_recording_a_reply() {
+        let (_root, context) = cold_access_fixture("reply-transition");
+        // Pause a real access edit at the social gate, after its initial
+        // pending repair and before it takes the policy snapshot.
+        let gate = crate::conversation_state::acquire(&context).unwrap();
+        let other = context.clone();
+        let (waiting, ready) = std::sync::mpsc::channel();
+        let editor = std::thread::spawn(move || {
+            crate::conversation_state::on_gate_contention(move || waiting.send(()).unwrap());
+            crate::config_tx::change_conversation_scope(&other, "group:31", "remove")
+        });
+        ready.recv_timeout(Duration::from_secs(6)).unwrap();
+        assert!(!context.data_dir().join(DB).exists());
+        let (send, receive) = std::sync::mpsc::channel();
+        AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                drop(gate);
+                send.send(editor.join().unwrap()).unwrap();
+            }));
+        });
+        let reply = crate::recorded_send::Recorded::begin(
+            &context, crate::turn_ledger::now_ms, crate::turn_ledger::now_ms(),
+            json!({"purpose":"reply","key":"group:32","messages":["fixture"],"delays":[]}),
+        );
+        AFTER_WAL_BEFORE_SCHEMA.with(|hook| hook.borrow_mut().take());
+        let edit = receive.recv().unwrap();
+        assert!(reply.is_ok(), "a newly visible database was mistaken for an earlier ledger during reply recording");
+        drop(reply);
+        assert_eq!(edit.unwrap_err().http_status(), 503);
+        retry_cold_access(&context);
+    }
+
+    #[test]
+    fn historical_repair_cold_access_retries_a_writer_failure_before_saving_a_new_policy() {
+        let (root, context) = cold_access_fixture("post-wal-busy");
+        let reports = root.0.join("data/recovery-reported.json");
+        std::fs::write(&reports, r#"["original-receipt"]"#).unwrap();
+        let path = context.data_dir().join(DB);
+        let path_at_wal = path.clone();
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let writer = holder.clone();
+        AFTER_WAL_BEFORE_SCHEMA.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let busy = Connection::open_with_flags(path_at_wal,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW).unwrap();
+                busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+                *writer.borrow_mut() = Some(busy);
+            }));
+        });
+        assert!(crate::turn_ledger::ensure_migrated_if_legacy(&context).is_err());
+        let busy = holder.borrow_mut().take().unwrap();
+        busy.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(busy.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(busy);
+        let result = crate::config_tx::change_conversation_scope(&context, "group:31", "remove");
+        assert!(crate::social_state::inbound_admitted(&context.load_config().unwrap(), "group:31"),
+            "a failed startup migration stranded its own placeholder under a new policy");
+        assert_eq!(result.unwrap_err().http_status(), 503);
+        assert!(path.is_file() && reports.is_file());
+        crate::turn_ledger::ensure_migrated_if_legacy(&context).unwrap();
+        let live = crate::turn_ledger::snapshot_live(&context).unwrap();
+        assert!(live.reported.iter().any(|(id, _)| id == "original-receipt"));
+        retry_cold_access(&context);
+    }
+
+    #[test]
+    fn historical_repair_cold_access_defers_while_an_exclusive_writer_hides_the_schema() {
+        let (_root, context) = cold_access_fixture("exclusive-first-writer");
+        let path = context.data_dir().join(DB);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE probe(value);
+            DROP TABLE probe; BEGIN EXCLUSIVE").unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let edit = crate::config_tx::change_conversation_scope(&context, "group:31", "remove");
+        db.execute_batch("ROLLBACK").unwrap();
+        drop(db);
+        assert!(Store::open(&context).is_ok(),
+            "a locked first-use database became its own required existing ledger");
+        assert_eq!(edit.unwrap_err().http_status(), 503);
+        retry_cold_access(&context);
+    }
+
+    #[test]
+    fn historical_repair_cold_access_preserves_emergency_rotation_for_a_damaged_store() {
+        use crate::social_state::{finish_pending_revocations, inbound_admitted, token, PENDING_REVOCATIONS};
+        let (root, context) = cold_access_fixture("damaged-prior-store");
+        let key = "group:31";
+        let prior = "fixture-prior-generation";
+        let data = context.data_dir();
+        std::fs::write(data.join("social-v2.json"), json!({
+            "conversations":{key:{"agentToken":prior}}
+        }).to_string()).unwrap();
+        seed_session(&context, key, "prior", prior);
+        let db = data.join(DB);
+        let saved = data.join("original.db");
+        std::fs::rename(&db, &saved).unwrap();
+        std::fs::write(&db, b"not a SQLite database").unwrap();
+        let error = crate::config_tx::change_conversation_scope(&context, key, "remove").unwrap_err();
+        assert_eq!(error.http_status(), 500);
+        assert!(error.message().contains(key));
+        assert!(!inbound_admitted(&context.load_config().unwrap(), key));
+        let rotated = token(&context, key).unwrap().unwrap();
+        assert_ne!(rotated, prior);
+        let marker = data.join(PENDING_REVOCATIONS);
+        let pending: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(pending["pending"][0]["pendingLedgerV1"]["originalEpochs"][key], crate::social_state::generation(prior));
+        std::fs::remove_file(db).unwrap();
+        std::fs::rename(saved, data.join(DB)).unwrap();
+        for _ in 0..2 {
+            let reopened = RuntimeContext::from_root(&root.0).unwrap();
+            assert!(finish_pending_revocations(&reopened).unwrap().1.is_empty());
+            assert_eq!(token(&reopened, key).unwrap().unwrap(), rotated);
+            assert_eq!(crate::turn_ledger::reset_count(&reopened, key).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn historical_repair_cold_access_rejects_invalid_legacy_input_before_creating_a_file() {
+        for name in ["turn-ledger.jsonl", "recovery-reported.json"] {
+            let (root, context) = cold_access_fixture("bad-legacy");
+            let path = root.0.join("data").join(name);
+            std::fs::write(&path, "not-json\n").unwrap();
+            assert!(crate::turn_ledger::ensure_migrated_if_legacy(&context).is_err());
+            assert!(!context.data_dir().join(DB).exists(), "bad legacy input created an empty store");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "not-json\n");
+        }
+    }
+
+    #[test]
+    fn historical_repair_cold_access_refuses_unverifiable_legacy_paths_until_a_migrated_source_exists() {
+        for name in ["turn-ledger.jsonl", "recovery-reported.json"] {
+            let (root, context) = cold_access_fixture("bad-legacy-path");
+            let path = root.0.join("data").join(name);
+            std::fs::create_dir(&path).unwrap();
+            assert!(crate::turn_ledger::ensure_migrated_if_legacy(&context).is_err(),
+                "an unverifiable source was treated as absent");
+            assert!(!context.data_dir().join(DB).exists());
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(context.data_dir().join("recovery-reported.json"), r#"["prior"]"#).unwrap();
+            crate::turn_ledger::ensure_migrated_if_legacy(&context).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            crate::turn_ledger::ensure_migrated_if_legacy(&context).unwrap();
+            assert!(path.is_dir());
+            assert_eq!(crate::turn_ledger::snapshot_live(&context).unwrap().reported.len(), 1);
+        }
+    }
+
+    #[test]
+    fn historical_repair_cold_access_refuses_a_malformed_paired_report_before_creation() {
+        let (_root, context) = cold_access_fixture("bad-legacy-report");
+        let ledger = context.data_dir().join("turn-ledger.jsonl");
+        let reports = context.data_dir().join("recovery-reported.json");
+        let entry = json!({"k":"begun","turn":"earlier","key":"group:32","epoch":"prior","t":1});
+        std::fs::write(&ledger, format!("{entry}\n")).unwrap();
+        std::fs::write(&reports, "[false]").unwrap();
+        assert!(crate::turn_ledger::ensure_migrated_if_legacy(&context).is_err(),
+            "invalid reports were retired with a valid turn ledger");
+        assert!(!context.data_dir().join(DB).exists());
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), format!("{entry}\n"));
+        assert_eq!(std::fs::read_to_string(&reports).unwrap(), "[false]");
+        std::fs::write(reports, r#"["original-receipt"]"#).unwrap();
+        crate::turn_ledger::ensure_migrated_if_legacy(&context).unwrap();
+        let live = crate::turn_ledger::snapshot_live(&context).unwrap();
+        assert_eq!(live.turns[0].id, "earlier");
+        assert_eq!(live.reported[0].0, "original-receipt");
+    }
+
+    #[test]
     fn cold_start_wal_switch_honors_the_writer_budget() {
         let (_root, context) = startup_fixture("her-cold-wal-");
         let path = database_path(&context, PathIntent::WriteFile).unwrap();
@@ -3749,6 +4275,103 @@ mod tests {
         assert_eq!(sessions.get("group:1").map(String::as_str), Some("sess-1"));
         assert_eq!(*observed.borrow(), vec![try_wait_ms, busy_wait_ms]);
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn wal_retry_a12_joint_one_attempt_storage_across_four_paths() {
+        struct ObserverReset;
+        impl Drop for ObserverReset {
+            fn drop(&mut self) {
+                INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| *cell.borrow_mut() = None);
+                INSPECT_PATH_WAIT_OBSERVER.with(|cell| *cell.borrow_mut() = None);
+                OBSERVED_WRITER_TIMEOUTS.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "her-a12-one-attempt-{}",
+            crate::turn_ledger::mint_id("")
+        ));
+        let fixture = runtime_fixture(
+            root,
+            &json!({"consoleToken": "fixture-console"}),
+            &json!({
+                "model": "http://127.0.0.1:2",
+                "onebot": "http://127.0.0.1:3",
+            }),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let token = "tok-a12-once";
+        let generation = crate::social_state::generation(token);
+        seed_session(&context, "group:1", "sess-a12", token);
+        let db_path = fixture.0.join("data").join(DB);
+        assert!(db_path.exists());
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_ctx = context.clone();
+        let holder = std::thread::spawn(move || {
+            let conn = open_write_connection(&lock_ctx).unwrap();
+            conn.execute_batch(
+                "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM sessions WHERE 0;",
+            )
+            .unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let busy_seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i64>::new()));
+        let path_seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Duration>::new()));
+        let busy_cb = busy_seen.clone();
+        let path_cb = path_seen.clone();
+        INSPECT_BUSY_TIMEOUT_OBSERVER.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |ms| busy_cb.borrow_mut().push(ms)));
+        });
+        INSPECT_PATH_WAIT_OBSERVER.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |wait| path_cb.borrow_mut().push(wait)));
+        });
+        OBSERVED_WRITER_TIMEOUTS.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+        let _reset = ObserverReset;
+
+        let gens = std::collections::BTreeMap::from([("group:1".to_string(), generation)]);
+        assert!(open_wake_ledger_once(&context).is_err());
+        assert!(Store::live_sessions_once(&context, gens).is_err());
+        assert!(crate::turn_ledger::access::inventory(&context, true).is_err());
+        assert!(try_open_existing_ledger_reader(&context).is_err());
+        assert!(try_open_existing_ledger_writer(&context).is_err());
+
+        assert!(
+            !busy_seen.borrow().is_empty() && busy_seen.borrow().iter().all(|&ms| ms == 0),
+            "expected all observed busy timeouts to be 0, got {:?}",
+            *busy_seen.borrow()
+        );
+        assert!(
+            !path_seen.borrow().is_empty() && path_seen.borrow().iter().all(Duration::is_zero),
+            "expected all observed path waits to be 0, got {:?}",
+            *path_seen.borrow()
+        );
+        OBSERVED_WRITER_TIMEOUTS.with(|cell| {
+            assert!(
+                cell.borrow().as_ref().is_some_and(Vec::is_empty),
+                "blocked writer must never succeed"
+            );
+        });
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(fixture.0.join("data").join(format!("{DB}{suffix}")));
+        }
+        assert!(!db_path.exists());
+        assert!(crate::turn_ledger::access::inventory(&context, true).is_err());
+        assert!(try_open_existing_ledger_writer(&context).is_err());
+        assert!(
+            !db_path.exists(),
+            "disappearance of a bound store must never recreate conversations.db"
+        );
     }
 
     #[test]

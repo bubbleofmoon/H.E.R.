@@ -1,4 +1,4 @@
-//! Conversation-bound Schedule tools. The caller keeps the configuration gate through dispatch.
+//! Conversation-bound Schedule tools. The caller releases the configuration gate before notifying.
 
 use crate::runtime::RuntimeContext;
 use crate::schedule::{
@@ -52,27 +52,30 @@ pub(super) fn definitions() -> [Value; 4] {
 
 pub(super) fn dispatch(
     context: &RuntimeContext,
+    selection: &crate::social_state::ModeStamp,
     cfg: &Value,
     conversation: &str,
     name: &str,
     args: &Value,
-) -> Value {
-    match run(context, cfg, conversation, name, args) {
-        Ok(payload) => super::tools::text(&payload.to_string(), false),
-        Err(StoreError::Unavailable(_)) => {
-            super::tools::error("暂时无法读取或保存提醒，请稍后再试")
-        }
-        Err(error) => super::tools::error(&error.message()),
+) -> (Value, Option<PendingApproval>) {
+    match run(context, selection, cfg, conversation, name, args) {
+        Ok((payload, pending)) => (super::tools::text(&payload.to_string(), false), pending),
+        Err(StoreError::Unavailable(_)) => (
+            super::tools::error("暂时无法读取或保存提醒，请稍后再试"),
+            None,
+        ),
+        Err(error) => (super::tools::error(&error.message()), None),
     }
 }
 
 fn run(
     context: &RuntimeContext,
+    selection: &crate::social_state::ModeStamp,
     cfg: &Value,
     conversation: &str,
     name: &str,
     args: &Value,
-) -> Result<Value, StoreError> {
+) -> Result<(Value, Option<PendingApproval>), StoreError> {
     let store = ScheduleStore::new(context);
     let now = crate::parity_clock::now_ms();
     let id = || {
@@ -94,9 +97,9 @@ fn run(
             let end = offset.saturating_add(PAGE_SIZE).min(items.len());
             let page = items.get(offset..end).unwrap_or_default();
             let next = (end < items.len()).then_some(end);
-            return Ok(json!({"items":page, "nextOffset":next}));
+            return Ok((json!({"items":page, "nextOffset":next}), None));
         }
-        CANCEL => store.cancel_her(conversation, id()?, now)?,
+        CANCEL => store.cancel_for(selection, id()?, now, Some(conversation))?,
         CREATE | CHANGE => {
             let fields = args
                 .as_object()
@@ -143,19 +146,21 @@ fn run(
                         },
                     }
                 };
-                let approval = store.request_group_approval(req, now)?;
-                notify_owner_group_approval(context, cfg, &approval);
-                return Ok(json!({
+                let approval = store.request_group_approval_in(selection, cfg, req, now)?;
+                let payload = json!({
                     "pending": true,
                     "requestId": approval.id,
                     "approval": approval
-                }));
+                });
+                return Ok((payload, Some(approval)));
             }
             if name == CREATE {
                 let at = at.ok_or_else(|| StoreError::Invalid("请提供提醒时间".into()))?;
                 let text = text.ok_or_else(|| StoreError::Invalid("请提供提醒内容".into()))?;
                 let repeat = repeat.unwrap_or(crate::schedule::Repeat::Once);
-                store.create(
+                store.create_in(
+                    selection,
+                    cfg,
                     NewItem {
                         creator: Creator::Her,
                         conversation: conversation.into(),
@@ -169,30 +174,30 @@ fn run(
                 )?
             } else {
                 let change = ItemChange { text, at, repeat, target_user_id, target_name };
-                store.change_her(conversation, id()?, change, now)?
+                store.update_item_for(selection, id()?, change, now, Some((conversation, cfg)))?
             }
         }
         _ => return Err(StoreError::Invalid("提醒操作无效".into())),
     };
-    Ok(json!({"item":item}))
+    Ok((json!({"item":item}), None))
 }
 
-fn notify_owner_group_approval(
+pub(super) fn notify_owner_group_approval(
     context: &RuntimeContext,
+    selection: &crate::social_state::ModeStamp,
     cfg: &Value,
     approval: &PendingApproval,
 ) {
+    let Ok(notice) = approval.notice(selection) else {
+        crate::safe_eprintln!("[schedule] reminder notice unavailable");
+        return;
+    };
     let summary = crate::schedule::format_pending_approval_summary(cfg, approval);
     let body = format!(
         "回复 /approve {} 或 /deny {}\n{summary}",
         approval.id, approval.id
     );
-    crate::admin_alert::send_owner_approval_notice(
-        context,
-        cfg,
-        &body,
-        &format!("group-reminder:{}", approval.id),
-    );
+    crate::admin_alert::send_owner_approval_notice(context, cfg, &body, notice);
 }
 
 fn parse_optional_target_user_id(

@@ -411,6 +411,8 @@ pub fn send_state(batches: &[Batch]) -> SendState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
+    /// The eligibility read was incomplete. Leave both durable records open.
+    Defer,
     /// Never executed and still valid: hand its events back.
     Resume(String),
     /// Never executed and no longer valid, or ended by a decision: close it.
@@ -481,28 +483,30 @@ fn decide_evidence(turn: &Turn, sends: &SendState, validity: Result<(), String>)
 }
 
 /// Require an admitted conversation, its current token epoch and any recorded session ID.
-fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), String> {
-    let admitted = if turn.reserved2 || turn.wake_claim.is_some() {
-        crate::social_state::inbound_admitted(cfg, &turn.key)
-    } else {
-        let mode = crate::social_state::mode_checked(context).map_err(String::from)?;
-        crate::chat::allowed_in_mode(cfg, mode, &turn.key)
-    };
-    if !admitted {
-        return Err("会话已不在允许范围内".to_string());
+fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), crate::social_state::SocialError> {
+    use crate::social_state::SocialError;
+    let (current, fresh) = crate::social_state::current_policy_now(context)?;
+    let wake = turn.reserved2 || turn.wake_claim.is_some();
+    // The pass may predate a settings change. Neither a withdrawn grant nor
+    // a switch between ordinary chat and Mimic can hand this input back.
+    if wake != (current.mode == crate::config::Mode::Mimic)
+        || !crate::social_state::participation_admitted(cfg, current.mode, &turn.key)
+        || !crate::social_state::participation_admitted(&fresh, current.mode, &turn.key)
+    {
+        return Err(SocialError::Forbidden("会话已不在允许范围内".into()));
     }
-    let token = crate::social_state::token(context, &turn.key)?
-        .ok_or("会话令牌已变化（重置、取消或被替代）")?;
+    let replaced = || SocialError::Conflict("会话令牌已变化（重置、取消或被替代）".into());
+    let token = crate::social_state::token(context, &turn.key)?.ok_or_else(replaced)?;
     let epoch = crate::social_state::generation(&token);
     if !turn.epochs.contains(&epoch) {
-        return Err("会话令牌已变化（重置、取消或被替代）".into());
+        return Err(replaced());
     }
     if !turn.session_id.is_empty() {
         let sessions = crate::harness::store::Store::live_sessions(
             context, std::collections::BTreeMap::from([(turn.key.clone(), epoch)]),
-        )?;
+        ).map_err(SocialError::Unavailable)?;
         if sessions.get(&turn.key) != Some(&turn.session_id) {
-            return Err("会话已变化（重置或替换）".into());
+            return Err(SocialError::Conflict("会话已变化（重置或替换）".into()));
         }
     }
     Ok(())
@@ -563,6 +567,7 @@ fn close_interrupted_harness(
 pub(crate) fn wake_claim_for_rearm<'a>(
     turns: &'a [Turn],
     key: &str,
+    epoch: &str,
     expected_confirmed_at: Option<&Value>,
     up_to_turn_id: Option<&str>,
 ) -> Option<&'a Value> {
@@ -571,6 +576,9 @@ pub(crate) fn wake_claim_for_rearm<'a>(
         .map_or(turns, |idx| &turns[..=idx]);
     let mut target_confirmed = expected_confirmed_at;
     for t in slice.iter().rev().filter(|t| t.key == key) {
+        if !t.epochs.iter().any(|candidate| candidate == epoch) {
+            break;
+        }
         let Some(claim) = t.wake_claim.as_ref() else {
             continue;
         };
@@ -623,20 +631,61 @@ fn rearm_reserved2_if_needed(
         && (turn.reserved2 || turn.wake_claim.is_some())
         && !is_expired_timeout_before_admission(turn)
     {
+        let Some(token) = crate::social_state::token(context, &turn.key)? else {
+            return Ok(());
+        };
+        let epoch = crate::social_state::generation(&token);
+        let is_observation_sleep = turn.outcome_reason == "observationSleep"
+            || matches!(
+                turn.finalization_claim(),
+                Some(("cancel-requested", "observationSleep"))
+            );
+        let (expected_repair_marker, allow_future_restore) = if !turn.epochs.contains(&epoch) {
+            let has_consumed_legacy_sleep = turn
+                .wake_claim
+                .as_ref()
+                .and_then(|claim| claim["previous"]["wakeConfig"]["sleepUntil"].as_str())
+                .and_then(crate::wake::parse_iso_ms)
+                .is_some_and(|at| at <= now());
+            let legacy_unsubmitted = turn.attempts.is_empty()
+                && matches!(turn.state, State::Begun | State::Abandoned)
+                && turn
+                    .wake_claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.get("version").is_none())
+                && has_consumed_legacy_sleep;
+            if legacy_unsubmitted {
+                (None, false)
+            } else {
+                (
+                    Some(crate::social_state::wake_repair_marker(&turn.id, &epoch)),
+                    !is_observation_sleep,
+                )
+            }
+        } else {
+            (None, !is_observation_sleep)
+        };
+        if turn_ledger::epoch_ended_since(context, &turn.id, &turn.key)? {
+            return Ok(());
+        }
         let claim = wake_claim_for_rearm(
             turns,
             &turn.key,
+            &epoch,
             turn.wake_claim.as_ref().map(|c| &c["previous"]["wakeConfig"]["confirmedAt"]),
             Some(&turn.id),
         )
         .or(turn.wake_claim.as_ref());
-        crate::social_state::rearm_interrupted_reserved2_wake(
+        crate::social_state::rearm_interrupted_reserved2_wake_checked(
             context,
             cfg,
             &turn.key,
             claim,
             Some(turn.begun_at),
             Some(live_cutoff.unwrap_or_else(now)),
+            Some(&token),
+            expected_repair_marker.as_deref(),
+            allow_future_restore,
         )?;
     }
     Ok(())
@@ -702,8 +751,13 @@ fn apply_at(
     if matches!(verdict, Verdict::Resume(_) | Verdict::Abandon(_) | Verdict::Complete(_) | Verdict::Fail(_) | Verdict::Cancel(_)) {
         if let Some(("cancel-requested", reason)) = turn.finalization_claim() {
             if !commit(
-                crate::social_state::rotate_if_epoch(context, &turn.key, &turn.epochs)
-                    .map_err(String::from),
+                crate::social_state::rotate_if_epoch_for_repair(
+                    context,
+                    &turn.key,
+                    &turn.epochs,
+                    &turn.id,
+                )
+                .map_err(String::from),
             ) {
                 return;
             }
@@ -718,6 +772,7 @@ fn apply_at(
         }
     }
     match &verdict {
+        Verdict::Defer => {}
         Verdict::Resume(why) => {
             if !commit(
                 close_interrupted_harness(
@@ -809,8 +864,17 @@ fn apply_at(
             }
             if turn.notes.iter().any(|note| note["verdict"] == "expired-before-admission")
                 && !commit(
-                    crate::social_state::rotate_if_epoch(context, &turn.key, &turn.epochs)
-                        .map_err(String::from),
+                    if is_expired_timeout_before_admission(turn) {
+                        crate::social_state::rotate_if_epoch(context, &turn.key, &turn.epochs)
+                    } else {
+                        crate::social_state::rotate_if_epoch_for_repair(
+                            context,
+                            &turn.key,
+                            &turn.epochs,
+                            &turn.id,
+                        )
+                    }
+                    .map_err(String::from),
                 )
             {
                 return;
@@ -853,6 +917,23 @@ impl Pass<'_> {
         send_state(&turn_ledger::batches_of_turn(turn, next_begin, outbox))
     }
 
+    /// Check participation only after the effect evidence and any prior
+    /// finalization claim have established that this input could be retried.
+    fn verify_replay(&self, turn: &Turn, verdict: Verdict) -> Verdict {
+        use crate::social_state::SocialError;
+        if !matches!(verdict, Verdict::Resume(_)) {
+            return verdict;
+        }
+        match validity(self.context, self.cfg, turn) {
+            Ok(()) => verdict,
+            Err(SocialError::Storage(_) | SocialError::Unavailable(_)) => Verdict::Defer,
+            Err(why) if turn.backend == "harness" => {
+                Verdict::Abandon(format!("Harness mimic wake interrupted and no longer valid: {why}"))
+            }
+            Err(why) => Verdict::Abandon(format!("未执行但已失效：{why}")),
+        }
+    }
+
     /// Reconcile an interrupted harness turn without DSH probing, failing closed on uncertain
     /// outbox sends or unsettled conversation-store tool calls.
     fn reconcile_harness(&self, turn: &Turn, sends: &SendState) -> Verdict {
@@ -879,12 +960,9 @@ impl Pass<'_> {
                 let decided = if turn.notes.iter().any(|note| note["verdict"] == "expired-before-admission") {
                     Verdict::Cancel("turnTimeout".into())
                 } else {
-                    match validity(self.context, self.cfg, turn) {
-                        Ok(()) => Verdict::Resume("Harness mimic wake interrupted before admission; resuming".into()),
-                        Err(why) => Verdict::Abandon(format!("Harness mimic wake interrupted and no longer valid: {why}")),
-                    }
+                    Verdict::Resume("Harness mimic wake interrupted before admission; resuming".into())
                 };
-                return preserve_finalization_claim(turn, decided);
+                return self.verify_replay(turn, preserve_finalization_claim(turn, decided));
             }
             Ok(None) => return pause("send-unresolved", "harness interrupted turn is missing from conversation storage", true),
             Err(detail) => return pause("send-unresolved", detail, true),
@@ -910,17 +988,14 @@ impl Pass<'_> {
             }
             crate::harness::Status::Running | crate::harness::Status::Failed(_) => {
                 if !has_tools && matches!(sends, SendState::None) {
-                    match validity(self.context, self.cfg, turn) {
-                        Ok(()) => Verdict::Resume("Harness mimic wake interrupted before tool calls or sends; resuming".into()),
-                        Err(why) => Verdict::Abandon(format!("Harness mimic wake interrupted and no longer valid: {why}")),
-                    }
+                    Verdict::Resume("Harness mimic wake interrupted before tool calls or sends; resuming".into())
                 } else {
                     Verdict::Fail("Harness mimic wake interrupted after tool or send effects; keeping confirmed sends without replay".into())
                 }
             }
             crate::harness::Status::Paused { .. } => unreachable!(),
         };
-        preserve_finalization_claim(turn, decided)
+        self.verify_replay(turn, preserve_finalization_claim(turn, decided))
     }
 
     #[cfg(test)]
@@ -932,7 +1007,12 @@ impl Pass<'_> {
         if !turn.notes.iter().any(|note| note["verdict"] == "cancel-requested") {
             return true;
         }
-        if let Err(error) = crate::social_state::rotate_if_epoch(self.context, &turn.key, &turn.epochs) {
+        if let Err(error) = crate::social_state::rotate_if_epoch_for_repair(
+            self.context,
+            &turn.key,
+            &turn.epochs,
+            &turn.id,
+        ) {
             println!("[recovery] ❌ 取消回合 {} 换令牌失败，稍后重试：{error}", turn.id);
             return false;
         }
@@ -940,8 +1020,7 @@ impl Pass<'_> {
     }
 
     fn reconcile_non_harness(&self, turn: &Turn, sends: &SendState) -> Verdict {
-        let check = validity(self.context, self.cfg, turn);
-        decide(turn, sends, check)
+        self.verify_replay(turn, decide(turn, sends, Ok(())))
     }
 
     async fn reconcile_at(
@@ -1020,7 +1099,13 @@ impl Pass<'_> {
             if !settled {
                 continue;
             }
-            match turn_ledger::requeue_held_if_unchanged(self.context, &key, &held) {
+            let requeued = {
+                let Ok(_access) = crate::social_state::access_admission(self.context, &key) else {
+                    continue;
+                };
+                turn_ledger::requeue_held_if_unchanged(self.context, &key, &held)
+            };
+            match requeued {
                 Ok(true) => {
                     hand_back(journal, &held);
                     println!("[recovery] {key} 不再被阻塞，{} 条暂缓的唤醒交回重处理", held.len());
@@ -1173,6 +1258,21 @@ fn startup_turns(turns: &[Turn], cutoff: i64) -> HashSet<String> {
         .collect()
 }
 
+fn initial_recovery(context: &RuntimeContext) -> (i64, Option<HashSet<String>>) {
+    let migration = turn_ledger::ensure_migrated_if_legacy(context);
+    // An unreadable ledger must not read as "nothing was open": the loop takes the startup set from the
+    // first successful read instead, still limited to turns begun before this process started.
+    let started_at = now();
+    let startup = match migration.and_then(|()| turn_ledger::read_turns(context)) {
+        Ok(turns) => Some(startup_turns(&turns, started_at)),
+        Err(error) => {
+            println!("[recovery] ❌ 回合账本迁移或读取失败，恢复暂停并重试：{error}");
+            None
+        }
+    };
+    (started_at, startup)
+}
+
 /// Start the recovery task once per process. Only a selected runtime has the ledger.
 pub fn spawn(context: RuntimeContext) {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -1180,19 +1280,7 @@ pub fn spawn(context: RuntimeContext) {
         return;
     }
     TURN_RECOVERY_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
-    if let Err(error) = turn_ledger::ensure_migrated_if_legacy(&context) {
-        println!("[recovery] ❌ 回合账本迁移失败，恢复暂停并重试：{error}");
-    }
-    // An unreadable ledger must not read as "nothing was open": the loop takes the startup set from the
-    // first successful read instead, still limited to turns begun before this process started.
-    let started_at = now();
-    let startup: Option<HashSet<String>> = match turn_ledger::read_turns(&context) {
-        Ok(turns) => Some(startup_turns(&turns, started_at)),
-        Err(error) => {
-            println!("[recovery] ❌ 回合账本无法读取，恢复暂停并重试：{error}");
-            None
-        }
-    };
+    let (started_at, startup) = initial_recovery(&context);
     if let Some(startup) = startup.as_ref().filter(|s| !s.is_empty()) {
         println!("[recovery] 启动时有 {} 个未完成回合，先向存储与发送账本核对", startup.len());
     }
@@ -1269,6 +1357,7 @@ pub(crate) fn rearm_startup_terminal_sleeps(
             keys_with_live_turn.insert(turn.key.as_str());
         }
     }
+    let mut outbox: Option<Result<Vec<Value>, String>> = None;
     let mut ok = true;
     for (key, turn) in latest_by_key {
         if done.contains(key) || keys_with_unsettled_startup.contains(key) {
@@ -1306,21 +1395,34 @@ pub(crate) fn rearm_startup_terminal_sleeps(
             done.insert(key.to_string());
             continue;
         }
-        let claim = wake_claim_for_rearm(
-            turns,
-            &turn.key,
-            turn.wake_claim.as_ref().map(|c| &c["previous"]["wakeConfig"]["confirmedAt"]),
-            Some(&turn.id),
-        )
-        .or(turn.wake_claim.as_ref());
-        match crate::social_state::rearm_interrupted_reserved2_wake(
-            context,
-            cfg,
-            &turn.key,
-            claim,
-            Some(turn.begun_at),
-            Some(cutoff),
-        ) {
+        let records = match outbox.get_or_insert_with(|| crate::send_outbox::read_records_waiting(context)) {
+            Ok(records) => records,
+            Err(error) => {
+                crate::safe_println!(
+                    "[recovery] startup terminal sleep rearm deferred for {} (outbox unreadable): {error}",
+                    turn.key
+                );
+                ok = false;
+                continue;
+            }
+        };
+        let next_begin = turns
+            .iter()
+            .filter(|t| t.key == turn.key && t.begun_at > turn.begun_at)
+            .map(|t| t.begun_at)
+            .min();
+        match send_state(&turn_ledger::batches_of_turn(turn, next_begin, records)) {
+            SendState::None | SendState::Settled => {}
+            SendState::Unresolved(detail) | SendState::Unreadable(detail) => {
+                crate::safe_println!(
+                    "[recovery] startup terminal sleep rearm deferred for {}: {detail}",
+                    turn.key
+                );
+                ok = false;
+                continue;
+            }
+        }
+        match rearm_reserved2_if_needed(context, cfg, turns, turn, Some(cutoff)) {
             Ok(()) => {
                 done.insert(key.to_string());
             }
@@ -1366,8 +1468,9 @@ pub(crate) fn recover_history_pass(context: &RuntimeContext) -> Result<(), Strin
     if crate::restore::recovery_pending(context) {
         return Ok(());
     }
-    crate::social_state::recover_global_reset(context)?;
+    crate::social_state::recover_global_reset_under_restore(context)?;
     crate::social_state::recover_history_clear(context)?;
+    crate::social_state::recover_reminders_under_restore(context);
     let _hint = crate::recorded_send::history_pending();
     let outbox = crate::recorded_send::off_worker(|| crate::send_outbox::read_records_waiting(context))?;
     if let Err(error) = crate::recorded_send::recover_history(context, &outbox) {
@@ -1426,7 +1529,7 @@ pub(crate) fn run_history_maintenance_step(
     if crate::restore::recovery_pending(context) {
         return;
     }
-    if let Err(error) = crate::social_state::recover_global_reset(context) {
+    if let Err(error) = crate::social_state::recover_global_reset_under_restore(context) {
         crate::safe_println!("[recovery] 全局重置的状态待核对：{error}");
         return;
     }
@@ -1434,6 +1537,7 @@ pub(crate) fn run_history_maintenance_step(
         crate::safe_println!("[recovery] 清除历史记录的状态待核对：{error}");
         return;
     }
+    crate::social_state::recover_reminders_under_restore(context);
     let pre_stamp = crate::send_outbox::file_stamp(context);
     let hint = crate::recorded_send::history_pending();
     let unconditional_due = !state.initialized
@@ -1517,6 +1621,14 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
     if crate::restore::recovery_pending(context) {
         return;
     }
+    // A failed migration leaves startup unset. Retry before any recovery
+    // writer, including notice claims. No interaction guard crosses await.
+    if state.startup.is_none() {
+        if let Err(error) = turn_ledger::ensure_migrated_if_legacy(context) {
+            crate::safe_println!("[recovery] 回合账本迁移待重试：{error}");
+            return;
+        }
+    }
     if let Err(error) = crate::social_state::recover_global_reset(context) {
         crate::safe_println!("[recovery] 全局重置的状态待核对：{error}");
         return;
@@ -1524,6 +1636,13 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
     if let Err(error) = crate::social_state::recover_history_clear(context) {
         crate::safe_println!("[recovery] 清除历史记录的状态待核对：{error}");
         return;
+    }
+    // Active recovery replaces the disconnected maintenance loop. Keep the
+    // shared lease local to this synchronous step, before any async work.
+    if let Ok(_lease) = crate::restore::writer_gate_shared_within(context, std::time::Instant::now()) {
+        if !crate::restore::recovery_pending(context) {
+            crate::social_state::recover_reminders_under_restore(context);
+        }
     }
     if let (Ok(cfg), Ok(journal), Ok(turns)) =
         (context.load_config(), Journal::open(context), turn_ledger::read_turns(context))
@@ -1631,6 +1750,54 @@ mod tests {
 
     fn begun() -> Value {
         json!({"k":"begun","turn":"t1","t":10,"key":"group:1","epoch":"e1","inbound":["group:1|message:7"],"reason":"atMention"})
+    }
+
+    #[tokio::test]
+    async fn mode_settlement_repairs_only_verified_resumption_on_each_recovery_path() {
+        use crate::schedule::{Creator, ItemStatus, NewItem, Repeat, ScheduleStore};
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("mode-resume-")),
+            &json!({"consoleToken":"fixture-token","allow":{"groups":[42]}}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let social = context.data_dir().join("social-v2.json");
+        std::fs::write(&social, br#"{"paused":false,"conversations":{}}"#).unwrap();
+        let store = ScheduleStore::new(&context);
+        let create = || store.create(NewItem {
+            creator: Creator::Owner, conversation: "group:42".into(), text: "fixture".into(),
+            at: now() + 120_000, repeat: Repeat::Once, target_user_id: None, target_name: None,
+        }, now()).unwrap();
+        let active = create();
+        let manual = create();
+        store.set_item_paused(&manual.id, true).unwrap();
+        let mut history = HistoryMaintenanceState::default();
+        let mut recovery = RecoveryState::default();
+        for path in ["startup", "disconnected", "live"] {
+            crate::social_state::set_mode(&context, "chatonly", None, None).unwrap();
+            assert!(store.item(&active.id).unwrap().unwrap().paused_by_mode);
+            let hold = context.open_locked_file(crate::runtime::RuntimeArea::Data, "locks/schedule.lock").unwrap();
+            let _ = crate::social_state::set_mode(&context, "mimic", None, None);
+            drop(hold);
+            let reopened = RuntimeContext::from_root(&root.0).unwrap();
+            assert_eq!(crate::social_state::mode_checked(&reopened).unwrap(), crate::config::Mode::Mimic);
+            let committed = std::fs::read(&social).unwrap();
+            for pause in [json!("invalid"), json!(true)] {
+                std::fs::write(&social, json!({"paused":pause,"conversations":{}}).to_string()).unwrap();
+                run_history_maintenance_step(&reopened, &mut history);
+                assert!(store.item(&active.id).unwrap().unwrap().paused_by_mode);
+            }
+            std::fs::write(&social, committed).unwrap();
+            for _ in 0..2 {
+                match path {
+                    "startup" => recover_history_pass(&reopened).unwrap(),
+                    "disconnected" => run_history_maintenance_step(&reopened, &mut history),
+                    _ => run_recovery_pass(&reopened, now(), &mut recovery).await,
+                }
+                assert_eq!(store.item(&manual.id).unwrap().unwrap().status, ItemStatus::Paused);
+                assert_eq!(store.item(&active.id).unwrap().unwrap().status, ItemStatus::Active, "{path}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1838,7 +2005,7 @@ mod tests {
         use crate::harness::store::verbatim::{clear_epoch, read::Reader};
         let root = crate::runtime::tests::runtime_fixture(
             std::env::temp_dir().join(crate::turn_ledger::mint_id("her-verbatim-cutover-")),
-            &json!({"consoleToken":"fixture-token"}),
+            &json!({"consoleToken":"fixture-token", "allow":{"groups":[41]}}),
             &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
         );
         let key = "group:41";
@@ -2157,7 +2324,6 @@ mod tests {
     }
 
     struct SubmittedHarnessFixture {
-        _root: crate::runtime::tests::FixtureRoot,
         context: RuntimeContext,
         cfg: Value,
         journal: Journal,
@@ -2165,6 +2331,8 @@ mod tests {
         turn_id: String,
         epoch: String,
         input: String,
+        // Drop both SQLite handles before the fixture removes the runtime on Windows.
+        _root: crate::runtime::tests::FixtureRoot,
     }
 
     fn setup_submitted_harness_turn(
@@ -2277,6 +2445,484 @@ mod tests {
         }
     }
 
+    fn single_reset_race(clear: bool) {
+        use crate::harness::{store::Store, Status};
+        use crate::social_state::{self, BEFORE_RESET_SETTLEMENT};
+
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                BEFORE_RESET_SETTLEMENT.set(None);
+            }
+        }
+
+        let fx = setup_submitted_harness_turn("single-reset-", "chatonly", false, None, false);
+        let key = "group:1";
+        let ctx = &fx.context;
+        let prior = social_state::live_sessions(ctx).unwrap().remove(key).unwrap();
+        let stale = social_state::capture_admission(ctx, key).unwrap();
+        assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Running)));
+        let other = Recorder::begin(ctx, "group:2", "harness", "chat", "other", &[], None).unwrap();
+
+        // Admit through the real ledger after publication, before the new handler takes ownership.
+        let fresh = std::rc::Rc::new(std::cell::Cell::new(None));
+        let admitted = fresh.clone();
+        let context = ctx.clone();
+        let _guard = ResetHook;
+        BEFORE_RESET_SETTLEMENT.set(Some(Box::new(move || {
+            let admission = social_state::capture_admission(&context, key).unwrap();
+            let token = social_state::ensure_or_rotate_admitted(&context, key, false, Some(&admission), None).unwrap();
+            let epoch = social_state::generation(&token);
+            let turn = Recorder::begin_with_admission(
+                &context, key, "harness", "chat", &epoch, &[], None, Some(admission.reset_count as usize),
+            ).unwrap();
+            admitted.set(Some((turn, epoch)));
+        })));
+        let result = if clear {
+            social_state::clear_history(ctx, key)
+        } else {
+            social_state::reset_conversation(ctx, key)
+        }.unwrap();
+        assert_eq!(result["archived"], prior);
+        let (new, epoch) = fresh.take().expect("reset settlement hook");
+        assert_ne!(epoch, fx.epoch);
+        assert_ne!(new.id, fx.turn_id);
+        assert_eq!(social_state::ensure_or_rotate_admitted(ctx, key, false, Some(&stale), None)
+            .unwrap_err().http_status(), 409);
+
+        drop(fx.journal);
+        drop(fx.store);
+        let reopened = RuntimeContext::from_root(&fx._root.0).unwrap();
+        let read = |id: &str| turn_ledger::read_turn(&reopened, id).unwrap().unwrap();
+        assert!(matches!(Store::open(&reopened).unwrap().status(&fx.turn_id).unwrap(), Some(Status::Cancelled)));
+        let old = read(&fx.turn_id);
+        assert_eq!(old.state, State::Cancelled);
+        assert_eq!(old.outcome_reason, "session-reset");
+        assert_eq!(read(&other.id).state, State::Begun);
+        let later = read(&new.id);
+        assert_eq!(later.state, State::Begun, "reset cancelled a newly admitted turn");
+        assert!(later.finalization_claim().is_none());
+        new.end("completed", "done").unwrap();
+        assert_eq!(read(&new.id).state, State::Completed);
+        assert_eq!(social_state::generation(&social_state::token(&reopened, key).unwrap().unwrap()), epoch);
+    }
+
+    #[test]
+    fn single_reset_preserves_later_turn() {
+        single_reset_race(false);
+    }
+
+    #[test]
+    fn single_clear_preserves_later_turn() {
+        single_reset_race(true);
+    }
+
+    #[test]
+    fn service_loss_replay_abandons_a_wake_after_switching_to_normal_chat() {
+        for legacy in [false, true] {
+            use crate::recorded_send::service_fixture;
+            let (root, context, key) = service_fixture::group(7142, crate::config::Mode::Mimic);
+            let epoch = crate::social_state::generation(service_fixture::TOKEN);
+            let recorder = if legacy {
+                let recorder = Recorder::begin(&context, &key, "harness", "timeout", &epoch, &[], None).unwrap();
+                recorder.wake_claim(&json!({"at":1, "previous":{"wakeConfig":{"confirmedAt":1}}})).unwrap();
+                recorder
+            } else {
+                Recorder::begin_reserved2(&context, &key, "harness", "atMention", &epoch, &[]).unwrap()
+            };
+            let cfg = context.load_config().unwrap();
+            let turn = turn_ledger::read_turn(&context, &recorder.id).unwrap().unwrap();
+            let pass = Pass { context: &context, cfg: &cfg };
+            assert!(matches!(pass.reconcile_harness(&turn, &SendState::None), Verdict::Resume(_)));
+            std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"chatonly"}"#).unwrap();
+            assert!(crate::social_state::token_ok(&context, &key, service_fixture::TOKEN).unwrap());
+            assert!(matches!(pass.reconcile_harness(&turn, &SendState::Unresolved("pending".into())),
+                Verdict::Pause { .. }), "unresolved delivery must still pause");
+            assert!(matches!(pass.reconcile_harness(&turn, &SendState::None), Verdict::Abandon(_)),
+                "a previous-mode wake resumed under normal chat, legacy claim={legacy}");
+        }
+    }
+
+    #[test]
+    fn service_loss_replay_abandons_a_historical_chat_after_switching_to_mimic() {
+        use crate::recorded_send::service_fixture;
+        let (root, context, key) = service_fixture::group(7143, crate::config::Mode::ChatOnly);
+        let epoch = crate::social_state::generation(service_fixture::TOKEN);
+        let recorder = Recorder::begin(&context, &key, "dsh", "chat", &epoch, &[], None).unwrap();
+        let turn = turn_ledger::read_turn(&context, &recorder.id).unwrap().unwrap();
+        let cfg = context.load_config().unwrap();
+        let pass = Pass { context: &context, cfg: &cfg };
+        assert!(matches!(pass.reconcile_non_harness(&turn, &SendState::None), Verdict::Resume(_)));
+        std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"mimic"}"#).unwrap();
+        assert!(crate::social_state::token_ok(&context, &key, service_fixture::TOKEN).unwrap());
+        assert!(crate::social_state::mimic_admitted(&cfg, &key));
+        assert!(matches!(pass.reconcile_non_harness(&turn, &SendState::None), Verdict::Abandon(_)),
+            "old chat work was replayed as a new wake");
+    }
+
+    #[test]
+    fn service_loss_replay_rechecks_recovery_against_a_later_permission_change() {
+        use crate::recorded_send::service_fixture;
+        let (root, context, key) = service_fixture::group(7144, crate::config::Mode::Mimic);
+        let epoch = crate::social_state::generation(service_fixture::TOKEN);
+        let recorder = Recorder::begin_reserved2(&context, &key, "harness", "atMention", &epoch, &[]).unwrap();
+        let cfg = context.load_config().unwrap();
+        let turn = turn_ledger::read_turn(&context, &recorder.id).unwrap().unwrap();
+        assert!(validity(&context, &cfg, &turn).is_ok());
+        crate::settings::apply(&context, "deny.groups", &json!([7144]), "administrator", "console").unwrap();
+        let reopened = RuntimeContext::from_root(&root.0).unwrap();
+        assert!(crate::social_state::token_ok(&reopened, &key, service_fixture::TOKEN).unwrap());
+        assert!(!crate::social_state::mimic_admitted(&reopened.load_config().unwrap(), &key));
+        assert!(validity(&reopened, &cfg, &turn).is_err(), "stale recovery policy re-granted a withdrawn turn");
+    }
+
+    #[tokio::test]
+    async fn service_loss_recovery_incomplete_policy_keeps_an_unsubmitted_mimic_turn_pending() {
+        check_interrupted_policy_read(crate::config::Mode::Mimic, 7146).await;
+    }
+
+    #[tokio::test]
+    async fn service_loss_recovery_incomplete_policy_keeps_an_unsubmitted_chat_turn_pending() {
+        check_interrupted_policy_read(crate::config::Mode::ChatOnly, 7147).await;
+    }
+
+    async fn check_interrupted_policy_read(mode: crate::config::Mode, id: u64) {
+        use crate::recorded_send::service_fixture;
+        let (_root, context, key) = service_fixture::group(id, mode);
+        crate::settings::apply(&context, "deny.groups", &json!([99]), "administrator", "console").unwrap();
+        let cfg = context.load_config().unwrap();
+        let journal = Journal::open(&context).unwrap();
+        let input = format!("{key}|message:{}", turn_ledger::mint_id("retry-"));
+        let batch = std::slice::from_ref(&input);
+        journal.record_received(&input, &key, "{}", 1).unwrap();
+        journal.mark_processing(batch, 2).unwrap();
+        journal.recover_interrupted(3).unwrap();
+        let epoch = crate::social_state::generation(service_fixture::TOKEN);
+        let recorder = if mode == crate::config::Mode::Mimic {
+            Recorder::begin_reserved2(&context, &key, "harness", "atMention", &epoch, batch)
+        } else {
+            Recorder::begin(&context, &key, "dsh", "chat", &epoch, batch, None)
+        }.unwrap();
+        let turns = turn_ledger::read_turns(&context).unwrap();
+        let pass = Pass { context: &context, cfg: &cfg };
+        let fault = std::rc::Rc::new(std::cell::Cell::new(false));
+        let failed = fault.clone();
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                if failed.replace(true) {
+                    Ok(())
+                } else {
+                    Err(rusqlite::Error::InvalidQuery)
+                }
+            }));
+        });
+        pass.reconcile(&journal, &turns[0], &turns, &Ok(vec![])).await;
+        crate::settings::OVERLAY_SNAPSHOT_SQL_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(fault.get());
+        let state = || turn_ledger::read_turn(&context, &recorder.id).unwrap().unwrap().state;
+        let stage = || journal.stage_of(&input).unwrap().unwrap();
+        assert_eq!((state(), stage()), (State::Begun, "interrupted".to_string()));
+        assert!(crate::social_state::token_ok(&context, &key, service_fixture::TOKEN).unwrap());
+        assert!(!resume_queue().lock().unwrap().iter().any(|row| row.event_key == input));
+        pass.reconcile(&journal, &turns[0], &turns, &Ok(vec![])).await;
+        assert_eq!((state(), stage()), (State::Resumed, "received".to_string()));
+        let mut queue = resume_queue().lock().unwrap();
+        assert_eq!(queue.iter().filter(|row| row.event_key == input).count(), 1);
+        queue.retain(|row| row.event_key != input);
+    }
+
+    #[test]
+    fn service_loss_repair_never_reschedules_an_old_cancellation_after_a_mode_roundtrip() {
+        check_cancelled_after_mode_change("cancelled", "turnTimeout");
+    }
+
+    #[test]
+    fn service_loss_repair_never_reschedules_an_old_observation_after_a_mode_roundtrip() {
+        check_cancelled_after_mode_change("completed", "observationSleep");
+    }
+
+    fn check_cancelled_after_mode_change(outcome: &str, reason: &str) {
+        let fx = pending_cancel_fixture(reason, now() - 60_000);
+        let recorder = Recorder::attach(&fx.context, &fx.turn_id, "group:1");
+        let status = if reason == "observationSleep" {
+            crate::harness::Status::ObservationSleep
+        } else {
+            crate::harness::Status::Cancelled
+        };
+        fx.store.finish(&fx.turn_id, &status, None).unwrap();
+        recorder.end_cancellation(outcome, reason).unwrap();
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
+        for mode in ["chatonly", "mimic"] {
+            crate::social_state::set_mode(&fx.context, mode, None, None).unwrap();
+        }
+        assert!(!turn_ledger::epoch_ended_since(&fx.context, &fx.turn_id, "group:1").unwrap());
+        let before = fx.context.read_social_state().unwrap();
+        assert!(rearm_startup_terminal_sleeps(
+            &fx.context, &fx.cfg, &turns, now(), &HashSet::new(), &mut HashSet::new(),
+        ));
+        assert_eq!(fx.context.read_social_state().unwrap(), before, "an old outcome started a new timer");
+    }
+
+    fn pending_cancel_fixture(reason: &str, deadline: i64) -> SubmittedHarnessFixture {
+        let claim = json!({"at":10,"previous":{
+            "wakeConfig":{"mode":"diving","confirmedAt":1,"infinite":false,
+                "sleepUntil":crate::sticker::iso_at(deadline), "triggers":{"atMention":true}},
+            "lastWakeReason":"atMention"
+        }});
+        let fx = setup_submitted_harness_turn("repair-cancel-", "mimic", true, Some(claim), true);
+        Recorder::attach(&fx.context, &fx.turn_id, "group:1")
+            .verified("cancel-requested", reason).unwrap();
+        fx
+    }
+
+    #[tokio::test]
+    async fn service_loss_repair_a_recovery_owned_rotation_only_repairs_observation_sleep() {
+        let fx = pending_cancel_fixture("observationSleep", now() + 600_000);
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
+        let pass = Pass { context: &fx.context, cfg: &fx.cfg };
+        // Recovery can die after revocation and before inspecting the outbox.
+        assert!(pass.revoke_cancel_requested(&turns[0]));
+        let state = fx.context.read_social_state().unwrap();
+        assert!(state["conversations"]["group:1"]["wakeConfig"]["sleepUntil"].is_null());
+        let reopened = RuntimeContext::from_root(fx.context.runtime_root()).unwrap();
+        let current = crate::social_state::token(&reopened, "group:1").unwrap().unwrap();
+        assert_ne!(crate::social_state::generation(&current), fx.epoch);
+        let pass = Pass { context: &reopened, cfg: &fx.cfg };
+        pass.reconcile(&fx.journal, &turns[0], &turns, &Ok(vec![])).await;
+        let end = turn_ledger::read_turn(&reopened, &fx.turn_id).unwrap().unwrap();
+        assert_eq!(end.state, State::Completed);
+        assert_eq!(end.outcome_reason, "observationSleep");
+        assert_eq!(end.epochs, turns[0].epochs);
+        assert!(validity(&reopened, &fx.cfg, &end).is_err());
+        assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
+        let state = reopened.read_social_state().unwrap();
+        let wake = &state["conversations"]["group:1"]["wakeConfig"];
+        assert_eq!(wake["sleepRangeMs"], json!([60_000, 60_000]));
+        assert!(wake["sleepUntil"].as_str().and_then(crate::wake::parse_iso_ms).is_some());
+        assert!(rearm_startup_terminal_sleeps(
+            &reopened, &fx.cfg, &[end], now(), &HashSet::new(), &mut HashSet::new(),
+        ));
+        assert_eq!(reopened.read_social_state().unwrap(), state);
+    }
+
+    #[tokio::test]
+    async fn service_loss_repair_unresolved_delivery_never_arms_a_pending_cancellation() {
+        let fx = pending_cancel_fixture("observationSleep", now() + 600_000);
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
+        let at = turns[0].begun_at;
+        let outbox = vec![
+            json!({"k":"intent","batch":"uncertain","key":"group:1","epoch":fx.epoch,"t":at,"messages":["fixture"]}),
+            json!({"k":"attempt","batch":"uncertain","idx":0,"t":at}),
+        ];
+        Pass { context: &fx.context, cfg: &fx.cfg }
+            .reconcile(&fx.journal, &turns[0], &turns, &Ok(outbox)).await;
+        let turn = turn_ledger::read_turn(&fx.context, &fx.turn_id).unwrap().unwrap();
+        assert_eq!(turn.state, State::Paused);
+        assert_eq!(turn.pause_reason, "send-unresolved");
+        assert!(fx.context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"].is_null());
+    }
+
+    fn interrupted_observation_after_rotation() -> SubmittedHarnessFixture {
+        let fx = pending_cancel_fixture("observationSleep", now() + 600_000);
+        let turn = turn_ledger::read_turn(&fx.context, &fx.turn_id).unwrap().unwrap();
+        assert!(Pass { context: &fx.context, cfg: &fx.cfg }.revoke_cancel_requested(&turn));
+        fx.store.finish(&fx.turn_id, &crate::harness::Status::ObservationSleep, None).unwrap();
+        Recorder::attach(&fx.context, &fx.turn_id, "group:1")
+            .end_cancellation("completed", "observationSleep").unwrap();
+        fx
+    }
+
+    #[test]
+    fn service_loss_repair_terminal_waits_for_outbox_evidence_before_arming() {
+        let fx = interrupted_observation_after_rotation();
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
+        let at = turns[0].begun_at;
+        for row in [
+            json!({"k":"intent","batch":"pending","key":"group:1","epoch":fx.epoch,"t":at,"messages":["fixture"]}),
+            json!({"k":"attempt","batch":"pending","idx":0,"t":at}),
+        ] {
+            crate::send_outbox::append_record(&fx.context, &row).unwrap();
+        }
+        let mut done = HashSet::new();
+        let before = fx.context.read_social_state().unwrap();
+        let repair = |done: &mut HashSet<String>| rearm_startup_terminal_sleeps(
+            &fx.context, &fx.cfg, &turns, now(), &HashSet::new(), done,
+        );
+        assert!(!repair(&mut done));
+        assert!(!done.contains("group:1"));
+        assert_eq!(fx.context.read_social_state().unwrap(), before);
+        crate::send_outbox::append_record(&fx.context, &json!({
+            "k":"cancelled", "batch":"pending", "idx":0, "t":at,
+        })).unwrap();
+        assert!(repair(&mut done));
+        assert!(done.contains("group:1"));
+        assert!(fx.context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"].is_string());
+    }
+
+    #[test]
+    fn service_loss_repair_is_private_and_an_identical_operator_plan_replaces_it() {
+        let fx = interrupted_observation_after_rotation();
+        let ctx = &fx.context;
+        let state = ctx.read_social_state().unwrap();
+        let conv = &state["conversations"]["group:1"];
+        let marker = conv["pendingWakeRepair"].as_str().expect("rotation must persist timer ownership");
+        assert!(!marker.is_empty() && !marker.contains("fixture-token-297"));
+        let turns = turn_ledger::read_turns(ctx).unwrap();
+        let (status, summary) = crate::console::admin_request(ctx, "GET", "/api/socialV2/state?key=group:1", None);
+        assert_eq!(status, 200);
+        for view in [summary, turns[0].to_json(), crate::model_view::strip_model_chat_data(conv, &fx.cfg),
+                     crate::model_view::compact_model_data(conv)] {
+            assert!(!view.to_string().contains("pendingWakeRepair"));
+            assert!(!view.to_string().contains(marker));
+        }
+        crate::conversation_state::ConversationState::for_runtime(ctx).update_existing("group:1", |conv| {
+            let same = conv.wake_config().unwrap().clone();
+            conv.set_wake_config(same);
+            Ok(())
+        }).unwrap();
+        let replaced = ctx.read_social_state().unwrap();
+        assert!(replaced["conversations"]["group:1"].get("pendingWakeRepair").is_none());
+        assert!(rearm_startup_terminal_sleeps(ctx, &fx.cfg, &turns, now(), &HashSet::new(), &mut HashSet::new()));
+        assert_eq!(ctx.read_social_state().unwrap(), replaced);
+    }
+
+    #[tokio::test]
+    async fn service_loss_repair_legacy_unsubmitted_timeout_preserves_consumed_timer_contract() {
+        check_unsubmitted_timeout_claim(None, Some(SleepClaim::Past), true).await;
+    }
+
+    #[tokio::test]
+    async fn service_loss_repair_versioned_or_malformed_claim_cannot_inherit_legacy_authority() {
+        for version in [json!(1), json!(17), json!("1"), Value::Null] {
+            check_unsubmitted_timeout_claim(Some(version), Some(SleepClaim::Past), false).await;
+        }
+        for bad_sleep in [
+            None,
+            Some(SleepClaim::Raw(Value::Null)),
+            Some(SleepClaim::Raw(json!("not-a-timestamp"))),
+            Some(SleepClaim::Raw(json!(12345))),
+            Some(SleepClaim::Future),
+        ] {
+            check_unsubmitted_timeout_claim(None, bad_sleep, false).await;
+        }
+    }
+
+    enum SleepClaim {
+        Past,
+        Future,
+        Raw(Value),
+    }
+
+    async fn check_unsubmitted_timeout_claim(
+        version: Option<Value>,
+        sleep_claim: Option<SleepClaim>,
+        legacy: bool,
+    ) {
+        use crate::recorded_send::service_fixture;
+        let (_root, context, key) = service_fixture::group(7148, crate::config::Mode::Mimic);
+        let cfg = context.load_config().unwrap();
+        let journal = Journal::open(&context).unwrap();
+        let epoch = crate::social_state::generation(service_fixture::TOKEN);
+        let recorder = Recorder::begin_reserved2(&context, &key, "harness", "timeout", &epoch, &[]).unwrap();
+        let at = now();
+        let mut wake_cfg = json!({
+            "mode":"diving", "confirmedAt":at-5000, "infinite":false,
+            "triggers":{"atMention":true}
+        });
+        if let Some(kind) = sleep_claim {
+            let value = match kind {
+                SleepClaim::Past => json!(crate::sticker::iso_at(at - 1000)),
+                SleepClaim::Future => json!(crate::sticker::iso_at(at + 60_000)),
+                SleepClaim::Raw(raw) => raw,
+            };
+            wake_cfg["sleepUntil"] = value;
+        }
+        let mut claim = json!({
+            "at": at,
+            "previous": {"lastWakeReason": "atMention", "wakeConfig": wake_cfg},
+        });
+        if let Some(version) = version {
+            claim["version"] = version;
+        }
+        recorder.wake_claim(&claim).unwrap();
+        crate::conversation_state::update_raw(&context, |doc| {
+            let wake = &mut doc["conversations"][&key]["wakeConfig"];
+            *wake = claim["previous"]["wakeConfig"].clone();
+            wake["lastWakeAt"] = json!(at);
+            wake["sleepUntil"] = Value::Null;
+            Ok(())
+        }).unwrap();
+        crate::social_state::ensure_or_rotate(&context, &key, true).unwrap();
+        let turns = turn_ledger::read_turns(&context).unwrap();
+        assert_eq!(turns[0].wake_claim.as_ref(), Some(&claim));
+        Pass { context: &context, cfg: &cfg }.reconcile(&journal, &turns[0], &turns, &Ok(vec![])).await;
+        let end = turn_ledger::read_turn(&context, &recorder.id).unwrap().unwrap();
+        assert_eq!(end.state, State::Abandoned);
+        let state = context.read_social_state().unwrap();
+        assert_eq!(state["conversations"][&key]["wakeConfig"]["sleepUntil"].is_string(), legacy);
+    }
+
+    #[test]
+    fn service_loss_generation_terminal_sleep_does_not_follow_a_mode_roundtrip() {
+        check_replaced_sleep(|ctx, _| {
+            for mode in ["chatonly", "mimic"] {
+                crate::social_state::set_mode(ctx, mode, None, None).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn service_loss_generation_terminal_sleep_does_not_follow_service_readmission() {
+        check_replaced_sleep(|ctx, key| {
+            for groups in [json!([]), json!([key])] {
+                let (status, reply) = crate::console::admin_request(ctx, "POST", "/api/settings/set", Some(&json!({
+                    "setting":"rollout.rustGroups", "value":groups, "confirm":true
+                })));
+                assert_eq!(status, 200, "{reply}");
+            }
+        });
+    }
+
+    fn check_replaced_sleep(replace: impl FnOnce(&RuntimeContext, &str)) {
+        use crate::recorded_send::service_fixture;
+        let (_root, context, key) = service_fixture::group(7145, crate::config::Mode::Mimic);
+        let cfg = context.load_config().unwrap();
+        let epoch = crate::social_state::generation(service_fixture::TOKEN);
+        let recorder = Recorder::begin_reserved2(&context, &key, "harness", "atMention", &epoch, &[]).unwrap();
+        let future = crate::sticker::iso_at(now() + 600_000);
+        recorder.wake_claim(&json!({
+            "at":10, "previous":{"wakeConfig":{"confirmedAt":1, "infinite":false, "sleepUntil":future}}
+        })).unwrap();
+        recorder.end("completed", "ok").unwrap();
+        crate::conversation_state::update_raw(&context, |doc| {
+            doc["conversations"][&key]["wakeConfig"] = json!({
+                "confirmedAt":1, "infinite":false, "lastWakeAt":10, "sleepUntil":null
+            });
+            Ok(())
+        }).unwrap();
+        let turns = turn_ledger::read_turns(&context).unwrap();
+        replace(&context, &key);
+        assert!(!crate::social_state::token_ok(&context, &key, service_fixture::TOKEN).unwrap());
+        assert!(crate::social_state::mimic_admitted(&context.load_config().unwrap(), &key));
+        let state = context.read_social_state().unwrap();
+        assert!(rearm_startup_terminal_sleeps(
+            &context, &cfg, &turns, now() + 1_000, &HashSet::new(), &mut HashSet::new(),
+        ));
+        assert_eq!(context.read_social_state().unwrap(), state, "restored a previous generation's deadline");
+        rearm_reserved2_if_needed(&context, &cfg, &turns, &turns[0], None).unwrap();
+        assert_eq!(context.read_social_state().unwrap(), state, "late reconciliation restored an old deadline");
+
+        // A later provisional wake has a valid token but no deadline of its own.
+        // Matching confirmedAt alone cannot carry the old plan into this generation.
+        let current = crate::social_state::token(&context, &key).unwrap().unwrap();
+        let generation = crate::social_state::generation(&current);
+        let next = Recorder::begin_reserved2(&context, &key, "harness", "atMention", &generation, &[]).unwrap();
+        next.wake_claim(&json!({"at":11,"previous":{"wakeConfig":{"confirmedAt":1,"sleepUntil":null}}})).unwrap();
+        next.end("failed", "dispatch-failed").unwrap();
+        let turns = turn_ledger::read_turns(&context).unwrap();
+        assert!(wake_claim_for_rearm(&turns, &key, &generation, Some(&json!(1)), None).is_none());
+    }
+
     #[test]
     fn recovery_requires_the_current_harness_session_and_social_epoch_even_when_history_disagrees() {
         let fx = setup_submitted_harness_turn("current-session", "chatonly", false, None, true);
@@ -2340,6 +2986,557 @@ mod tests {
             limits: crate::harness::Limits::from_config(&fx.cfg),
         };
         fx.store.admit(&request).map(|_| ())
+    }
+
+    // Both ends are inside one disposable runtime. Close the fixture handles
+    // first and keep any sidecars together with their database.
+    fn move_closed_fixture_db(context: &RuntimeContext, from: &str, to: &str) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = context.data_dir().join(format!("{from}{suffix}"));
+            if suffix.is_empty() || path.try_exists().unwrap() {
+                let target = context.data_dir().join(format!("{to}{suffix}"));
+                assert!(!target.try_exists().unwrap());
+                std::fs::rename(path, target).unwrap();
+            }
+        }
+    }
+
+    fn check_interrupted_global_reset_journal(replaced: bool) {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::inbound::{self, ResetCutoff};
+        use crate::social_state::{reset_all_v2, BEFORE_GLOBAL_RESET_SETTLE};
+
+        let fx = setup_submitted_harness_turn("global-journal-", "reserved2", true, None, true);
+        fx.journal.record_received("finished", "group:1", "{}", 4).unwrap();
+        fx.journal.mark_handled(&["finished".into()], 5).unwrap();
+        drop(fx.journal);
+        let cutoff = inbound::global_reset_cutoff(&fx.context).unwrap();
+        assert!(cutoff >= 2);
+        let ctx = fx.context.clone();
+        BEFORE_GLOBAL_RESET_SETTLE.set(Some(Box::new(move || {
+            move_closed_fixture_db(&ctx, "inbound.db", "original.db");
+            if replaced {
+                drop(Journal::open(&ctx).unwrap());
+            }
+        })));
+        let result = reset_all_v2(&fx.context);
+        let state = fx.context.read_social_state().unwrap();
+        let (seq, epoch) = turn_ledger::global_reset_snapshot(&fx.context).unwrap().latest.unwrap();
+        let boundary = ResetCutoff::Sequence(cutoff);
+        assert!(
+            result.is_err() && state[PENDING_GLOBAL_RESET]["wiped"] == true,
+            "global reset accepted a journal without the original receipts (replaced={replaced})"
+        );
+        assert_eq!(state[PENDING_GLOBAL_RESET]["boundaryV1"]["receiptCutoff"], cutoff);
+        assert!(inbound::verify_reset_receipt(&fx.context, &epoch, seq, boundary).is_err());
+        assert!(recover_history_pass(&fx.context).is_err());
+        assert_eq!(fx.context.read_social_state().unwrap(), state);
+        assert_eq!(fx.context.data_dir().join("inbound.db").try_exists().unwrap(), replaced);
+        if replaced {
+            move_closed_fixture_db(&fx.context, "inbound.db", "replacement.db");
+        }
+        move_closed_fixture_db(&fx.context, "original.db", "inbound.db");
+        let reopened = RuntimeContext::from_root(&fx._root.0).unwrap();
+        let journal = Journal::open(&reopened).unwrap();
+        assert_eq!(journal.stage_of(&fx.input).unwrap().as_deref(), Some("interrupted"));
+        // Retention can remove the last row without rewinding the sequence.
+        assert_eq!(journal.prune(inbound::FINISHED_RETAIN_MS + 6).unwrap().0, 1);
+        assert!(journal.stage_of("finished").unwrap().is_none());
+        recover_history_pass(&reopened).unwrap();
+        assert_eq!(journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
+        inbound::verify_reset_receipt(&reopened, &epoch, seq, boundary).unwrap();
+        assert!(reopened.read_social_state().unwrap().get(PENDING_GLOBAL_RESET).is_none());
+        assert_eq!(turn_ledger::read_resets(&reopened).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn global_reset_cannot_create_a_missing_journal_with_a_positive_cutoff() {
+        check_interrupted_global_reset_journal(false);
+    }
+
+    #[test]
+    fn global_reset_cannot_settle_an_empty_replacement_below_its_original_cutoff() {
+        check_interrupted_global_reset_journal(true);
+    }
+
+    #[test]
+    fn global_reset_rejects_a_different_journal_even_when_its_sequence_reaches_the_cutoff() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::inbound::{self, ResetCutoff};
+        use crate::social_state::{reset_all_v2, BEFORE_GLOBAL_RESET_SETTLE};
+
+        let mut accepted = Vec::new();
+        for extra in [0, 1] {
+            let fx = setup_submitted_harness_turn("global-foreign-", "reserved2", true, None, true);
+            drop(fx.journal);
+            let cutoff = inbound::global_reset_cutoff(&fx.context).unwrap();
+            assert!(cutoff > 0);
+            let ctx = fx.context.clone();
+            BEFORE_GLOBAL_RESET_SETTLE.set(Some(Box::new(move || {
+                move_closed_fixture_db(&ctx, "inbound.db", "original.db");
+                let other = Journal::open(&ctx).unwrap();
+                for n in 0..cutoff + extra {
+                    other.record_received(&format!("foreign-{n}"), "group:2", "{}", 1).unwrap();
+                }
+                assert_eq!(inbound::global_reset_cutoff(&ctx).unwrap(), cutoff + extra);
+            })));
+
+            let result = reset_all_v2(&fx.context);
+            let pending = fx.context.read_social_state().unwrap();
+            let (seq, epoch) = turn_ledger::global_reset_snapshot(&fx.context).unwrap().latest.unwrap();
+            let retry = recover_history_pass(&fx.context);
+            let other = Journal::open(&fx.context).unwrap();
+            let untouched = (0..cutoff + extra).all(|n| {
+                other.stage_of(&format!("foreign-{n}")).unwrap().as_deref() == Some("received")
+            });
+            drop(other);
+            let boundary = ResetCutoff::Sequence(cutoff);
+            if result.is_ok() || retry.is_ok() || !untouched
+                || pending[PENDING_GLOBAL_RESET]["wiped"] != true
+                || fx.context.read_social_state().unwrap() != pending
+                || inbound::verify_reset_receipt(&fx.context, &epoch, seq, boundary).is_ok()
+            {
+                accepted.push(cutoff + extra);
+                continue;
+            }
+            move_closed_fixture_db(&fx.context, "inbound.db", "replacement.db");
+            move_closed_fixture_db(&fx.context, "original.db", "inbound.db");
+            let reopened = RuntimeContext::from_root(&fx._root.0).unwrap();
+            let original = Journal::open(&reopened).unwrap();
+            assert_eq!(original.stage_of(&fx.input).unwrap().as_deref(), Some("interrupted"));
+            recover_history_pass(&reopened).unwrap();
+            assert_eq!(original.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
+            inbound::verify_reset_receipt(&reopened, &epoch, seq, boundary).unwrap();
+            assert!(reopened.read_social_state().unwrap().get(PENDING_GLOBAL_RESET).is_none());
+            assert_eq!(turn_ledger::read_resets(&reopened).unwrap().len(), 1);
+        }
+        assert!(accepted.is_empty(), "global reset trusted unrelated journal sequences: {accepted:?}");
+    }
+
+    #[test]
+    fn global_reset_rejects_a_tagged_journal_gaining_a_hard_link_before_settlement_or_commit() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::inbound::BEFORE_RESET_JOURNAL_COMMIT;
+        use crate::social_state::{reset_all_v2, BEFORE_GLOBAL_RESET_SETTLE};
+
+        let mut accepted = Vec::new();
+        for (phase, hook) in [
+            ("settlement", &BEFORE_GLOBAL_RESET_SETTLE),
+            ("commit", &BEFORE_RESET_JOURNAL_COMMIT),
+        ] {
+            let fx = setup_submitted_harness_turn("global-link-", "reserved2", true, None, true);
+            drop(fx.journal);
+            let data = fx.context.data_dir().to_owned();
+            hook.set(Some(Box::new(move || {
+                std::fs::hard_link(data.join("inbound.db"), data.join("alias.db")).unwrap();
+            })));
+            let outcome = reset_all_v2(&fx.context);
+            std::fs::remove_file(fx.context.data_dir().join("alias.db")).unwrap();
+            let pending = fx.context.read_social_state().unwrap();
+            let journal = Journal::open(&fx.context).unwrap();
+            if outcome.is_ok() || pending[PENDING_GLOBAL_RESET]["wiped"] != true
+                || journal.stage_of(&fx.input).unwrap().as_deref() != Some("interrupted")
+            {
+                accepted.push(phase);
+                continue;
+            }
+            recover_history_pass(&fx.context).unwrap();
+            assert_eq!(journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
+            assert!(fx.context.read_social_state().unwrap().get(PENDING_GLOBAL_RESET).is_none());
+        }
+        assert!(accepted.is_empty(), "global reset wrote through a hard link at {accepted:?}");
+    }
+
+    #[test]
+    fn global_reset_rejects_a_closed_copy_of_the_selected_journal_at_settlement_and_proof() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::social_state::{reset_all_v2, BEFORE_GLOBAL_RESET_SETTLE, BEFORE_HARNESS_SETTLE};
+
+        let mut accepted = Vec::new();
+        for (phase, hook, expected) in [
+            ("settlement", &BEFORE_GLOBAL_RESET_SETTLE, "interrupted"),
+            ("proof", &BEFORE_HARNESS_SETTLE, "handled"),
+        ] {
+            let fx = setup_submitted_harness_turn("global-copy-", "reserved2", true, None, true);
+            drop(fx.journal);
+            let ctx = fx.context.clone();
+            hook.set(Some(Box::new(move || {
+                move_closed_fixture_db(&ctx, "inbound.db", "original.db");
+                let original = ctx.data_dir().join("original.db");
+                let copy = ctx.data_dir().join("inbound.db");
+                std::fs::copy(&original, &copy).unwrap();
+                assert!(std::fs::read(original).unwrap() == std::fs::read(copy).unwrap());
+            })));
+            let outcome = reset_all_v2(&fx.context);
+            let pending = fx.context.read_social_state().unwrap();
+            let retry = recover_history_pass(&fx.context);
+            let copy = Journal::open(&fx.context).unwrap();
+            if outcome.is_ok() || retry.is_ok() || pending[PENDING_GLOBAL_RESET]["wiped"] != true
+                || copy.stage_of(&fx.input).unwrap().as_deref() != Some(expected)
+            {
+                accepted.push(phase);
+                continue;
+            }
+            drop(copy);
+            move_closed_fixture_db(&fx.context, "inbound.db", "copy.db");
+            move_closed_fixture_db(&fx.context, "original.db", "inbound.db");
+            let reopened = RuntimeContext::from_root(&fx._root.0).unwrap();
+            recover_history_pass(&reopened).unwrap();
+            let journal = Journal::open(&reopened).unwrap();
+            assert_eq!(journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
+            assert!(reopened.read_social_state().unwrap().get(PENDING_GLOBAL_RESET).is_none());
+            assert_eq!(turn_ledger::read_resets(&reopened).unwrap().len(), 1);
+        }
+        assert!(accepted.is_empty(), "global reset accepted a different journal file at {accepted:?}");
+    }
+
+    fn reset_with_held_ledger_writer(fx: &SubmittedHarnessFixture) -> (bool, Vec<i64>) {
+        use crate::harness::store::{open_write_connection, OBSERVED_WRITER_TIMEOUTS};
+        use crate::social_state::{reset_all_v2, BEFORE_GLOBAL_RESET_SETTLE, BEFORE_HARNESS_SETTLE};
+
+        let writer = std::rc::Rc::new(open_write_connection(&fx.context).unwrap());
+        let blocker = writer.clone();
+        BEFORE_GLOBAL_RESET_SETTLE.set(Some(Box::new(move || {
+            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        })));
+        // Measure only writers after candidate selection. Earlier ledger or
+        // journal contention is a different failure and must fail this fixture.
+        BEFORE_HARNESS_SETTLE.set(Some(Box::new(|| {
+            OBSERVED_WRITER_TIMEOUTS.set(Some(Vec::new()));
+        })));
+        let result = reset_all_v2(&fx.context);
+        assert!(!writer.is_autocommit());
+        writer.execute_batch("ROLLBACK").unwrap();
+        let waits = OBSERVED_WRITER_TIMEOUTS.take().expect("did not reach Harness settlement");
+        assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
+        (result.is_ok(), waits)
+    }
+
+    #[test]
+    fn global_reset_defers_a_live_handler_and_never_waits_for_a_busy_harness_writer() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::harness::Status;
+
+        let fx = setup_submitted_harness_turn("global-writer-", "reserved2", true, None, true);
+        let path = format!("locks/harness-turn-{}.lock", crate::send_outbox::token_epoch(&fx.turn_id));
+        let owner = fx.context.open_locked_file(crate::runtime::RuntimeArea::Data, &path).unwrap();
+        assert_eq!(reset_with_held_ledger_writer(&fx), (true, Vec::new()));
+        let state = fx.context.read_social_state().unwrap();
+        assert_eq!(state[PENDING_GLOBAL_RESET]["wiped"], true);
+        assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Running)));
+        drop(owner);
+
+        let (ok, waits) = reset_with_held_ledger_writer(&fx);
+        assert!(!ok);
+        assert_eq!(fx.context.read_social_state().unwrap(), state);
+        assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Running)));
+        recover_history_pass(&fx.context).unwrap();
+        assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Cancelled)));
+        assert!(fx.context.read_social_state().unwrap().get(PENDING_GLOBAL_RESET).is_none());
+        assert_eq!(waits, [0], "Harness settlement enabled a SQLite writer wait");
+    }
+
+    fn begin_unstored_harness_attempt(fx: &SubmittedHarnessFixture) -> Recorder {
+        let key = "group:1";
+        fx.store.finish(&fx.turn_id, &crate::harness::Status::Cancelled, None).unwrap();
+        Recorder::attach(&fx.context, &fx.turn_id, key).end("cancelled", "fixture").unwrap();
+        let turn = Recorder::begin_reserved2(&fx.context, key, "harness", "mention", &fx.epoch, &[]).unwrap();
+        turn.attempt(&format!("harness:{}", turn.id), "").unwrap();
+        assert!(fx.store.status(&turn.id).unwrap().is_none());
+        turn
+    }
+
+    #[test]
+    fn global_reset_needs_no_harness_writer_for_an_attempt_without_a_row() {
+        let fx = setup_submitted_harness_turn("global-absent-", "reserved2", true, None, true);
+        let turn = begin_unstored_harness_attempt(&fx);
+        let result = reset_with_held_ledger_writer(&fx);
+        assert!(fx.store.status(&turn.id).unwrap().is_none());
+        assert_eq!(result, (true, Vec::new()), "an absent Harness row required a writer");
+        assert!(fx.context.read_social_state().unwrap().get(crate::conversation_state::PENDING_GLOBAL_RESET).is_none());
+    }
+
+    #[test]
+    fn global_reset_cannot_recreate_the_harness_store_after_candidate_selection() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::harness::{store::Store, Status};
+        use crate::social_state::{reset_all_v2, BEFORE_HARNESS_SETTLE};
+
+        let fx = setup_submitted_harness_turn("global-store-", "reserved2", true, None, true);
+        drop(fx.store);
+        let ctx = fx.context.clone();
+        BEFORE_HARNESS_SETTLE.set(Some(Box::new(move || {
+            move_closed_fixture_db(&ctx, "conversations.db", "original.db");
+        })));
+        assert!(reset_all_v2(&fx.context).is_err());
+        assert!(BEFORE_HARNESS_SETTLE.take().is_none());
+        let state = fx.context.read_social_state().unwrap();
+        assert_eq!(state[PENDING_GLOBAL_RESET]["wiped"], true);
+        assert!(
+            !fx.context.data_dir().join("conversations.db").try_exists().unwrap(),
+            "global reset created a replacement Harness store during recovery"
+        );
+        move_closed_fixture_db(&fx.context, "original.db", "conversations.db");
+        let reopened = RuntimeContext::from_root(&fx._root.0).unwrap();
+        let store = Store::open(&reopened).unwrap();
+        assert!(matches!(store.status(&fx.turn_id).unwrap(), Some(Status::Running)));
+        recover_history_pass(&reopened).unwrap();
+        assert!(matches!(store.status(&fx.turn_id).unwrap(), Some(Status::Cancelled)));
+        assert!(reopened.read_social_state().unwrap().get(PENDING_GLOBAL_RESET).is_none());
+    }
+
+    #[test]
+    fn global_reset_requires_a_typed_epoch_history_and_the_recorded_session() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::harness::{store, Status};
+        use crate::social_state::reset_all_v2;
+
+        let fx = setup_submitted_harness_turn("global-identity-", "reserved2", true, None, true);
+        let db = store::open_write_connection(&fx.context).unwrap();
+        let set_identity = |epochs: Value, session: &str| {
+            db.execute(
+                "UPDATE turn_ledger_turns SET epochs=?1,session_id=?2 WHERE id=?3",
+                rusqlite::params![epochs.to_string(), session, fx.turn_id],
+            ).unwrap();
+        };
+        for (label, epochs, session) in [
+            ("different session", json!([fx.epoch]), "another-session"),
+            ("scalar", json!(fx.epoch), ""),
+            ("object", json!({"current":fx.epoch}), ""),
+            ("mixed array", json!([fx.epoch, 1]), ""),
+        ] {
+            set_identity(epochs, session);
+            assert!(
+                reset_all_v2(&fx.context).is_err(),
+                "global reset trusted an invalid Harness identity: {label}"
+            );
+            assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Running)));
+            assert_eq!(fx.context.read_social_state().unwrap()[PENDING_GLOBAL_RESET]["wiped"], true);
+        }
+        set_identity(json!([fx.epoch]), "");
+        recover_history_pass(&fx.context).unwrap();
+        assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Cancelled)));
+        assert_eq!(turn_ledger::read_resets(&fx.context).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn global_reset_rechecks_a_new_harness_row_before_taking_over_the_attempt() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::harness::Status;
+        use crate::social_state::{ensure_or_rotate, reset_all_v2, BEFORE_HARNESS_SETTLE};
+
+        let fx = std::rc::Rc::new(setup_submitted_harness_turn("global-appeared-", "reserved2", true, None, true));
+        let absent = begin_unstored_harness_attempt(&fx);
+        let writer = fx.clone();
+        let id = absent.id.clone();
+        BEFORE_HARNESS_SETTLE.set(Some(Box::new(move || {
+            let token = ensure_or_rotate(&writer.context, "group:1", false).unwrap();
+            assert_ne!(crate::social_state::generation(&token), writer.epoch);
+            admit_followup(&writer, &id).unwrap();
+        })));
+        let result = reset_all_v2(&fx.context);
+        assert!(
+            matches!(fx.store.status(&absent.id).unwrap(), Some(Status::Running)),
+            "global reset cancelled a newly stored row from a different generation"
+        );
+        assert!(result.is_err());
+        assert_eq!(fx.context.read_social_state().unwrap()[PENDING_GLOBAL_RESET]["wiped"], true);
+        fx.store.finish(&absent.id, &Status::Completed("done".into()), None).unwrap();
+        recover_history_pass(&fx.context).unwrap();
+        assert!(matches!(fx.store.status(&absent.id).unwrap(), Some(Status::Completed(_))));
+    }
+
+    #[test]
+    fn global_reset_rechecks_the_ledger_decision_before_harness_settlement() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::harness::{store, Status};
+        use crate::social_state::{reset_all_v2, BEFORE_HARNESS_SETTLE};
+
+        let fx = setup_submitted_harness_turn("global-decision-", "reserved2", true, None, true);
+        let db = std::rc::Rc::new(store::open_write_connection(&fx.context).unwrap());
+        let writer = db.clone();
+        let change = "UPDATE turn_ledger_meta SET value=?1 WHERE key='last_global_reset_epoch'";
+        BEFORE_HARNESS_SETTLE.set(Some(Box::new(move || {
+            assert_eq!(writer.execute(change, ["unrelated"]).unwrap(), 1);
+        })));
+        assert!(reset_all_v2(&fx.context).is_err());
+        assert!(
+            matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Running)),
+            "global reset changed the Harness row after the ledger decision changed"
+        );
+        let state = fx.context.read_social_state().unwrap();
+        assert_eq!(state[PENDING_GLOBAL_RESET]["wiped"], true);
+        db.execute(change, [state["resetEpoch"].as_str().unwrap()]).unwrap();
+        recover_history_pass(&fx.context).unwrap();
+        assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Cancelled)));
+    }
+
+    #[test]
+    fn global_reset_ignores_a_late_attempt_from_a_previous_fence_without_losing_usage() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::harness::{store, Event, Status};
+        use crate::social_state::{ensure_or_rotate, generation, reset_all_v2};
+
+        let fx = setup_submitted_harness_turn("global-late-", "reserved2", true, None, false);
+        let key = "group:1";
+        let answer = Event::Assistant {
+            text: "done".into(),
+            raw: json!({"captured_usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}),
+            message: genai::chat::ChatMessage::assistant("done"),
+        };
+        fx.store.finish(&fx.turn_id, &Status::Completed("done".into()), Some(&answer)).unwrap();
+        Recorder::attach(&fx.context, &fx.turn_id, key).end("completed", "done").unwrap();
+        let usage = store::attempt_usage_after(&fx.context, 0).unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].usage["state"], "reported");
+        assert_eq!(usage[0].usage["total"], 15);
+
+        let old = Recorder::begin_reserved2(&fx.context, key, "harness", "mention", &fx.epoch, &[]).unwrap();
+        reset_all_v2(&fx.context).unwrap();
+        let first = fx.context.read_social_state().unwrap();
+        assert!(first.get(PENDING_GLOBAL_RESET).is_none());
+
+        // A delayed attempt can arrive after cancellation, before the handler
+        // rechecks authority under its owner lock. It has no Harness row.
+        let claim = |turn: &Recorder| {
+            turn.attempt(&format!("harness:{}", turn.id), "").unwrap();
+            let path = format!("locks/harness-turn-{}.lock", crate::send_outbox::token_epoch(&turn.id));
+            fx.context.open_locked_file(crate::runtime::RuntimeArea::Data, &path).unwrap()
+        };
+        let old_owner = claim(&old);
+        let stale = turn_ledger::read_turn(&fx.context, &old.id).unwrap().unwrap();
+        assert_eq!(stale.state, State::Cancelled);
+        assert_eq!(stale.attempts.len(), 1);
+        assert!(fx.store.status(&old.id).unwrap().is_none());
+
+        let token = ensure_or_rotate(&fx.context, key, false).unwrap();
+        let current = Recorder::begin_reserved2(&fx.context, key, "harness", "mention", &generation(&token), &[]).unwrap();
+        let current_owner = claim(&current);
+        reset_all_v2(&fx.context).unwrap();
+        let second = fx.context.read_social_state().unwrap();
+        assert_ne!(second["resetEpoch"], first["resetEpoch"]);
+        assert_eq!(second[PENDING_GLOBAL_RESET]["wiped"], true);
+        drop(current_owner);
+
+        let reopened = RuntimeContext::from_root(&fx._root.0).unwrap();
+        recover_history_pass(&reopened).unwrap();
+        let after = store::attempt_usage_after(&reopened, 0).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].attempt_id, usage[0].attempt_id);
+        assert_eq!(after[0].usage, usage[0].usage);
+        assert_eq!(turn_ledger::read_resets(&reopened).unwrap().len(), 2);
+        let finished = reopened.read_social_state().unwrap();
+        assert_eq!(finished["resetEpoch"], second["resetEpoch"]);
+        assert!(
+            finished.get(PENDING_GLOBAL_RESET).is_none(),
+            "a prior reset's missing-row owner kept the next reset pending"
+        );
+        drop(old_owner);
+    }
+
+    #[test]
+    fn global_reset_leaves_a_live_owner_to_record_its_late_result_before_recovery() {
+        use crate::conversation_state::PENDING_GLOBAL_RESET;
+        use crate::harness::Status;
+        use crate::social_state::{capture_admission, ensure_or_rotate, reset_all_v2, token};
+
+        let fx = setup_submitted_harness_turn("global-live-", "reserved2", true, None, true);
+        let key = "group:1";
+        let path = format!("locks/harness-turn-{}.lock", crate::send_outbox::token_epoch(&fx.turn_id));
+        let owner = fx.context.open_locked_file(crate::runtime::RuntimeArea::Data, &path).unwrap();
+        record_settled_tool(&fx.store, &fx.turn_id, "qq_send_message", "uncertain");
+        reset_all_v2(&fx.context).unwrap();
+        recover_history_pass(&fx.context).unwrap();
+        assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Running)));
+        assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
+        let fresh = ensure_or_rotate(&fx.context, key, false).unwrap();
+        let admission = capture_admission(&fx.context, key).unwrap();
+        fx.journal.record_received_with_admission_sync(
+            "later", key, "{}", 1, Some(&admission),
+        ).unwrap();
+
+        // The owner can still publish its terminal status for the earlier effect.
+        fx.store.finish(&fx.turn_id, &Status::Paused {
+            reason: "send-unresolved".into(),
+            detail: "late result".into(),
+        }, None).unwrap();
+        drop(owner);
+        let reopened = RuntimeContext::from_root(&fx._root.0).unwrap();
+        recover_history_pass(&reopened).unwrap();
+        recover_history_pass(&reopened).unwrap();
+        assert!(fx.store.has_unsettled_tools(&fx.turn_id).unwrap());
+        assert_eq!(token(&reopened, key).unwrap(), Some(fresh));
+        assert_eq!(fx.journal.stage_of("later").unwrap().as_deref(), Some("received"));
+        assert_eq!(turn_ledger::read_resets(&reopened).unwrap().len(), 1);
+        assert!(reopened.read_social_state().unwrap().get(PENDING_GLOBAL_RESET).is_none());
+        assert!(
+            matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Cancelled)),
+            "global reset forgot the live owner's late pause"
+        );
+        admit_followup(&fx, "after-global-reset").unwrap();
+    }
+
+    #[test]
+    fn global_reset_releases_orphaned_harness_turns_without_replaying_uncertain_effects() {
+        use crate::harness::{store, Status};
+        use crate::social_state::{ensure_or_rotate, generation, reset_all_v2};
+
+        let key = "group:1";
+        let mut blocked = Vec::new();
+        for state in ["running", "paused"] {
+            let mut fx = setup_submitted_harness_turn("global-reset-", "reserved2", true, None, true);
+            record_settled_tool(&fx.store, &fx.turn_id, "qq_send_message", "uncertain");
+            assert!(fx.store.has_unsettled_tools(&fx.turn_id).unwrap());
+            let before = store::attempt_usage_after(&fx.context, 0).unwrap();
+            assert_eq!(before.len(), 1);
+            if state == "paused" {
+                let pause = Status::Paused {
+                    reason: "send-unresolved".into(),
+                    detail: "awaiting confirmation".into(),
+                };
+                fx.store.finish(&fx.turn_id, &pause, None).unwrap();
+                Recorder::attach(&fx.context, &fx.turn_id, key)
+                    .unknown("send-unresolved", "awaiting confirmation")
+                    .unwrap();
+                turn_ledger::LOSE_RESET_ACK.set(true);
+                reset_all_v2(&fx.context).unwrap_err();
+                assert!(!turn_ledger::LOSE_RESET_ACK.get());
+            } else {
+                reset_all_v2(&fx.context).unwrap();
+            }
+            drop(fx.store);
+            drop(fx.journal);
+            fx.context = RuntimeContext::from_root(&fx._root.0).unwrap();
+            recover_history_pass(&fx.context).unwrap();
+            recover_history_pass(&fx.context).unwrap();
+            fx.store = store::Store::open(&fx.context).unwrap();
+            fx.journal = Journal::open(&fx.context).unwrap();
+            let old = turn_ledger::read_turn(&fx.context, &fx.turn_id).unwrap().unwrap();
+            assert_eq!(old.state, State::Cancelled);
+            assert_eq!(old.notification_intent, state == "paused");
+            assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
+            assert!(fx.store.has_unsettled_tools(&fx.turn_id).unwrap());
+            let after = store::attempt_usage_after(&fx.context, 0).unwrap();
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].attempt_id, before[0].attempt_id);
+            assert_eq!(after[0].usage, before[0].usage);
+
+            let fresh = ensure_or_rotate(&fx.context, key, false).unwrap();
+            assert_ne!(generation(&fresh), fx.epoch);
+            let next = Recorder::begin_reserved2(
+                &fx.context, key, "harness", "mention", &generation(&fresh), &[],
+            ).unwrap();
+            if let Err(error) = admit_followup(&fx, &next.id) {
+                assert_eq!(error, "harness conversation has an unfinished turn");
+                blocked.push(state);
+                continue;
+            }
+            assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(Status::Cancelled)));
+            recover_history_pass(&fx.context).unwrap();
+            assert!(matches!(fx.store.status(&next.id).unwrap(), Some(Status::Running)));
+            assert!(turn_ledger::read_turn(&fx.context, &next.id).unwrap().unwrap().state.is_open());
+        }
+        assert!(blocked.is_empty(), "old harness rows still block new turns: {blocked:?}");
     }
 
     #[tokio::test]
@@ -4661,6 +5858,83 @@ mod tests {
         let batches = turn_ledger::batches_of_turn(&t, None, &outbox);
         assert!(matches!(send_state(&batches), SendState::Unresolved(_)));
         assert_eq!(send_state(&[]), SendState::None);
+    }
+
+    #[test]
+    fn historical_repair_cold_access_startup_waits_for_restore_and_keeps_the_original_cutoff() {
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(turn_ledger::mint_id("restore-pending-startup-")),
+            &json!({"consoleToken":"fixture-console"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let legacy = context.data_dir().join("turn-ledger.jsonl");
+        let marker = context.data_dir().join(crate::restore::RECOVERY_INTENT);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"pending").unwrap();
+        let earlier = json!({"k":"begun","turn":"before","t":1,"key":"group:1","epoch":"prior","inbound":[]});
+        std::fs::write(&legacy, format!("{earlier}\n")).unwrap();
+        assert!(crate::restore::recovery_pending(&context));
+        let (cutoff, startup) = initial_recovery(&context);
+        assert!(startup.is_none() && legacy.is_file() && !context.data_dir().join("conversations.db").exists(),
+            "startup migrated live files before restore recovery released them");
+        std::fs::remove_file(marker).unwrap();
+        let later = json!({"k":"begun","turn":"after","t":cutoff+1,"key":"group:2","epoch":"later","inbound":[]});
+        std::fs::write(&legacy, format!("{earlier}\n{later}\n")).unwrap();
+        let mut state = RecoveryState { startup, ..Default::default() };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(run_recovery_pass(&context, cutoff, &mut state));
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert_eq!(state.startup.unwrap(), HashSet::from(["before".to_owned()]));
+        assert_eq!(turn_ledger::read_turn(&context, "after").unwrap().unwrap().state, State::Begun);
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn historical_repair_migration_retry_excludes_interrupted_notice_writes() {
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(turn_ledger::mint_id("recovery-migration-")),
+            &json!({"consoleToken":"fixture-console"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let input = "group:1|message:7".to_string();
+        let journal = Journal::open(&context).unwrap();
+        journal.record_received(&input, "group:1", "{}", 1).unwrap();
+        journal.mark_processing(std::slice::from_ref(&input), 2).unwrap();
+        journal.recover_interrupted(3).unwrap();
+        let legacy = context.data_dir().join("turn-ledger.jsonl");
+        let ended = json!({"k":"ended","turn":"t1","outcome":"resumed","t":11});
+        std::fs::write(&legacy, format!("{}\n{ended}\n", begun())).unwrap();
+        assert_eq!(turn_ledger::read_turns(&context).unwrap()[0].state, State::Resumed);
+        assert_eq!(journal.stage_of(&input).unwrap().as_deref(), Some("interrupted"));
+        let other = context.clone();
+        let (ready, gate_held) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _interaction = crate::closed_agent::lock(&other).unwrap();
+            ready.send(()).unwrap();
+            let _ = done.recv();
+        });
+        gate_held.recv().unwrap();
+        let (started, startup) = initial_recovery(&context);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut state = RecoveryState { startup, ..Default::default() };
+        assert!(state.startup.is_none(), "failed migration must leave startup pending");
+        runtime.block_on(run_recovery_pass(&context, started, &mut state));
+        drop(release);
+        holder.join().unwrap();
+        assert!(!context.data_dir().join("conversations.db").exists(),
+            "an interrupted notice bypassed the rejected startup migration");
+        assert!(legacy.is_file());
+        for _ in 0..2 {
+            runtime.block_on(run_recovery_pass(&context, started, &mut state));
+            assert_eq!(journal.stage_of(&input).unwrap().as_deref(), Some("interrupted"));
+            let live = turn_ledger::snapshot_live(&context).unwrap();
+            assert_eq!(live.reported.iter().filter(|(event, _)| event == &input).count(), 1);
+            assert!(!legacy.exists());
+        }
+        runtime.shutdown_timeout(Duration::from_secs(1));
     }
 
     #[test]

@@ -785,17 +785,41 @@ pub struct OneBot {
 pub(crate) struct PendingResponse(PendingAdapterResponse);
 
 impl PendingResponse {
-    pub(crate) fn outcome(self) -> Result<serde_json::Value, SendError> {
-        let reply = self
-            .0
+    fn read(self) -> Result<crate::loopback_http::HttpResponse, SendError> {
+        self.0
             .read(crate::loopback_http::ResponseLimits::new(
                 crate::loopback_http::DEFAULT_MAX_BODY_BYTES,
             ))
-            .map_err(|err| SendError::Unknown(format!("OneBot HTTP 连接失败：{}", err.detail)))?;
+            .map_err(|err| SendError::Unknown(format!("OneBot HTTP 连接失败：{}", err.detail)))
+    }
+
+    pub(crate) fn envelope(self) -> Option<serde_json::Value> {
+        self.read().ok()?
+            .parse_json::<serde_json::Value>(crate::loopback_http::JsonSurrogates::ReplaceLoneWithFffd)
+            .ok()
+            .map(|(value, _)| value)
+    }
+
+    pub(crate) fn outcome(self) -> Result<serde_json::Value, SendError> {
+        let reply = self.read()?;
         let raw = reply
             .body_utf8()
             .map_err(|detail| SendError::Unknown(format!("OneBot HTTP 连接失败：{detail}")))?;
         classify_send_reply(reply.status, raw)
+    }
+
+    /// Only an explicit gateway format refusal may authorize a text fallback.
+    pub(crate) fn forward_outcome(
+        submission: Result<Self, SendError>,
+    ) -> (Result<serde_json::Value, SendError>, bool) {
+        let reply = match submission.and_then(Self::read) {
+            Ok(reply) => reply,
+            Err(error) => return (Err(error), false),
+        };
+        match reply.body_utf8() {
+            Ok(raw) => classify_send_reply_detail(reply.status, raw),
+            Err(detail) => (Err(SendError::Unknown(format!("OneBot HTTP 连接失败：{detail}"))), false),
+        }
     }
 }
 
@@ -1172,20 +1196,21 @@ impl OneBot {
         file: &str,
         deadline: std::time::Duration,
     ) -> Result<serde_json::Value, SendError> {
+        self.transmit_record(target, file, deadline).and_then(PendingResponse::outcome)
+    }
+
+    pub(crate) fn transmit_record(
+        &self,
+        target: &Target,
+        file: &str,
+        read_timeout: std::time::Duration,
+    ) -> Result<PendingResponse, SendError> {
         let segments = serde_json::json!([{ "type": "record", "data": { "file": file } }]);
         let payload = match target {
             Target::Group(id) => serde_json::json!({ "group_id": id, "message": segments }),
             Target::Private(id) => serde_json::json!({ "user_id": id, "message": segments }),
         };
-        self.post_classified_outcome(
-            &format!("/{}", target.action()),
-            &payload.to_string(),
-            crate::loopback_http::Deadlines::split(
-                crate::loopback_http::DEFAULT_CONNECT_TIMEOUT,
-                crate::loopback_http::DEFAULT_WRITE_TIMEOUT,
-                deadline,
-            ),
-        )
+        self.transmit_payload_with_timeout(target.action(), &payload, read_timeout)
     }
 
     /// Media replies must be bounded on the wire, before JSON/base64 copies.
@@ -1248,6 +1273,7 @@ impl OneBot {
         &self,
         path: &str,
         body: &str,
+        read_timeout: std::time::Duration,
     ) -> Result<PendingAdapterResponse, crate::loopback_http::HttpError> {
         self.adapter.transmit_action(
             path,
@@ -1255,7 +1281,7 @@ impl OneBot {
             crate::loopback_http::Deadlines::split(
                 crate::loopback_http::DEFAULT_CONNECT_TIMEOUT,
                 crate::loopback_http::DEFAULT_WRITE_TIMEOUT,
-                crate::loopback_http::DEFAULT_READ_TIMEOUT,
+                read_timeout,
             ),
         )
     }
@@ -1381,21 +1407,14 @@ impl OneBot {
         }
     }
 
+    #[cfg(test)]
     pub fn send_forward_outcome(
         &self,
         target: &Target,
         nodes: &[serde_json::Value],
     ) -> (Result<serde_json::Value, SendError>, bool) {
         let payload = Self::forward_payload(target, nodes);
-        self.post_classified_outcome_detail(
-            &format!("/{}", target.forward_action()),
-            &payload.to_string(),
-            crate::loopback_http::Deadlines::split(
-                crate::loopback_http::DEFAULT_CONNECT_TIMEOUT,
-                crate::loopback_http::DEFAULT_WRITE_TIMEOUT,
-                crate::loopback_http::DEFAULT_READ_TIMEOUT,
-            ),
-        )
+        PendingResponse::forward_outcome(self.transmit_payload(target.forward_action(), &payload))
     }
 
     pub(crate) fn send_payload_outcome(
@@ -1419,7 +1438,16 @@ impl OneBot {
         action: &str,
         payload: &serde_json::Value,
     ) -> Result<PendingResponse, SendError> {
-        self.transmit_raw(&format!("/{action}"), &payload.to_string())
+        self.transmit_payload_with_timeout(action, payload, crate::loopback_http::DEFAULT_READ_TIMEOUT)
+    }
+
+    fn transmit_payload_with_timeout(
+        &self,
+        action: &str,
+        payload: &serde_json::Value,
+        read_timeout: std::time::Duration,
+    ) -> Result<PendingResponse, SendError> {
+        self.transmit_raw(&format!("/{action}"), &payload.to_string(), read_timeout)
             .map(PendingResponse)
             .map_err(|err| {
                 let message = self.send_connection_error(err.detail);

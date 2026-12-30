@@ -2038,9 +2038,11 @@ fn ticket24_social_v2_reset_drops_queued_chat_jobs() {
     rig.wait_texts(GROUP_KEY, 1);
     rig.wait_prompts(1);
     queue_behind_slow_turn(&rig, "queued-before-reset");
-    assert_eq!(
-        rig.console("POST", "/api/socialV2/reset", Some(&json!({}))),
-        (200, json!({"ok": true}))
+    let (status, reply) = rig.console("POST", "/api/socialV2/reset", Some(&json!({})));
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply == json!({"ok": true}) || reply == json!({"ok": true, "cleanupPending": true}),
+        "{reply}"
     );
     assert!(
         wait_for(LONG, || rig
@@ -2137,9 +2139,11 @@ fn ticket24_fix2_a_whole_reset_stops_the_running_reserved2_turn() {
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# before-reset");
     rig.wait_prompts(1);
-    assert_eq!(
-        rig.console("POST", "/api/socialV2/reset", Some(&json!({}))),
-        (200, json!({"ok": true}))
+    let (status, reply) = rig.console("POST", "/api/socialV2/reset", Some(&json!({})));
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply == json!({"ok": true}) || reply == json!({"ok": true, "cleanupPending": true}),
+        "{reply}"
     );
     assert!(
         wait_for(LONG, || rig

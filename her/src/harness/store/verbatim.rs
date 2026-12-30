@@ -93,14 +93,13 @@ impl Credentials {
     pub(crate) fn admission(
         context: &RuntimeContext,
         key: &str,
-        mode: crate::config::Mode,
+        cfg: &Value,
         raw: &Value,
         deadline: std::time::Instant,
         captured: Option<i64>,
     ) -> Result<(Self, Option<i64>), String> {
-        let cfg = context.normalized_in_mode(raw, Some(mode))?;
         let grant = match captured {
-            Some(revision) => match crate::social_state::learning_revision_within(context, &cfg, key, deadline) {
+            Some(revision) => match crate::social_state::learning_revision_within(context, cfg, key, deadline) {
                 Ok(current) => current.filter(|current| *current == revision),
                 Err(error) => {
                     crate::safe_println!("[her] {key} inbound learning grant unavailable: {error}");

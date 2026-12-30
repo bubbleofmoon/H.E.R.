@@ -1176,13 +1176,13 @@ fn social_state_key_and_integral_float_boundaries_match_frozen_contract() {
     let legacy_a = prepare_root(&root_a, "A", token_a, agent_a, false);
     let legacy_b = prepare_root(&root_b, "B", token_b, agent_b, false);
 
-    // An empty allow-list with allowAllWhenEmpty is deliberate here: frozen JS
-    // accepts this session policy, then rejects an unsafe numeric key in
-    // getSocialV2State. Seed its exact raw key/token so the test proves the key
-    // validator cannot be bypassed by either policy or token lookup.
+    // Mimic requires explicit allow-list entries (allowAllWhenEmpty does not
+    // admit Mimic). Keep 7002 explicitly allowed for the leading-zero alias
+    // check, and seed UNSAFE_KEY with both an allow-list entry and an exact
+    // token so the test proves the key validator still rejects it with 400.
     let config_path_a = root_a.join("config/config.json");
     let mut config_a = read_json_file(&config_path_a);
-    config_a["allow"]["groups"] = json!([]);
+    config_a["allow"]["groups"] = json!([7002, UNSAFE_KEY.trim_start_matches("group:")]);
     config_a["allow"]["private"] = json!([]);
     config_a["allowAllWhenEmpty"] = json!(true);
     write_json_file(&config_path_a, &config_a);

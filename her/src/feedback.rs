@@ -104,13 +104,18 @@ pub fn read(context: &RuntimeContext) -> Result<Vec<Value>, Failure> {
     read_locked(context)
 }
 
-/// JS `appendFeedbackEntry`: the message is redacted before it is stored, the list is capped at the
-/// newest 500.
-pub fn append(context: &RuntimeContext, mut entry: Value) -> Result<(), Failure> {
+/// Take the feedback gate before the nonblocking authority check. The returned guard
+/// protects publication and drops before the caller logs or notifies the owner.
+pub(crate) fn append<'a>(
+    context: &'a RuntimeContext,
+    mut entry: Value,
+    authorize: impl FnOnce() -> Result<Option<crate::runtime::AuthorityGuard<'a>>, Failure>,
+) -> Result<(), Failure> {
     if let Some(message) = entry.get("message").and_then(Value::as_str).map(str::to_string) {
         entry["message"] = json!(crate::activity::redact(context, &message));
     }
     let _gate = acquire(context)?;
+    let _authority = authorize()?;
     let mut list = read_locked(context)?;
     list.push(entry);
     if list.len() > MAX_ENTRIES {

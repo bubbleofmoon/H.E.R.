@@ -3484,7 +3484,12 @@ pub(crate) const TURN_CLOSE_MARGIN_MS: i64 = 20_000;
 fn captured_turn_budget(context: &RuntimeContext, cfg: &Value, key: &str, epoch: &str, _conv: &Value, infer_legacy_wait: bool)
     -> Result<Option<(String, crate::pipeline::Reserved2Budget)>, (u16, String)> {
     use crate::pipeline::Reserved2Budget;
-    let turns = crate::turn_ledger::read_turns(context).map_err(|_| (503,"wait turn ledger is unavailable".to_string()))?;
+    // The offer holds the social gate while replacing snapshot receipts.
+    let turns = if infer_legacy_wait {
+        crate::turn_ledger::read_turns(context)
+    } else {
+        crate::turn_ledger::read_turns_for_wake(context)
+    }.map_err(|_| (503,"wait turn ledger is unavailable".to_string()))?;
     let Some(turn) = turns.iter().rev().find(|t| t.key == key && t.state.is_open() && t.epochs.iter().any(|e|e == epoch)) else { return Ok(None) };
     let record = turn.budget.as_ref();
     let deadline = match record.and_then(|r|r["deadline"].as_i64()).filter(|at| *at > 0) {
@@ -6014,13 +6019,14 @@ fn guarded_qq_submission(
     STICKER_SUBMISSION_TEST_HOOK.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() { hook("before_lock", action); }
     });
-    let _authority = context.authority_gate().map_err(|_| (503, "selected runtime authority is busy".to_string()))?;
-    guard()?;
-    #[cfg(test)]
-    STICKER_SUBMISSION_TEST_HOOK.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().as_mut() { hook("after_guard", action); }
-    });
-    Ok(ob.transmit_payload(action, payload))
+    crate::recorded_send::guarded_submission(context, || {
+        guard()?;
+        #[cfg(test)]
+        STICKER_SUBMISSION_TEST_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() { hook("after_guard", action); }
+        });
+        Ok(())
+    }, || ob.transmit_payload(action, payload))
 }
 
 /// Persist the quota reservation for `count` items before any OneBot request. The agent token is
@@ -6334,8 +6340,9 @@ fn send_guard_for(context: &RuntimeContext, _cfg: &Value, key: &str, epoch: &str
                 && crate::social_state::inbound_admitted(cfg, key)
                 && authorized()
         }
-        _ => (mode == crate::config::Mode::Mimic
-            || (matches!(policy, GuardPolicy::Reserved2OrClosedAgent) && mode == crate::config::Mode::ClosedAgent))
+        _ if mode == crate::config::Mode::Mimic => crate::social_state::mimic_admitted(cfg, key),
+        _ => matches!(policy, GuardPolicy::Reserved2OrClosedAgent)
+            && mode == crate::config::Mode::ClosedAgent
             && agent::mode_allowed(cfg, mode, key),
     };
     if !allowed {
@@ -6482,18 +6489,23 @@ fn run_send_items(
         }
         let mut exclude = already_confirmed.to_vec();
         exclude.extend(report.confirmed_ids());
-        let outcome = if matches!(policy, GuardPolicy::ApprovedGroup { .. }) {
-            // Order: send chain, then authority for final validation and request transmission.
-            // Release authority before response reads, history verification and settlement.
-            let payload = crate::onebot::OneBot::segment_payload(&target, &item.text, item.reply, item.at);
-            match guarded_qq_submission(context, ob, target.action(), &payload, || {
-                send_guard_for(context, cfg, key, epoch, policy, tool_flag)
-            }) {
-                Ok(result) => result.and_then(crate::onebot::PendingResponse::outcome),
-                Err((_, reason)) => Err(crate::onebot::SendError::NotCommitted(reason)),
+        let payload = crate::onebot::OneBot::segment_payload(&target, &item.text, item.reply, item.at);
+        let outcome = match guarded_qq_submission(context, ob, target.action(), &payload, || {
+            send_guard_for(context, cfg, key, epoch, policy, tool_flag)
+        }) {
+            Ok(result) => result.and_then(crate::onebot::PendingResponse::outcome),
+            Err((_, reason)) if matches!(policy, GuardPolicy::ApprovedGroup { .. }) => {
+                Err(crate::onebot::SendError::NotCommitted(reason))
             }
-        } else {
-            ob.send_one_outcome(&target, &item.text, item.reply, item.at)
+            Err(stop) => {
+                if let Err(error) = recorded.cancelled(item.idx, Some(&stop.1)) {
+                    report.record_uncertain = true;
+                    note(&mut report, error);
+                }
+                report.stop = Some(stop);
+                report.states.push((item.idx, ItemState::Cancelled));
+                continue;
+            }
         };
         let settled = recorded.settle(item.idx, attempt_ms, outcome, &history, Proof::Text(&item.text), &exclude);
         // The gateway detail first, as before: a later record failure must not hide it.
@@ -7742,7 +7754,11 @@ fn social_projection_agent_denial_doc(
     if !agent_token_matches_doc(doc, key, token) {
         return Some((403, "agent token 无效".to_string()));
     }
-    if !social_v2_projection_session_allowed(cfg, key) {
+    // Preserve numeric projection precedence for out-of-range IDs. Their storage
+    // validation still follows this check. Valid aliases share the canonical grant.
+    if !social_v2_projection_session_allowed(cfg, key)
+        || canonical_v2_key(key).is_some_and(|storage| !social_state::mimic_admitted(cfg, &storage))
+    {
         return Some((403, "目标会话未被当前运行模式放行".to_string()));
     }
     if !tool_enabled(cfg, tool_flag) {
@@ -9589,8 +9605,8 @@ fn log_pending_revocations_once(context: &RuntimeContext, last_warning: &mut Opt
         Ok((revoked, failures)) => {
             if !revoked.is_empty() {
                 crate::safe_println!(
-                    "[console] finished the revocation an earlier access change left pending: {}",
-                    revoked.join(",")
+                    "[console] finished pending access revocations for {} conversations",
+                    revoked.len()
                 );
             }
             if !failures.is_empty() {
@@ -19918,6 +19934,7 @@ pub(super) mod tests {
     #[test]
     fn verbatim_clear_blocks_reply_reference_fallback_for_unknown_and_retired_ids() {
         let (_root, context) = fixture_runtime("verbatim-quote", TOKEN);
+        crate::settings::apply(&context, "allow.groups", &json!([41]), "administrator", "console").unwrap();
         let cfg = context.load_config().unwrap();
         let key = "group:41";
         record_reserved2_incoming(

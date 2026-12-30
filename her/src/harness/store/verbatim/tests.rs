@@ -5,9 +5,20 @@ use rusqlite::Connection;
 use serde_json::json;
 
 fn fixture() -> (FixtureRoot, RuntimeContext) {
+    fixture_for(&[], &[])
+}
+
+fn fixture_for(groups: &[i64], private: &[i64]) -> (FixtureRoot, RuntimeContext) {
+    let mut config = json!({"consoleToken":"fixture-console"});
+    if !groups.is_empty() {
+        config["allow"]["groups"] = json!(groups);
+    }
+    if !private.is_empty() {
+        config["allow"]["private"] = json!(private);
+    }
     let root = runtime_fixture(
         std::env::temp_dir().join(crate::turn_ledger::mint_id("her-verbatim-")),
-        &json!({"consoleToken":"fixture-console"}),
+        &config,
         &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
     );
     let context = RuntimeContext::from_root(&root.0).unwrap();
@@ -180,7 +191,7 @@ fn verbatim_refuses_shared_database_names_before_inspection_or_write() {
 
 #[test]
 fn verbatim_commits_scoped_identity_before_projection_and_never_dedupes_by_text() {
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41, 42], &[]);
     let state = root.0.join("data/social-v2.json");
     let before = json!({"conversations":{"group:41":{"lastUnreadSeq":41,"lastReadThroughSeq":41},
         "group:42":{"lastUnreadSeq":41}}})
@@ -237,7 +248,7 @@ fn verbatim_commits_scoped_identity_before_projection_and_never_dedupes_by_text(
 
 #[test]
 fn verbatim_requires_a_complete_credential_snapshot_before_allocating_or_indexing() {
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41], &[]);
     let state = root.0.join("data/social-v2.json");
     let before = json!({"conversations":{"group:42":{"agentToken":"fixture-agent"}}}).to_string();
     std::fs::write(&state, &before).unwrap();
@@ -285,7 +296,7 @@ fn verbatim_requires_a_complete_credential_snapshot_before_allocating_or_indexin
 
 #[test]
 fn verbatim_prunes_only_past_the_real_cap_in_the_same_transaction() {
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41], &[41]);
     let key = "group:41";
     let other = "private:41";
     for scope in [key, other] {
@@ -343,7 +354,7 @@ fn verbatim_prunes_only_past_the_real_cap_in_the_same_transaction() {
 #[test]
 fn verbatim_visible_search_and_windows_never_cross_conversations_or_fill_missing_rows() {
     use super::read::{Detail, Reader};
-    let (_root, context) = fixture();
+    let (_root, context) = fixture_for(&[41], &[41]);
     let key = "group:41";
     let other = "private:41";
     let cfg = json!({"socialV2":{"context":{"stripFromModelText":["禁止 river","redacted","hidden speaker"]}}});
@@ -397,7 +408,7 @@ fn verbatim_visible_search_and_windows_never_cross_conversations_or_fill_missing
 #[test]
 fn verbatim_distinguishes_uncaptured_and_both_pruned_window_shapes() {
     use super::read::{Detail, Reader};
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41], &[]);
     let key = "group:41";
     let cfg = json!({});
     let state = root.0.join("data/social-v2.json");
@@ -475,7 +486,7 @@ fn verbatim_overlapping_current_and_retired_values_hide_the_entire_original_span
 #[test]
 fn verbatim_retired_credentials_are_excluded_from_rows_search_and_late_voice() {
     use super::read::{Detail, Reader};
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41], &[]);
     let key = "group:41";
     let cfg = json!({});
     let old = "retired-material";
@@ -544,7 +555,7 @@ fn verbatim_retired_credentials_are_excluded_from_rows_search_and_late_voice() {
 #[test]
 fn verbatim_idless_receptions_are_distinct_but_journal_replay_is_stable() {
     use crate::inbound::{event_key, Journal, Receipt};
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41], &[]);
     let key = "group:41";
     let raw = json!({"post_type":"message","message_type":"group","group_id":41,"user_id":42,
         "admission_key":"forged","message":[{"type":"text","data":{"text":"repeat"}}]})
@@ -595,7 +606,7 @@ fn verbatim_idless_receptions_are_distinct_but_journal_replay_is_stable() {
 fn verbatim_reset_preserves_the_preupgrade_floor_and_rotation_preserves_exact_history() {
     use super::read::Reader;
     use crate::social_state::{ensure_or_rotate, generation, reset_conversation, rotate_if_epoch};
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41], &[]);
     let key = "group:41";
     let cfg = json!({});
     std::fs::write(root.0.join("data/social-v2.json"),
@@ -656,7 +667,7 @@ fn clear(context: &RuntimeContext, key: &str) -> (u16, serde_json::Value) {
 #[test]
 fn verbatim_clear_requires_explicit_admin_confirmation_and_fences_only_one_conversation() {
     use super::read::{Detail, Reader};
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41, 42], &[]);
     let cfg = json!({});
     let a = "group:41";
     let b = "group:42";
@@ -746,7 +757,7 @@ fn verbatim_clear_requires_explicit_admin_confirmation_and_fences_only_one_conve
 fn verbatim_clear_refuses_busy_or_invalid_storage_before_touching_state_and_fences_queued_admissions(
 ) {
     use crate::inbound::{event_key, Journal};
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[41], &[]);
     let key = "group:41";
     let identity = event_key(key, "message", None, "same");
     let j = Journal::open(&context).unwrap();
@@ -826,7 +837,7 @@ fn verbatim_clear_refuses_busy_or_invalid_storage_before_touching_state_and_fenc
 
 #[test]
 fn verbatim_unconfirmed_first_reply_does_not_erase_the_legacy_boundary_on_reset() {
-    let (root, context) = fixture();
+    let (root, context) = fixture_for(&[], &[41]);
     let key = "private:41";
     std::fs::write(
         root.0.join("data/social-v2.json"),
@@ -915,7 +926,7 @@ fn verify_directory_stall(token: &str) {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    let (_root, context) = fixture();
+    let (_root, context) = fixture_for(&[42], &[]);
     let key = "group:42";
     let seq1 = receive(&context, key, "first anchor", Some("m1"), "first").unwrap();
     let seq2 = receive(&context, key, "second anchor", Some("m2"), "second").unwrap();
@@ -1025,7 +1036,7 @@ fn verify_directory_stall(token: &str) {
 
 #[test]
 fn r5_02_pinned_within_stops_before_later_anchor_after_deadline_expiry() {
-    let (_root, context) = fixture();
+    let (_root, context) = fixture_for(&[42], &[]);
     let key = "group:42";
     let seq1 = receive(&context, key, "first anchor", Some("m1"), "e1").unwrap();
     let seq2 = receive(&context, key, "second anchor", Some("m2"), "e2").unwrap();

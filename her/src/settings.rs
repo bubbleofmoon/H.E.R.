@@ -263,6 +263,11 @@ impl Setting {
         self.kind.access()
     }
 
+    /// A service change can retire work without changing the grants that protect scoped settings.
+    pub(crate) fn affects_participation(&self) -> bool {
+        self.access() || self.key == registry::ROLLOUT_GROUPS.key
+    }
+
     /// `read` of an integer setting; readers ask it only of integer settings (registry test).
     pub(crate) fn integer(&self, document: &Value) -> i64 {
         self.read(document).as_i64().unwrap_or_default()

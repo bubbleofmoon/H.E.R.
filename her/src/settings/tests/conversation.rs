@@ -208,6 +208,211 @@ fn access_fixture(label: &str) -> (FixtureRoot, RuntimeContext) {
     (root, context)
 }
 
+fn seed_private_token(context: &RuntimeContext, key: &str) {
+    let mut state = context.read_social_state().unwrap();
+    state["conversations"][key] = json!({"agentToken": "fixture-private-credential"});
+    context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
+}
+
+fn assert_retired(context: &RuntimeContext, previous: &[(&str, String)], expected: &[&str]) {
+    let mut rotated = Vec::new();
+    for (key, old) in previous {
+        let current = conversation_token(context, key).unwrap().expect("conversation credential");
+        if current != *old {
+            rotated.push(*key);
+        }
+    }
+    let mut resets: Vec<_> = crate::turn_ledger::read_resets(context).unwrap().into_iter().map(|row| row.key).collect();
+    resets.sort();
+    let reset_keys: Vec<_> = expected.iter().map(|k| k.to_string()).collect();
+    assert_eq!((rotated, resets), (expected.to_vec(), reset_keys),
+        "rotated credentials and persisted reset keys");
+}
+
+fn service_edit(private: Option<&str>, next: Option<&[&str]>, retired: &[&str]) {
+    let (root, context) = access_fixture("settings service coverage");
+    let mut served = vec![KEPT_GROUP, LOST_GROUP];
+    if let Some(key) = private {
+        served.push(key);
+        write_config(&root, |cfg| {
+            if key != OWNER_CHAT {
+                cfg["allow"]["private"] = json!(["7001", "7003"]);
+            }
+            cfg["rollout"]["rustGroups"] = json!(served);
+        });
+        seed_private_token(&context, key);
+    }
+    let before = context.load_config().unwrap();
+    assert!(crate::chat::is_owner_key(&before, OWNER_CHAT));
+    assert_eq!(before["rollout"]["rustGroups"], json!(served));
+    let mut previous = Vec::new();
+    for &key in &served {
+        assert!(inbound_admitted(&before, key));
+        let token = conversation_token(&context, key).unwrap().unwrap();
+        assert_eq!(set_route(&context, key, json!("primary")).0, 200);
+        assert_eq!(conversation_entry(&context, key).unwrap()["settings"][ROUTE]["stored"], "primary");
+        previous.push((key, token));
+    }
+    assert_retired(&context, &previous, &[]);
+    let setting = "rollout.rustGroups";
+    let (status, reply) = match next {
+        Some(keys) => post(&context, "/api/settings/set", json!({"setting":setting,"value":keys,"confirm":true})),
+        None => post(&context, "/api/settings/reset", json!({"setting":setting,"confirm":true})),
+    };
+    assert_eq!(status, 200, "{reply}");
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    let after = reopened.load_config().unwrap();
+    assert_eq!(after["rollout"]["rustGroups"], json!(next.unwrap_or_default()));
+    for field in ["allow", "deny"] {
+        assert_eq!(after[field], before[field]);
+    }
+    for key in served {
+        assert!(inbound_admitted(&after, key));
+        assert_eq!(conversation_entry(&reopened, key).unwrap()["settings"][ROUTE]["stored"], "primary");
+    }
+    assert!(!audit_rows(&root).iter().any(|row| row["source"] == "access"));
+    assert_retired(&reopened, &previous, retired);
+}
+
+#[test]
+fn service_loss_group() {
+    service_edit(None, Some(&[KEPT_GROUP]), &[LOST_GROUP]);
+}
+
+#[test]
+fn service_loss_private() {
+    service_edit(Some("private:7003"), Some(&[KEPT_GROUP, LOST_GROUP]), &["private:7003"]);
+}
+
+#[test]
+fn service_loss_configured_owner_in_simulation() {
+    service_edit(Some(OWNER_CHAT), Some(&[KEPT_GROUP, LOST_GROUP]), &[OWNER_CHAT]);
+}
+
+#[test]
+fn service_loss_reset_both() {
+    service_edit(None, None, &[KEPT_GROUP, LOST_GROUP]);
+}
+
+#[test]
+fn service_loss_undo_retires_only_the_removed_chat() {
+    let (root, context) = access_fixture("settings undo service admission");
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"chatonly"}"#).unwrap();
+    write_config(&root, |cfg| cfg["rollout"]["rustGroups"] = json!([KEPT_GROUP]));
+    let setting = "rollout.rustGroups";
+    let (status, reply) = post(&context, "/api/settings/set",
+        json!({"setting":setting, "value":[KEPT_GROUP, LOST_GROUP], "confirm":true}));
+    assert_eq!(status, 200, "{reply}");
+    let before = context.load_config().unwrap();
+    assert_eq!(before["rollout"]["rustGroups"], json!([KEPT_GROUP, LOST_GROUP]));
+    let previous = [KEPT_GROUP, LOST_GROUP].map(|key| (key, conversation_token(&context, key).unwrap().unwrap()));
+    assert_retired(&context, &previous, &[]);
+    assert_eq!(set_route(&context, LOST_GROUP, json!("primary")).0, 200);
+    let (history, _) = history_page(&context, "?setting=rollout.rustGroups");
+    let undo = json!({"entry":history[0]["entry"], "confirm":true});
+    let (status, reply) = post(&context, "/api/settings/undo", undo);
+    assert_eq!(status, 200, "{reply}");
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    let after = reopened.load_config().unwrap();
+    assert_eq!(after["rollout"]["rustGroups"], json!([KEPT_GROUP]));
+    assert_eq!(after["allow"], before["allow"]);
+    assert_eq!(after["deny"], before["deny"]);
+    assert_eq!(conversation_entry(&reopened, LOST_GROUP).unwrap()["settings"][ROUTE]["stored"], "primary");
+    assert_retired(&reopened, &previous, &[LOST_GROUP]);
+    assert_eq!(reply["revoked"], json!([LOST_GROUP]));
+}
+
+#[test]
+fn service_control_same_membership() {
+    service_edit(None, Some(&[KEPT_GROUP, LOST_GROUP]), &[]);
+    service_edit(None, Some(&[LOST_GROUP, KEPT_GROUP]), &[]);
+}
+
+#[test]
+fn service_control_admin_owner_survives_ordinary_reset() {
+    let (root, context) = access_fixture("settings admin service reset");
+    let owner = "private:515151";
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"closed-agent"}"#).unwrap();
+    context.write_atomic(RuntimeArea::Data, "closed-agent-owner.json", br#"{"ownerQQ":515151}"#).unwrap();
+    seed_private_token(&context, owner);
+    let before = context.load_config().unwrap();
+    assert!(crate::chat::is_owner_key(&before, owner));
+    let previous = [owner, KEPT_GROUP, LOST_GROUP].map(|key| (key, conversation_token(&context, key).unwrap().unwrap()));
+    for key in [owner, OWNER_CHAT] {
+        assert_eq!(set_route(&context, key, json!("primary")).0, 200);
+    }
+    assert_retired(&context, &previous, &[]);
+    let (status, reply) = post(&context, "/api/settings/reset", json!({"setting":"rollout.rustGroups","confirm":true}));
+    assert_eq!(status, 200, "{reply}");
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    let cfg = reopened.load_config().unwrap();
+    assert_eq!(cfg["rollout"]["rustGroups"], json!([]));
+    for field in ["allow", "deny"] {
+        assert_eq!(cfg[field], before[field]);
+    }
+    assert!(crate::chat::is_owner_key(&cfg, owner));
+    assert!(!crate::chat::is_owner_key(&cfg, OWNER_CHAT));
+    for key in [owner, OWNER_CHAT] {
+        assert_eq!(conversation_entry(&reopened, key).unwrap()["settings"][ROUTE]["stored"], "primary");
+    }
+    assert!(!audit_rows(&root).iter().any(|row| row["source"] == "access"));
+    assert_retired(&reopened, &previous, &[]);
+}
+
+#[test]
+fn service_loss_simulation_half_pair() {
+    let (root, context) = access_fixture("settings simulation half pair");
+    write_config(&root, |cfg| {
+        cfg["allowAllWhenEmpty"] = json!(true);
+        cfg["allow"]["groups"] = json!([7002]);
+        cfg["rollout"]["rustGroups"] = json!([]);
+    });
+    let before = context.load_config().unwrap();
+    assert!(inbound_admitted(&before, LOST_GROUP));
+    let previous = [(LOST_GROUP, conversation_token(&context, LOST_GROUP).unwrap().unwrap())];
+    assert_eq!(set_route(&context, LOST_GROUP, json!("primary")).0, 200);
+    assert_eq!(stored_conversations(&root), [LOST_GROUP]);
+    assert_retired(&context, &previous, &[]);
+    let (status, reply) = post(&context, "/api/settings/set", json!({"setting":"allow.groups","value":[],"confirm":true}));
+    assert_eq!(status, 200, "{reply}");
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    let after = reopened.load_config().unwrap();
+    assert!(!inbound_admitted(&after, LOST_GROUP));
+    assert!(stored_conversations(&root).is_empty());
+    let mode = crate::config::Mode::Mimic;
+    for cfg in [&before, &after] {
+        eprintln!("half pair access={} scope={}", crate::social_state::access_allowed(cfg, mode, LOST_GROUP),
+            crate::social_state::scope_admitted(cfg, mode, LOST_GROUP));
+    }
+    assert_retired(&reopened, &previous, &[LOST_GROUP]);
+}
+
+#[test]
+fn service_control_last_entry_without_rollout() {
+    use crate::config::Mode;
+    for mode in [Mode::Mimic, Mode::ChatOnly] {
+        for implicit in [false, true] {
+            let (root, context) = settings_fixture("settings last entry");
+            context.write_atomic(RuntimeArea::Data, "mode.json", json!({"mode":mode}).to_string().as_bytes()).unwrap();
+            write_config(&root, |cfg| {
+                cfg["allowAllWhenEmpty"] = json!(implicit);
+                cfg["allow"]["groups"] = json!([7002]);
+                cfg["deny"] = json!({"groups":[7001]});
+            });
+            let before = context.load_config().unwrap();
+            assert!(before.pointer("/rollout/rustGroups").is_none());
+            assert!(crate::live_bridge::replay_admitted(mode, &before, LOST_GROUP));
+            let (status, reply) = post(&context, "/api/settings/set", json!({"setting":"allow.groups","value":[],"confirm":true}));
+            assert_eq!(status, 200, "{reply}");
+            let reopened = RuntimeContext::from_root(&root.0).unwrap();
+            let after = reopened.load_config().unwrap();
+            assert!(after.pointer("/rollout/rustGroups").is_none());
+            assert_eq!(crate::live_bridge::replay_admitted(mode, &after, LOST_GROUP), mode == Mode::ChatOnly && implicit);
+            assert!(!crate::live_bridge::replay_admitted(mode, &after, KEPT_GROUP));
+        }
+    }
+}
+
 #[test]
 fn conversation_settings_set_is_stored_for_that_conversation_only() {
     let (root, context) = settings_fixture("conversation settings stored");

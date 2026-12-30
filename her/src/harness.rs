@@ -2173,6 +2173,22 @@ pub fn resolve_reset(context: &RuntimeContext, turn: &str) -> Result<bool, Strin
     Ok(true)
 }
 
+/// A global reset already has a durable decision. Never wait for a handler or
+/// initialize its storage during repair. The owner lock precedes the ledger
+/// transaction and stays held through the final state check and any write.
+pub(crate) fn resolve_global_reset(
+    context: &RuntimeContext,
+    turn: &crate::turn_ledger::GlobalResetTurn<'_>,
+) -> Result<bool, String> {
+    let _owner = match turn_owner(&context.without_read_retries(), &turn.id) {
+        Ok(owner) => owner,
+        Err(error) if error == "runtime file is already locked" => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    store::Store::settle_global_reset(context, turn)?;
+    Ok(true)
+}
+
 /// Settle only the resolved interrupted turn before releasing bridge-ledger input.
 /// Repeated application is harmless; completed facts and unrelated turns stay intact.
 pub fn resolve_interrupted(context: &RuntimeContext, turn: &str) -> Result<(), String> {

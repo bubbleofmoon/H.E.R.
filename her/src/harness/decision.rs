@@ -581,7 +581,7 @@ fn prepare_call(
     if !decision_mode_eligible(context, &cfg) {
         return None;
     }
-    if !crate::social_state::inbound_admitted(&cfg, canonical_scope) {
+    if !crate::social_state::mimic_admitted(&cfg, canonical_scope) {
         return None;
     }
     let now_ms = crate::parity_clock::now_ms() as i64;
@@ -661,7 +661,7 @@ fn persist_affinity_delta(context: &RuntimeContext, req: &AffinityScoreRequest, 
     if !decision_mode_eligible(context, &cfg) {
         return;
     }
-    if !crate::social_state::inbound_admitted(&cfg, &req.canonical_scope) {
+    if !crate::social_state::mimic_admitted(&cfg, &req.canonical_scope) {
         return;
     }
     if is_decision_route_throttled(

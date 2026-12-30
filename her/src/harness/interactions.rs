@@ -97,31 +97,66 @@ struct Snapshot {
     display: Value,
 }
 
+struct DeferredApproval<'a> {
+    admitted: &'a crate::social_state::ModeStamp,
+    sender: &'a str,
+}
+
 impl Snapshot {
-    fn verified_current(&self, context: &RuntimeContext) -> Result<bool, String> {
+    fn verified_current(
+        &self,
+        context: &RuntimeContext,
+        approval: Option<DeferredApproval<'_>>,
+    ) -> Result<bool, String> {
         if self.session_id.trim().is_empty() || self.turn.is_empty() || self.id.trim().is_empty() {
             return Err("owner interaction identity is invalid".into());
         }
-        Ok(owner_verified(context, &self.key, &self.epoch)? && super::turn_is_live(context, &self.turn)?)
+        Ok(owner_verified(context, &self.key, &self.epoch, approval)?
+            && super::turn_is_live(context, &self.turn)?)
     }
 
     fn current(&self, context: &RuntimeContext) -> bool {
         // Action paths fail closed. The console must also distinguish an unreadable source.
-        self.verified_current(context).unwrap_or(false)
+        self.verified_current(context, None).unwrap_or(false)
     }
 }
 
-fn owner_verified(context: &RuntimeContext, key: &str, epoch: &str) -> Result<bool, String> {
-    let mode = crate::social_state::mode_checked(context).map_err(|_| "owner mode is unavailable")?;
-    if mode != crate::config::Mode::ClosedAgent || !crate::chat::is_owner_key(&context.load_config()?, key) {
-        return Ok(false);
+fn owner_verified(
+    context: &RuntimeContext,
+    key: &str,
+    epoch: &str,
+    approval: Option<DeferredApproval<'_>>,
+) -> Result<bool, String> {
+    if let Some(source) = approval {
+        // The interaction gate now excludes mode and access writers. Recheck
+        // the original event after waiting, before claiming this live slot.
+        let selected = crate::social_state::mode_stamp_now(context)
+            .map_err(|_| "owner mode is unavailable")?;
+        if selected.mode != crate::config::Mode::ClosedAgent || &selected != source.admitted {
+            return Ok(false);
+        }
+        let cfg = crate::schedule::reminder_config(context, &selected)
+            .map_err(|_| "owner configuration is unavailable")?;
+        if !crate::config::owner_id(&cfg).is_some_and(|owner| {
+            owner.matches_conversation(key) && owner.matches_sender(source.sender)
+        }) {
+            return Ok(false);
+        }
+    } else {
+        let mode =
+            crate::social_state::mode_checked(context).map_err(|_| "owner mode is unavailable")?;
+        if mode != crate::config::Mode::ClosedAgent
+            || !crate::chat::is_owner_key(&context.load_config()?, key)
+        {
+            return Ok(false);
+        }
     }
     let token = crate::social_state::token(context, key).map_err(|_| "owner session is unavailable")?;
     Ok(token.is_some_and(|token| crate::social_state::generation(&token) == epoch))
 }
 
 fn owner_current(context: &RuntimeContext, key: &str, epoch: &str) -> bool {
-    owner_verified(context, key, epoch).unwrap_or(false)
+    owner_verified(context, key, epoch, None).unwrap_or(false)
 }
 
 pub(crate) fn pending_view(context: &RuntimeContext) -> Result<Option<Value>, String> {
@@ -131,7 +166,9 @@ pub(crate) fn pending_view(context: &RuntimeContext) -> Result<Option<Value>, St
     let snapshot: Option<Snapshot> = serde_json::from_str(&text)
         .map_err(|_| "owner interaction snapshot is invalid")?;
     let Some(entry) = snapshot else { return Ok(None) };
-    if entry.expires_at <= crate::parity_clock::now_ms() as i64 || !entry.verified_current(context)? {
+    if entry.expires_at <= crate::parity_clock::now_ms() as i64
+        || !entry.verified_current(context, None)?
+    {
         return Ok(None);
     }
     let mut display = entry.display;
@@ -194,6 +231,8 @@ pub(crate) struct Mailbox {
 pub(crate) enum Answer {
     Forward,
     Accepted,
+    Ignored,
+    Pending(String),
     Notice(String),
     NoticeAndForward(String),
     NoticeIfNoLegacy(String),
@@ -208,12 +247,41 @@ impl Mailbox {
     /// Ingress has already checked the actual sender. Claim exactly the request seen
     /// before waiting on the gate, even if expiry or reset ends it while waiting.
     pub(crate) async fn answer(&self, key: &str, text: &str, gate_wait: Duration) -> Answer {
+        self.answer_checked(key, text, gate_wait, None).await
+    }
+
+    pub(crate) async fn answer_deferred(
+        &self,
+        key: &str,
+        text: &str,
+        admitted: &crate::social_state::ModeStamp,
+        sender: &str,
+    ) -> Answer {
+        self.answer_checked(
+            key,
+            text,
+            crate::closed_agent::GATE_WAIT,
+            Some(DeferredApproval { admitted, sender }),
+        )
+        .await
+    }
+
+    async fn answer_checked(
+        &self,
+        key: &str,
+        text: &str,
+        gate_wait: Duration,
+        approval: Option<DeferredApproval<'_>>,
+    ) -> Answer {
         let text = text.trim();
         let mut words = text.split_whitespace();
         let command = words.next().filter(|word| matches!(*word, "/approve" | "/deny"));
         let id = words.next().filter(|_| words.next().is_none());
+        // A deferred command stays out of chat and questions. Only the exact
+        // lowercase command and matching request ID can decide an approval.
+        let approval_command = approval.is_some() || command.is_some();
         let no_pending = || {
-            if command.is_some() && key.starts_with("private:") {
+            if approval_command && key.starts_with("private:") {
                 Answer::NoticeIfNoLegacy("没有待处理的请求。".into())
             } else {
                 Answer::Forward
@@ -227,8 +295,13 @@ impl Mailbox {
         let Ok(_gate) = crate::closed_agent::lock_wait(&self.context, gate_wait).await else {
             return Answer::Notice("⚠️ 系统繁忙，回答未提交，请稍后再回复一次。".into());
         };
-        if !snapshot.current(&self.context) {
-            return no_pending();
+        let is_deferred = approval.is_some();
+        match snapshot.verified_current(&self.context, approval) {
+            Ok(true) => {}
+            Ok(false) if is_deferred => return Answer::Ignored,
+            Ok(false) => return no_pending(),
+            Err(error) if is_deferred => return Answer::Pending(error),
+            Err(_) => return no_pending(),
         }
         let Ok(mut slot) = self.pending.lock() else { return no_pending() };
         let Some(pending) = slot.as_mut().filter(|entry| entry.snapshot.id == snapshot.id && entry.is_open()) else {
@@ -243,7 +316,7 @@ impl Mailbox {
                 None if text.starts_with('/') => return Answer::Notice(approval_prompt(&snapshot.id)),
                 None => return Answer::NoticeAndForward(approval_prompt(&snapshot.id)),
             }
-        } else if command.is_some() || text.is_empty() {
+        } else if approval_command || text.is_empty() {
             return no_pending();
         } else if text.chars().take(ANSWER_LIMIT + 1).count() > ANSWER_LIMIT {
             return Answer::Notice(format!("⚠️ 回答太长，请缩短至 {ANSWER_LIMIT} 字以内再回复。"));
@@ -894,6 +967,426 @@ mod tests {
             let (_cancel, mut cancelled) = watch::channel(false);
             assert_eq!(wait_for_reply(&lease, reply, None, &mut cancelled).await.ok().as_deref(), Some(decision));
         }
+    }
+
+    async fn recorded_owner_message(
+        fixture: &Fixture,
+        text: &str,
+        after_receipt: impl FnOnce(),
+        on_contention: Option<(&'static str, &'static str)>,
+    ) -> (bool, Vec<Value>) {
+        receive_owner_message(
+            fixture,
+            text,
+            after_receipt,
+            on_contention.map(|(name, bytes)| (fixture.root.join("data").join(name), bytes)),
+            None,
+        )
+        .await
+    }
+
+    fn outbox(context: &RuntimeContext) -> Option<String> {
+        context
+            .read_optional_text(RuntimeArea::Data, crate::send_outbox::ISOLATED_OUTBOX_FILE)
+            .unwrap()
+    }
+
+    async fn receive_owner_message(
+        fixture: &Fixture,
+        text: &str,
+        after_receipt: impl FnOnce(),
+        on_contention: Option<(PathBuf, &'static str)>,
+        recover: Option<Box<dyn FnOnce() + '_>>,
+    ) -> (bool, Vec<Value>) {
+        use crate::closed_agent::ON_INTERACTION_CONTENTION;
+        use crate::inbound::{Journal, Receipt, SharedJournal};
+        use crate::onebot::{MemoryOneBot, OneBot};
+
+        struct Restore(Option<Box<dyn FnOnce()>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ON_INTERACTION_CONTENTION.set(self.0.take());
+            }
+        }
+
+        let context = &fixture.mailbox.context;
+        let cfg = context.load_config().unwrap();
+        let admission = crate::social_state::capture_admission(context, OWNER_KEY).unwrap();
+        let journal = SharedJournal::new(Journal::open(context).unwrap());
+        let interactions = Arc::new(crate::closed_agent::Hub {
+            mailbox: fixture.mailbox.clone(),
+        });
+        let mut hub =
+            crate::chat::Hub::new(context, journal.clone(), &cfg, Some(interactions)).unwrap();
+        let gateway = MemoryOneBot::new();
+        let ctx = context.clone();
+        gateway.set_hook(move |_, _| {
+            assert!(crate::closed_agent::try_lock(&ctx).unwrap().is_some());
+            assert!(crate::conversation_state::try_acquire(&ctx).is_ok());
+            None
+        });
+        hub.set_memory_gateway(OneBot::in_memory(gateway.clone()));
+        let event = crate::turn_ledger::mint_id("inbound-mailbox-");
+        let at = crate::parity_clock::now_ms() as i64;
+        let message = json!([{"type":"text","data":{"text":text}}]);
+        let raw =
+            json!({"post_type":"message","message_type":"private","user_id":42,"message":message});
+        assert_eq!(
+            journal
+                .record_received_with_admission(
+                    event.clone(),
+                    OWNER_KEY.into(),
+                    raw.to_string(),
+                    at,
+                    Some(admission.clone()),
+                )
+                .await
+                .unwrap(),
+            Receipt::New,
+        );
+        let inbound = crate::chat::Inbound {
+            mode_stamp: admission.mode.clone(),
+            kind: "private",
+            id: 42,
+            user_id: 42,
+            self_id: 9001,
+            card: String::new(),
+            nickname: String::new(),
+            message_id: None,
+            message,
+        };
+        let before = outbox(context);
+        after_receipt();
+        let restore = Restore(ON_INTERACTION_CONTENTION.take());
+        let contended = std::rc::Rc::new(std::cell::Cell::new(false));
+        if let Some((file, replacement)) = on_contention {
+            let lock = crate::closed_agent::lock(context).unwrap();
+            let ctx = context.clone();
+            let seen = contended.clone();
+            ON_INTERACTION_CONTENTION.set(Some(Box::new(move || {
+                assert!(crate::closed_agent::try_lock(&ctx).unwrap().is_none());
+                fs::write(file, replacement).unwrap();
+                seen.set(true);
+                drop(lock);
+            })));
+        }
+        let mut outcome = hub
+            .handle_received_admitted(
+                &cfg,
+                &inbound,
+                &event,
+                at,
+                Some(admission.clone()),
+                crate::media::visual::Intake::Legacy,
+            )
+            .await
+            .unwrap();
+        drop(restore);
+        if let Some(recover) = recover {
+            let received = journal.replay_pending(event.clone()).await.unwrap();
+            assert_eq!(
+                (
+                    matches!(outcome, crate::chat::Outcome::Pending(_)),
+                    received,
+                    outbox(context) == before,
+                    gateway.calls().is_empty(),
+                ),
+                (true, true, true, true),
+                "an unavailable configuration must retain the original event without sending",
+            );
+            assert_eq!(
+                journal
+                    .admissions_for_keys(vec![event.clone()])
+                    .await
+                    .unwrap(),
+                [(event.clone(), at, Some(admission.clone()))],
+            );
+            recover();
+            let latest = context.load_config().unwrap();
+            outcome = hub
+                .handle_received_admitted(
+                    &latest,
+                    &inbound,
+                    &event,
+                    at,
+                    Some(admission),
+                    crate::media::visual::Intake::Legacy,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(matches!(outcome, crate::chat::Outcome::Done), "{outcome:?}");
+        assert!(!journal.replay_pending(event.clone()).await.unwrap());
+        journal.drain().await;
+        assert_eq!(
+            Journal::open(context)
+                .unwrap()
+                .stage_of(&event)
+                .unwrap()
+                .as_deref(),
+            Some("handled")
+        );
+        (contended.get(), gateway.calls_for("send_private_msg"))
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_stale_commands_cannot_notify_a_replaced_owner() {
+        let mut sent = Vec::new();
+        for file in ["config/config.json", "data/closed-agent-owner.json"] {
+            for text in [
+                "/approve",
+                "/deny a b",
+                "/approve missing",
+                "/deny request-fixture",
+            ] {
+                let fixture = Fixture::new();
+                let (_, notices) = recorded_owner_message(
+                    &fixture,
+                    text,
+                    || {
+                        fs::write(
+                            fixture.root.join(file),
+                            r#"{"ownerQQ":43,"consoleToken":"mailbox-fixture-console"}"#,
+                        )
+                        .unwrap();
+                    },
+                    None,
+                )
+                .await;
+                if !notices.is_empty() {
+                    assert_eq!(notices[0]["user_id"], 42);
+                    sent.push((file, text));
+                }
+            }
+        }
+        assert!(sent.is_empty(), "notices to previous owner: {sent:?}");
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_rejected_command_cannot_claim_an_answer_on_owner_return() {
+        let fixture = Fixture::new();
+        let (_owner, lease, mut wake) = fixture.publish(true).await;
+        let (waited, notices) = recorded_owner_message(
+            &fixture,
+            &format!("/approve {REQUEST}"),
+            || {
+                fs::write(
+                    fixture.root.join("data/closed-agent-owner.json"),
+                    r#"{"ownerQQ":43}"#,
+                )
+                .unwrap()
+            },
+            Some(("closed-agent-owner.json", r#"{"ownerQQ":42}"#)),
+        )
+        .await;
+        assert!(notices.is_empty());
+        assert_eq!(
+            (waited, wake.try_recv(), lease.take().unwrap().is_open()),
+            (false, Err(oneshot::error::TryRecvError::Empty), true)
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_deferred_command_checks_revision_after_waiting() {
+        let fixture = Fixture::new();
+        let (_owner, lease, mut wake) = fixture.publish(true).await;
+        let before = outbox(&fixture.mailbox.context);
+        let (waited, notices) = recorded_owner_message(
+            &fixture,
+            &format!("/deny {REQUEST}"),
+            || {},
+            Some(("mode.json", r#"{"mode":"closed-agent","revision":"later"}"#)),
+        )
+        .await;
+        assert!(waited && notices.is_empty());
+        assert_eq!(wake.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(lease.take().unwrap().is_open());
+        assert!(
+            outbox(&fixture.mailbox.context) == before,
+            "stale mode created an outbox record"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_deferred_command_checks_recipient_after_waiting() {
+        let fixture = Fixture::new();
+        let (_owner, lease, mut wake) = fixture.publish(true).await;
+        let before = outbox(&fixture.mailbox.context);
+        let (waited, notices) = recorded_owner_message(
+            &fixture,
+            &format!("/approve {REQUEST}"),
+            || {},
+            Some(("closed-agent-owner.json", r#"{"ownerQQ":43}"#)),
+        )
+        .await;
+        assert!(waited);
+        assert_eq!(wake.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(lease.take().unwrap().is_open());
+        assert!(
+            notices.is_empty(),
+            "notice sent to the previous owner after waiting"
+        );
+        assert!(
+            outbox(&fixture.mailbox.context) == before,
+            "stale owner created an outbox record"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_normal_approval_question_and_command_paths_remain_available() {
+        let fixture = Fixture::new();
+        for (approval, text, expected) in [
+            (true, format!("/approve {REQUEST}"), "/approve"),
+            (true, format!("/deny {REQUEST}"), "/deny"),
+            (false, "ordinary answer".into(), "ordinary answer"),
+        ] {
+            let (_owner, lease, mut wake) = fixture.publish(approval).await;
+            let (_, notices) = recorded_owner_message(&fixture, &text, || {}, None).await;
+            assert!(notices.is_empty());
+            assert_eq!(wake.try_recv(), Ok(()));
+            assert!(
+                matches!(lease.take().unwrap().state, PendingState::Accepted(value) if value == expected)
+            );
+        }
+        for (text, expected) in [("/approve", "没有待处理的请求"), ("/status", "白名单")]
+        {
+            let (_, notices) = recorded_owner_message(&fixture, text, || {}, None).await;
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0]["user_id"], 42);
+            assert!(notices[0]["message"].to_string().contains(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_mixed_case_deferred_command_never_falls_back_to_chat() {
+        let fixture = Fixture::new();
+        let context = &fixture.mailbox.context;
+        let mode = crate::social_state::mode_stamp(context).unwrap();
+        let text = format!("/ApPrOvE {REQUEST}");
+        assert_eq!(
+            crate::schedule::resolve_owner_approval_command(
+                context,
+                &context.load_config().unwrap(),
+                &mode,
+                OWNER_KEY,
+                "42",
+                &text,
+            ),
+            crate::schedule::OwnerApprovalOutcome::DeferToClosedAgent,
+        );
+        let empty = fixture
+            .mailbox
+            .answer_deferred(OWNER_KEY, &text, &mode, "42")
+            .await;
+        let (_owner, lease, mut wake) = fixture.publish(true).await;
+        fs::write(
+            fixture.root.join("data/closed-agent-owner.json"),
+            r#"{"ownerQQ":43}"#,
+        )
+        .unwrap();
+        let stale = fixture
+            .mailbox
+            .answer_deferred(OWNER_KEY, &text, &mode, "42")
+            .await;
+        assert_eq!(wake.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(lease.take().unwrap().is_open());
+        assert_eq!(empty, Answer::NoticeIfNoLegacy("没有待处理的请求。".into()));
+        assert!(!matches!(
+            stale,
+            Answer::Forward
+                | Answer::Notice(_)
+                | Answer::NoticeIfNoLegacy(_)
+                | Answer::NoticeAndForward(_)
+                | Answer::Accepted
+        ));
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_mixed_case_command_cannot_approve_or_answer_a_question() {
+        for (approval, command) in [(true, "/APPROVE"), (false, "/DeNy")] {
+            let fixture = Fixture::new();
+            let (_owner, lease, mut wake) = fixture.publish(approval).await;
+            let (_, notices) =
+                recorded_owner_message(&fixture, &format!("{command} {REQUEST}"), || {}, None)
+                    .await;
+            assert_eq!(wake.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            assert!(lease.take().unwrap().is_open());
+            assert_eq!(notices.len(), 1);
+            let expected = if approval {
+                approval_prompt(REQUEST)
+            } else {
+                "没有待处理的请求。".into()
+            };
+            assert!(notices[0]["message"].to_string().contains(&expected));
+        }
+    }
+
+    async fn verify_owner_command_recovery(while_waiting: bool) {
+        for recovery in ["same", "new owner", "new revision"] {
+            let fixture = Fixture::new();
+            let (_owner, lease, mut wake) = fixture.publish(true).await;
+            let config = fixture.root.join("config/config.json");
+            let saved = fs::read(&config).unwrap();
+            let before = outbox(&fixture.mailbox.context);
+            let (waited, notices) = receive_owner_message(
+                &fixture,
+                &format!("/approve {REQUEST}"),
+                || {
+                    if !while_waiting {
+                        fs::write(&config, "{").unwrap();
+                    }
+                },
+                while_waiting.then(|| (config.clone(), "{")),
+                Some(Box::new(|| {
+                    assert_eq!(wake.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                    assert!(fixture
+                        .mailbox
+                        .pending
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .is_open());
+                    fs::write(&config, &saved).unwrap();
+                    if recovery == "new owner" {
+                        fs::write(
+                            fixture.root.join("data/closed-agent-owner.json"),
+                            r#"{"ownerQQ":43}"#,
+                        )
+                        .unwrap();
+                    } else if recovery == "new revision" {
+                        fs::write(
+                            fixture.root.join("data/mode.json"),
+                            r#"{"mode":"closed-agent","revision":"later"}"#,
+                        )
+                        .unwrap();
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(waited, while_waiting);
+            assert!(notices.is_empty());
+            assert!(outbox(&fixture.mailbox.context) == before);
+            if recovery == "same" {
+                assert_eq!(wake.try_recv(), Ok(()));
+                assert!(
+                    matches!(lease.take().unwrap().state, PendingState::Accepted(reply) if reply == "/approve")
+                );
+            } else {
+                assert_eq!(wake.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                assert!(lease.take().unwrap().is_open());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_keeps_original_receipt_when_config_is_unreadable_before_deferral() {
+        verify_owner_command_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn owner_mailbox_keeps_original_receipt_when_config_is_unreadable_after_waiting() {
+        verify_owner_command_recovery(true).await;
     }
 
     #[test]

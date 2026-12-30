@@ -100,13 +100,37 @@ pub fn is_owner_key(cfg: &Value, key: &str) -> bool {
     crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key))
 }
 
-/// Closed-agent admits only the owner's private conversation; other modes use the allow list.
+/// Admin ownership is independent of the ordinary service list. A running chat worker
+/// must honor a narrower list before the supervisor replaces its launch arguments.
 pub fn allowed_in_mode(cfg: &Value, mode: crate::config::Mode, key: &str) -> bool {
-    if mode == crate::config::Mode::ClosedAgent {
-        is_owner_key(cfg, key)
-    } else {
-        allowed_key(cfg, key)
+    use crate::config::Mode;
+    match mode {
+        Mode::ClosedAgent => is_owner_key(cfg, key),
+        Mode::ChatOnly => crate::social_state::canonical_key(key)
+            .is_some_and(|storage| allowed_key(cfg, &storage) && crate::social_state::service_covers(cfg, &storage)),
+        Mode::Mimic => crate::social_state::mimic_admitted(cfg, key),
     }
+}
+
+/// A refusal is an ordinary reply, even when sent by an administrative command.
+pub(crate) fn ordinary_reply_allowed(cfg: &Value, mode: crate::config::Mode, key: &str) -> bool {
+    mode.is_companion() && allowed_in_mode(cfg, mode, key)
+}
+
+pub(crate) fn command_reply_guard(
+    context: &RuntimeContext, key: &str, sender: &str, administrator: bool,
+) -> Result<(), String> {
+    let (stamp, latest) = crate::social_state::current_policy_now(context)?;
+    if administrator {
+        if !crate::config::owner_id(&latest)
+            .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
+        {
+            return Err("administrator changed".into());
+        }
+    } else if !ordinary_reply_allowed(&latest, stamp.mode, key) {
+        return Err("conversation is not allowed".into());
+    }
+    Ok(())
 }
 
 /// Admitted numeric group IDs for `mode` when statically listed (`Some(ids)`), or `None` when
@@ -228,19 +252,7 @@ pub fn handle_update_command(
         .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender));
     let ob = onebot_of(context, &cfg)?;
     let say = |text: &str| -> Result<(), String> {
-        let guard = || {
-            let latest = context.load_config().map_err(str::to_string)?;
-            if administrator {
-                if !crate::config::owner_id(&latest)
-                    .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
-                {
-                    return Err("administrator changed".into());
-                }
-            } else if !allowed_key(&latest, key) {
-                return Err("conversation is not allowed".into());
-            }
-            Ok(())
-        };
+        let guard = || command_reply_guard(context, key, sender, administrator);
         let report = send_recorded(context, &ob, key, "chat", "update-command", text, 0, &guard);
         if report.error.is_some() || report.parts == 0 || report.confirmed != report.parts {
             return Err("update reply was not confirmed; no update approved".into());
@@ -930,7 +942,7 @@ fn send_recorded_inline<Locks>(
             return report;
         }
     };
-    let prepare = |recorded: &Recorded<'_>, idx: usize, report: &mut SendReport| {
+    let submit = |recorded: &Recorded<'_>, idx: usize, report: &mut SendReport, action: &str, payload: &Value| {
         let mut check = |stage| guard(stage).map_err(|why| {
             if report.error.is_none() {
                 report.guard_failure = Some(GuardFailure::Refused);
@@ -944,11 +956,14 @@ fn send_recorded_inline<Locks>(
         }
         let at = recorded.attempt(idx, None)
             .map_err(|error| format!("发送意图未能持久记录，未发送：{error}"))?;
-        // Stop or revocation may have arrived while the attempt was syncing.
-        if literal || matches!(purpose, "ack" | "reply" | "closed-agent" | "stopped") {
-            check(SendCheck::Dispatch)?;
-        }
-        Ok(at)
+        // The caller's guard owns the distinction between a chat reply and a
+        // separately authorized owner action. Recheck it after the durable attempt.
+        let pending = crate::recorded_send::guarded_submission(
+            context,
+            || check(SendCheck::Dispatch).map_err(|why| (409, why)),
+            || ob.transmit_payload(action, payload),
+        ).map_err(|(_, why)| why)?;
+        Ok((at, pending))
     };
     let fresh_cfg = (!literal && purpose == "reply")
         .then(|| context.load_config().ok())
@@ -1012,15 +1027,16 @@ fn send_recorded_inline<Locks>(
             }
         };
         report.parts = 1;
-        let attempt_ms = match prepare(&recorded, 0, &mut report) {
-            Ok(at) => at,
+        let payload = OneBot::forward_payload(&target, &nodes);
+        let (attempt_ms, pending) = match submit(&recorded, 0, &mut report, target.forward_action(), &payload) {
+            Ok(submission) => submission,
             Err(why) => {
                 report.record_cancellation(&recorded, 0, &why);
                 return report;
             }
         };
         let history = History { ob, kind, id_s };
-        let (outcome, format_rejection) = ob.send_forward_outcome(&target, &nodes);
+        let (outcome, format_rejection) = crate::onebot::PendingResponse::forward_outcome(pending);
         let settled = recorded.settle(
             0,
             attempt_ms,
@@ -1117,19 +1133,20 @@ fn send_recorded_inline<Locks>(
             report.record_cancellation(&recorded, idx, why);
             continue;
         }
-        let attempt_ms = match prepare(&recorded, idx, &mut report) {
-            Ok(at) => at,
+        let (payload, proof) = if literal {
+            (OneBot::literal_payload(&target, part), Proof::LiteralText(part))
+        } else {
+            (OneBot::segment_payload(&target, part, None, None), Proof::Text(part))
+        };
+        let (attempt_ms, pending) = match submit(&recorded, idx, &mut report, target.action(), &payload) {
+            Ok(submission) => submission,
             Err(why) => {
                 report.record_cancellation(&recorded, idx, &why);
                 stop = Some(why);
                 continue;
             }
         };
-        let (outcome, proof) = if literal {
-            (ob.send_payload_outcome(target.action(), &OneBot::literal_payload(&target, part)), Proof::LiteralText(part))
-        } else {
-            (ob.send_one_outcome(&target, part, None, None), Proof::Text(part))
-        };
+        let outcome = pending.and_then(crate::onebot::PendingResponse::outcome);
         let settled = recorded.settle(idx, attempt_ms, outcome, &history, proof, &confirmed_ids);
         report.delivery_unknown |= settled.state.needs_verification();
         report.unknown |= report.delivery_unknown || settled.record_error.is_some();
@@ -1430,14 +1447,20 @@ impl Hub {
         self.voice_stt = voice_stt;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_memory_gateway(&mut self, ob: OneBot) {
+        self.lookups.ob = ob.clone();
+        self.ob = ob;
+    }
+
     fn say(&self, cfg: &Value, key: &str, stamp: &crate::social_state::ModeStamp, text: &str) {
         let context = self.context.clone();
-        let guard_cfg = cfg.clone();
         let guard_key = key.to_string();
         let guard = move || -> Result<(), String> {
             if crate::social_state::mode_stamp(&context).as_ref() != Ok(stamp) {
                 return Err("模式已变化".to_string());
             }
+            let guard_cfg = context.load_config_in_mode(Some(stamp.mode)).map_err(str::to_string)?;
             if !allowed_in_mode(&guard_cfg, stamp.mode, &guard_key) {
                 return Err("会话或白名单已变化".to_string());
             }
@@ -1596,7 +1619,9 @@ impl Hub {
             }
         }
         let is_owner = crate::config::owner_id(cfg).is_some_and(|id| id.matches_sender(&sender_str));
+        let mut deferred_approval = false;
         if is_owner && inb.kind == "private" && crate::schedule::is_approval_command(&plain) {
+            use crate::schedule::OwnerApprovalOutcome;
             let ctx = self.context.clone();
             let cfg_copy = cfg.clone();
             let key_copy = key.clone();
@@ -1610,15 +1635,34 @@ impl Hub {
             })
             .await
             .map_err(|e| e.to_string())?;
-            if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
-                let context = self.context.clone();
-                let cfg = cfg.clone();
-                let stamp = inb.mode_stamp.clone();
-                tokio::task::spawn_blocking(move || {
-                    send_owner_approval_reply(&context, &cfg, &stamp, &key, &sender_str, &reply);
-                }).await.map_err(|error| error.to_string())?;
-                self.settle(inbound_key).await?;
-                return Ok(Outcome::Done);
+            match outcome {
+                OwnerApprovalOutcome::Reply(reply) => {
+                    let context = self.context.clone();
+                    let cfg = cfg.clone();
+                    let stamp = inb.mode_stamp.clone();
+                    tokio::task::spawn_blocking(move || {
+                        send_owner_approval_reply(
+                            &context,
+                            &cfg,
+                            &stamp,
+                            &key,
+                            &sender_str,
+                            &reply,
+                        );
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    self.settle(inbound_key).await?;
+                    return Ok(Outcome::Done);
+                }
+                OwnerApprovalOutcome::NotCommand => {
+                    if inb.mode_stamp.mode == crate::config::Mode::ClosedAgent {
+                        self.settle(inbound_key).await?;
+                        return Ok(Outcome::Done);
+                    }
+                }
+                OwnerApprovalOutcome::DeferToClosedAgent => deferred_approval = true,
+                OwnerApprovalOutcome::Pending(error) => return Ok(Outcome::Pending(error)),
             }
         }
         if is_owner
@@ -1644,22 +1688,41 @@ impl Hub {
                 use crate::harness::interactions::Answer;
                 let answer = if reset {
                     Answer::Forward
+                } else if deferred_approval {
+                    interactions
+                        .mailbox
+                        .answer_deferred(&key, &plain, &inb.mode_stamp, &sender_str)
+                        .await
                 } else {
                     interactions.mailbox.answer(&key, &plain, crate::closed_agent::GATE_WAIT).await
                 };
+                let notify = |text: &str| {
+                    let guard =
+                        || approval_reply_guard(&self.context, &inb.mode_stamp, &key, &sender_str);
+                    let report = send_recorded(
+                        &self.context,
+                        &self.ob,
+                        &key,
+                        "chat",
+                        "command",
+                        text,
+                        send_delay_ms(cfg),
+                        &guard,
+                    );
+                    if let Some(error) = report.error {
+                        println!("[chat] {key} 回复发送失败：{error}");
+                    }
+                };
                 let handled = match answer {
-                    Answer::Accepted => true,
-                    Answer::Notice(text) => {
-                        self.say(cfg, &key, &inb.mode_stamp, &text);
+                    Answer::Accepted | Answer::Ignored => true,
+                    Answer::Pending(error) => return Ok(Outcome::Pending(error)),
+                    Answer::Notice(text) | Answer::NoticeIfNoLegacy(text) => {
+                        notify(&text);
                         true
                     }
                     Answer::NoticeAndForward(text) => {
-                        self.say(cfg, &key, &inb.mode_stamp, &text);
+                        notify(&text);
                         false
-                    }
-                    Answer::NoticeIfNoLegacy(text) => {
-                        self.say(cfg, &key, &inb.mode_stamp, &text);
-                        true
                     }
                     Answer::Forward => false,
                 };
@@ -2098,7 +2161,9 @@ async fn worker_with_defer_counter(
                     FailureAttribution::AdmissionChanged => crate::turn_engine::ADMISSION_CHANGED,
                     FailureAttribution::AdmissionDeferred(message) => message.as_str(),
                 };
-                println!("[chat] ❌ {key} 回合失败：{error}");
+                if !matches!(attribution, FailureAttribution::AdmissionDeferred(_)) {
+                    println!("[chat] ❌ {key} 回合失败：{error}");
+                }
                 match &attribution {
                     FailureAttribution::AdmissionDeferred(_) => {
                         defer_retry!(job, "");
@@ -2243,6 +2308,55 @@ mod tests {
             assert_ne!(verdict, JobCheck::Valid, "{case}: the job ran without a provable epoch");
         }
         assert!(matches!(unreadable, JobCheck::Defer(_)), "an unreadable reset count must defer rather than run: {unreadable:?}");
+    }
+
+    #[test]
+    fn service_loss_first_list_fences_a_recordless_chat_across_readmission() {
+        let group = "group:42";
+        let kept = "private:7001";
+        let root = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-service-first-contact-")),
+            &json!({
+                "consoleToken":"fixture-service-first-contact",
+                "allowAllWhenEmpty":true, "allow":{"groups":[],"private":[7001]}
+            }),
+            &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let before = context.load_config().unwrap();
+        assert!(before.pointer("/rollout/rustGroups").is_none());
+        let job = |key| Job {
+            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), owner: false,
+            resets: crate::turn_ledger::reset_count(&context, key).ok(),
+            mode_stamp: crate::social_state::mode_stamp(&context).unwrap(),
+            admission: None, admission_retries: 0, control: None, pending: None,
+        };
+        let first = job(group);
+        let other = job(kept);
+        assert_eq!(stale_job(&context, &before, group, &first), JobCheck::Valid);
+        assert_eq!(stale_job(&context, &before, kept, &other), JobCheck::Valid);
+        assert!(crate::social_state::token(&context, group).unwrap().is_none());
+        let (status, reply) = crate::console::admin_request(&context, "POST", "/api/settings/set", Some(&json!({
+            "setting":"rollout.rustGroups", "value":[kept], "confirm":true
+        })));
+        assert_eq!(status, 200, "{reply}");
+        let narrowed = context.load_config().unwrap();
+        assert_eq!(narrowed["rollout"]["rustGroups"], json!([kept]));
+        assert_eq!(narrowed["allow"], before["allow"]);
+        let during = stale_job(&context, &narrowed, group, &first);
+        let (status, reply) = crate::console::admin_request(&context, "POST", "/api/conversations/scope", Some(&json!({
+            "conversation":group, "action":"admit", "confirm":true
+        })));
+        assert_eq!(status, 200, "{reply}");
+        let reopened = RuntimeContext::from_root(&root.0).unwrap();
+        let after = reopened.load_config().unwrap();
+        assert_eq!(after["rollout"]["rustGroups"], json!([kept, group]));
+        assert_eq!(stale_job(&reopened, &after, group, &job(group)), JobCheck::Valid);
+        assert_eq!(stale_job(&reopened, &after, kept, &other), JobCheck::Valid);
+        assert!(matches!(stale_job(&reopened, &after, group, &first), JobCheck::Stale(_)),
+            "a job queued before the first service restriction survived readmission");
+        assert!(matches!(during, JobCheck::Stale(_)));
     }
 
     /// Ticket 24 second fix round (Codex 6): under `allowAllWhenEmpty` a first-contact conversation
@@ -2583,6 +2697,30 @@ mod tests {
         std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
         (root, context)
+    }
+
+    #[test]
+    fn service_loss_transport_rechecks_chat_command_after_the_attempt_like_an_ack_or_reply() {
+        use crate::recorded_send::service_fixture;
+        for (id, purpose) in [(7121, "ack"), (7122, "reply"), (7123, "command")] {
+            let mode = crate::config::Mode::ChatOnly;
+            let (root, context, key) = service_fixture::group(id, mode);
+            let peer = crate::onebot::MemoryOneBot::new();
+            let ob = OneBot::in_memory(peer.clone());
+            let report = service_fixture::withdraw_during_attempt(&context, 0, || {
+                send_recorded(&context, &ob, &key, "chat", purpose, "pending", 0, &|| {
+                    let cfg = context.load_config().map_err(str::to_string)?;
+                    if allowed_in_mode(&cfg, mode, &key) { Ok(()) } else { Err("service withdrawn".into()) }
+                })
+            });
+            assert_eq!(peer.count("send_group_msg"), 0, "{purpose} reached the gateway");
+            assert_eq!(report.confirmed, 0);
+            assert!(report.guard_failure == Some(GuardFailure::Refused) && !report.unknown);
+            let reopened = RuntimeContext::from_root(&root.0).unwrap();
+            let rows = crate::send_outbox::read_records(&reopened).unwrap();
+            assert_eq!(rows.iter().map(|row| row["k"].as_str().unwrap()).collect::<Vec<_>>(),
+                ["intent", "attempt", "cancelled"]);
+        }
     }
 
     #[test]

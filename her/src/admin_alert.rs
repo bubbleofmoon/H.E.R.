@@ -322,6 +322,7 @@ impl<T: Send + 'static> Outbox<T> {
 #[derive(Clone)]
 enum AlertTarget {
     Plain,
+    ReminderApproval(crate::schedule::ApprovalNotice),
     PersonaUndo { id: String, application: String },
     Gaps(Vec<i64>),
     RouteAlert { chain_hash: String, episode: u64 },
@@ -357,7 +358,8 @@ fn deliver_private(job: PrivateJob) -> bool {
 
 fn release_stale_target(context: &RuntimeContext, key: &str, target: &AlertTarget, reason: &str) {
     match target {
-        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } => {}
+        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } | AlertTarget::ReminderApproval(_) => {
+        }
         AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
             if let Err(error) = crate::inbound::Journal::open(context)
                 .and_then(|j| j.release_gap_notice(gap_ids, false))
@@ -441,9 +443,34 @@ fn deliver_private_with(
             }
         }
     }
+    let checked = if let AlertTarget::ReminderApproval(notice) = &target {
+        match crate::schedule::ScheduleStore::new(&context).notice_config(notice) {
+            Ok(Some(cfg)) => Ok(cfg),
+            Ok(None) => {
+                note(
+                    &context,
+                    &key,
+                    Outcome::Skipped,
+                    "reminder approval is no longer pending",
+                );
+                return false;
+            }
+            Err(_) => {
+                note(
+                    &context,
+                    &key,
+                    Outcome::Failed,
+                    "reminder approval unavailable",
+                );
+                return false;
+            }
+        }
+    } else {
+        context.load_config()
+    };
     // Recheck the effective administrator before checkpointing or touching OneBot so a
     // stale queued alert cannot reach a previous owner or fail-open on unreadable config.
-    let latest = match context.load_config() {
+    let latest = match checked {
         Ok(latest) if owner_id(&latest) == Some(owner) => latest,
         Ok(_) => {
             release_stale_target(
@@ -467,7 +494,8 @@ fn deliver_private_with(
     // The queue admission is durable, but not a send attempt. Persist uncertainty
     // before touching the network, so a crash cannot automatically duplicate a send.
     match &target {
-        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } => {}
+        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } | AlertTarget::ReminderApproval(_) => {
+        }
         AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
             match crate::inbound::Journal::open(&context).and_then(|j| j.begin_gap_notice(gap_ids))
             {
@@ -507,7 +535,8 @@ fn deliver_private_with(
         .map_err(crate::onebot::SendError::NotCommitted)
         .and_then(|ob| ob.send_one_outcome(&crate::onebot::Target::Private(owner), &body, None, None).map(|_| ()));
     match &target {
-        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } => {}
+        AlertTarget::Plain | AlertTarget::PersonaUndo { .. } | AlertTarget::ReminderApproval(_) => {
+        }
         AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
             if let Err(error) = save_gap_notice_outcome(&context, gap_ids, &outcome) {
                 note(
@@ -594,6 +623,16 @@ pub(crate) fn flush_outbox_for_test() {
     }
 }
 
+#[cfg(test)]
+pub(crate) type HeldDelivery = Box<dyn FnOnce(crate::onebot::OneBot) -> bool>;
+#[cfg(test)]
+pub(crate) type PrivateSubmission = Box<dyn FnMut(&RuntimeContext, HeldDelivery)>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CAPTURE_PRIVATE_SUBMISSION: std::cell::Cell<Option<PrivateSubmission>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn send_private_job(
     context: &RuntimeContext,
     owner: i64,
@@ -608,6 +647,15 @@ fn send_private_job(
         key: key.clone(),
         target,
     };
+    #[cfg(test)]
+    if let Some(mut hold) = CAPTURE_PRIVATE_SUBMISSION.take() {
+        hold(
+            context,
+            Box::new(move |ob| deliver_private_with(job, |_| Ok(ob))),
+        );
+        CAPTURE_PRIVATE_SUBMISSION.set(Some(hold));
+        return true;
+    }
     let accepted = match &context.scenario {
         Some(binding) => {
             if context.dependency_url("onebot").is_none() {
@@ -808,7 +856,7 @@ pub(crate) fn send_owner_approval_notice(
     context: &RuntimeContext,
     cfg: &Value,
     text: &str,
-    key: &str,
+    notice: crate::schedule::ApprovalNotice,
 ) -> bool {
     let Some(owner) = owner_id(cfg) else {
         crate::safe_println!(
@@ -822,8 +870,8 @@ pub(crate) fn send_owner_approval_notice(
         context,
         owner,
         body,
-        key.to_string(),
-        AlertTarget::Plain,
+        format!("group-reminder:{}", notice.id),
+        AlertTarget::ReminderApproval(notice),
     )
 }
 

@@ -1002,6 +1002,344 @@ pub struct Journal {
     _drop_notify: NotifyOnDrop,
 }
 
+fn boundary_connection(context: &RuntimeContext, flags: OpenFlags) -> Result<Option<Connection>, String> {
+    const ERROR: &str = "inbound history boundary unavailable";
+    let path = context
+        .resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::WriteFile)
+        .map_err(|_| ERROR)?;
+    if !path.try_exists().map_err(|_| ERROR)? {
+        return Ok(None);
+    }
+    for name in ["inbound.db-wal", "inbound.db-shm", "inbound.db-journal"] {
+        context
+            .resolve_path(RuntimeArea::Data, name, PathIntent::WriteFile)
+            .map_err(|_| ERROR)?;
+    }
+    let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(|_| ERROR)?;
+    conn.busy_timeout(Duration::ZERO).map_err(|_| ERROR)?;
+    Ok(Some(conn))
+}
+
+fn journal_id(db: &Connection) -> Result<Option<String>, String> {
+    // One snapshot also on ordinary opens racing initial migration.
+    let fields: (Option<String>, Option<String>) = db.query_row(
+        "SELECT (SELECT CAST(value AS TEXT) FROM inbound_meta WHERE key='journal_id_version'),
+                (SELECT CAST(value AS TEXT) FROM inbound_meta WHERE key='journal_id')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|_| INVALID_RESET)?;
+    match fields {
+        (None, None) => Ok(None),
+        (Some(version), Some(id)) if version == "1"
+            && id.strip_prefix("journal-").is_some_and(|hex| crate::console_auth::decode_digest::<12>(hex).is_some()) =>
+        {
+            Ok(Some(id))
+        }
+        _ => Err(INVALID_RESET.into()),
+    }
+}
+
+// A byte-for-byte copy carries the same internal ID. Verify the single-link
+// file separately, including when a legacy journal has no internal ID yet.
+fn journal_file_id(path: &std::path::Path) -> Result<String, String> {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        // Closing an extra descriptor can release this process's SQLite locks.
+        let meta = std::fs::symlink_metadata(path).map_err(|_| INVALID_RESET)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(INVALID_RESET.into());
+        }
+        format!("unix:{}:{}", meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let identity = {
+        let file = crate::guarded_fs::open_protected_file(path).map_err(|_| INVALID_RESET)?
+            .ok_or(INVALID_RESET)?;
+        let (volume, id) = crate::guarded_file::file_identity(&file).map_err(|_| INVALID_RESET)?;
+        format!("win:{volume}:{id}")
+    };
+    Ok(format!("file-{:x}", Sha256::digest(identity)))
+}
+
+// A new database cannot inherit any sidecar. For an existing database,
+// SQLite may use only ordinary single-link siblings inside the selected root.
+fn reset_sidecars(path: &std::path::Path, existing: bool) -> Result<(), String> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let sidecar = std::path::Path::new(&name);
+        match std::fs::symlink_metadata(sidecar) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) if existing => { journal_file_id(sidecar)?; }
+            _ => return Err(INVALID_RESET.into()),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn global_reset_boundary(context: &RuntimeContext) -> Result<(i64, String, Option<String>), String> {
+    let path = context.resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::ReadOptionalFile)
+        .map_err(|_| INVALID_RESET)?;
+    if !path.try_exists().map_err(|_| INVALID_RESET)? {
+        reset_sidecars(&path, false)?;
+        return Ok((0, "absent".into(), None));
+    }
+    reset_sidecars(&path, true)?;
+    let file = journal_file_id(&path)?;
+    let conn = boundary_connection(context, OpenFlags::SQLITE_OPEN_READ_ONLY)?.ok_or(INVALID_RESET)?;
+    let tx = conn.unchecked_transaction().map_err(|_| INVALID_RESET)?;
+    let cutoff = receipt_sequence(&tx)?;
+    let (id, _) = reset_metadata(&tx)?;
+    if journal_file_id(&path)? != file {
+        return Err(INVALID_RESET.into());
+    }
+    Ok(match id {
+        Some(id) => (cutoff, id, Some(file)),
+        None => (cutoff, file, None),
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn global_reset_cutoff(context: &RuntimeContext) -> Result<i64, String> {
+    global_reset_boundary(context).map(|(cutoff, _, _)| cutoff)
+}
+
+// Inspect SQLite's own metadata before permitting migration. A view with
+// matching column names cannot provide the journal's allocation or dedup rules.
+fn journal_table(db: &Connection, name: &str) -> Result<bool, String> {
+    let regular = db.query_row(
+        "SELECT type='table' AND rootpage>0 FROM main.sqlite_schema
+         WHERE name=?1 COLLATE NOCASE AND type IN ('table','view')",
+        [name],
+        |row| row.get::<_, bool>(0),
+    ).optional().map_err(|_| INVALID_RESET)?;
+    match regular {
+        Some(false) => Err(INVALID_RESET.into()),
+        other => Ok(other.is_some()),
+    }
+}
+
+fn journal_key(db: &Connection, table: &str, key: &str) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_index_list(?1) AS idx
+             JOIN pragma_index_info(idx.name) AS col
+             WHERE idx.[unique]=1 AND idx.partial=0
+             GROUP BY idx.name HAVING COUNT(*)=1 AND MIN(col.name)=?2 COLLATE NOCASE
+         )",
+        params![table, key],
+        |row| row.get(0),
+    ).map_err(|_| INVALID_RESET.into())
+}
+
+fn check_event_table(db: &Connection) -> Result<(), String> {
+    const TABLE: &str = "inbound_events";
+    if !journal_table(db, TABLE)? || !journal_key(db, TABLE, "event_key")? {
+        return Err(INVALID_RESET.into());
+    }
+    // Only the original eight columns are mandatory. Later media and
+    // admission columns can be absent until ordinary schema migration.
+    let required = [
+        "seq", "event_key", "conversation", "origin", "stage", "received_ms", "updated_ms", "raw",
+    ];
+    for name in required {
+        let (kind, _, non_null, primary, auto) = db.column_metadata(Some("main"), TABLE, name)
+            .map_err(|_| INVALID_RESET)?;
+        let expected = match name {
+            "seq" | "received_ms" | "updated_ms" => "INTEGER",
+            _ => "TEXT",
+        };
+        if !kind.is_some_and(|s| s.as_bytes().eq_ignore_ascii_case(expected.as_bytes()))
+            || (name == "seq" && !(primary && auto))
+            || (name != "seq" && !non_null)
+        {
+            return Err(INVALID_RESET.into());
+        }
+    }
+    Ok(())
+}
+
+// Retention can remove the newest finished event. AUTOINCREMENT retains the
+// last allocated sequence, even when there are no longer any visible rows.
+fn receipt_sequence(db: &Connection) -> Result<i64, String> {
+    check_event_table(db)?;
+    let (count, allocated, retained, invalid): (i64, Option<i64>, i64, bool) = db
+        .query_row(
+            "SELECT COUNT(*), MAX(seq), (SELECT COALESCE(MAX(seq),0) FROM inbound_events),
+                    EXISTS(SELECT 1 FROM inbound_events WHERE seq<=0)
+             FROM sqlite_sequence WHERE name='inbound_events'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|_| INVALID_RESET)?;
+    if invalid {
+        return Err(INVALID_RESET.into());
+    }
+    match (count, allocated) {
+        (0, None) if retained == 0 => Ok(0),
+        (1, Some(seq)) if seq >= retained && seq >= 0 => Ok(seq),
+        _ => Err(INVALID_RESET.into()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResetCutoff<'a> {
+    Bound(i64, &'a str, Option<&'a str>),
+    FirstUse(&'a str),
+    Sequence(i64),
+    ReceivedAt(i64),
+}
+
+impl ResetCutoff<'_> {
+    fn receipt(self) -> ResetCutoff<'static> {
+        match self {
+            Self::Bound(n, ..) | Self::Sequence(n) => ResetCutoff::Sequence(n),
+            Self::FirstUse(_) => ResetCutoff::Sequence(0),
+            Self::ReceivedAt(at) => ResetCutoff::ReceivedAt(at),
+        }
+    }
+
+    fn verify_path(self, path: &std::path::Path) -> Result<(), String> {
+        let expected = match self {
+            // Older tagged markers have only the internal ID. Keep checking
+            // the link count even when there is no original file ID to compare.
+            Self::Bound(_, id, file) => file.or_else(|| id.starts_with("file-").then_some(id)),
+            _ => None,
+        };
+        let actual = journal_file_id(path)?;
+        if expected.is_some_and(|file| file != actual) {
+            return Err(INVALID_RESET.into());
+        }
+        reset_sidecars(path, true)
+    }
+
+    fn verify(self, db: &Connection) -> Result<Option<ResetReceipt>, String> {
+        let path: String = db.query_row(
+            "SELECT file FROM pragma_database_list WHERE name='main'", [], |row| row.get(0),
+        ).map_err(|_| INVALID_RESET)?;
+        self.verify_path(std::path::Path::new(&path))?;
+        let (id, receipt) = reset_metadata(db)?;
+        if let Self::Bound(_, expected, _) = self {
+            if !expected.starts_with("file-") && id.as_deref() != Some(expected) {
+                return Err(INVALID_RESET.into());
+            }
+        }
+        // All formats require a coherent allocator. A legacy receipt time
+        // supplies no sequence floor and still selects events by received_ms.
+        let allocated = receipt_sequence(db)?;
+        if matches!(self.receipt(), Self::Sequence(required) if required < 0 || allocated < required) {
+            return Err(INVALID_RESET.into());
+        }
+        Ok(receipt)
+    }
+
+    fn verify_pending(self, db: &Connection, epoch: &str, seq: i64) -> Result<(), String> {
+        if let Some(prior) = self.verify(db)? {
+            if prior.seq > seq
+                || (prior.seq == seq) != (prior.epoch == epoch)
+                || (prior.seq == seq && prior.cutoff.is_some_and(|c| c != self.receipt()))
+            {
+                return Err(INVALID_RESET.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_committed(self, db: &Connection, epoch: &str, seq: i64) -> Result<(), String> {
+        match self.verify(db)? {
+            Some(r) if r.seq == seq && r.epoch == epoch && r.cutoff == Some(self.receipt()) => Ok(()),
+            _ => Err(INVALID_RESET.into()),
+        }
+    }
+}
+
+const RESET_SEQ: &str = "last_global_reset_seq";
+const RESET_EPOCH: &str = "last_global_reset_epoch";
+const RESET_THROUGH: &str = "last_global_reset_unstamped_through";
+const RESET_AT: &str = "last_global_reset_unstamped_at";
+const INVALID_RESET: &str = "inbound reset evidence unavailable";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_RESET_JOURNAL_CREATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_RESET_JOURNAL_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ResetReceipt {
+    seq: i64,
+    epoch: String,
+    cutoff: Option<ResetCutoff<'static>>,
+}
+
+// A pre-upgrade journal can lack this table. A present table must support
+// unambiguous keys, the identity pair and any previous reset receipt.
+fn reset_metadata(db: &Connection) -> Result<(Option<String>, Option<ResetReceipt>), String> {
+    const TABLE: &str = "inbound_meta";
+    if !journal_table(db, TABLE)? {
+        return Ok((None, None));
+    }
+    let (key, _, _, primary, _) = db.column_metadata(Some("main"), TABLE, "key")
+        .map_err(|_| INVALID_RESET)?;
+    let (value, _, non_null, _, _) = db.column_metadata(Some("main"), TABLE, "value")
+        .map_err(|_| INVALID_RESET)?;
+    if !primary || !non_null || !journal_key(db, TABLE, "key")?
+        || !key.is_some_and(|s| s.as_bytes().eq_ignore_ascii_case(b"TEXT"))
+        || !value.is_some_and(|s| s.as_bytes().eq_ignore_ascii_case(b"INTEGER")
+            || s.as_bytes().eq_ignore_ascii_case(b"TEXT"))
+    {
+        return Err(INVALID_RESET.into());
+    }
+    Ok((journal_id(db)?, reset_receipt(db)?))
+}
+
+fn reset_receipt(db: &Connection) -> Result<Option<ResetReceipt>, String> {
+    // Existing journals have INTEGER or TEXT affinity. Convert to text first
+    // and parse strictly: SQLite's numeric casts accept malformed prefixes.
+    let get = |key: &str| {
+        db.query_row("SELECT CAST(value AS TEXT) FROM inbound_meta WHERE key=?1", [key], |row| {
+            row.get::<_, String>(0)
+        }).optional().map_err(|_| INVALID_RESET)
+    };
+    let number = |raw: String| {
+        raw.parse::<i64>().ok().filter(|n| *n >= 0 && n.to_string() == raw).ok_or(INVALID_RESET)
+    };
+    let cutoff = match (get(RESET_THROUGH)?, get(RESET_AT)?) {
+        (Some(seq), None) => Some(ResetCutoff::Sequence(number(seq)?)),
+        (None, Some(at)) => Some(ResetCutoff::ReceivedAt(number(at)?)),
+        (None, None) => None, // pre-cutoff journal
+        _ => return Err(INVALID_RESET.into()),
+    };
+    match (get(RESET_SEQ)?, get(RESET_EPOCH)?) {
+        (None, None) if cutoff.is_none() => Ok(None),
+        (Some(seq), Some(epoch)) if !epoch.trim().is_empty() => {
+            let seq = number(seq)?;
+            if seq == 0 || cutoff == Some(ResetCutoff::ReceivedAt(0)) {
+                return Err(INVALID_RESET.into());
+            }
+            Ok(Some(ResetReceipt { seq, epoch, cutoff }))
+        }
+        _ => Err(INVALID_RESET.into()),
+    }
+}
+
+pub(crate) fn verify_reset_receipt(
+    context: &RuntimeContext,
+    epoch: &str,
+    seq: i64,
+    cutoff: ResetCutoff<'_>,
+) -> Result<(), String> {
+    let path = context.resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::ReadFile)
+        .map_err(|_| INVALID_RESET)?;
+    cutoff.verify_path(&path)?;
+    let db = boundary_connection(context, OpenFlags::SQLITE_OPEN_READ_ONLY)?.ok_or(INVALID_RESET)?;
+    let tx = db.unchecked_transaction().map_err(|_| INVALID_RESET)?;
+    cutoff.verify_committed(&tx, epoch, seq)
+}
+
 /// Snapshot the in-flight, live admissions at an explicit history cutover. Admission
 /// takes the social gate after journaling, so any later arrival belongs to the new
 /// generation. Do not mutate the journal or wait here for its normal writer.
@@ -1009,25 +1347,10 @@ pub(crate) fn pending_for_clear(
     context: &RuntimeContext,
     key: &str,
 ) -> Result<Vec<String>, String> {
-    use crate::runtime::{PathIntent, RuntimeArea};
     const ERROR: &str = "inbound history boundary unavailable";
-    let path = context
-        .resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::WriteFile)
-        .map_err(|_| ERROR)?;
-    if !path.try_exists().map_err(|_| ERROR)? {
+    let Some(mut conn) = boundary_connection(context, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
         return Ok(Vec::new());
-    }
-    for name in ["inbound.db-wal", "inbound.db-shm", "inbound.db-journal"] {
-        context
-            .resolve_path(RuntimeArea::Data, name, PathIntent::WriteFile)
-            .map_err(|_| ERROR)?;
-    }
-    let mut conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| ERROR)?;
-    conn.busy_timeout(Duration::ZERO).map_err(|_| ERROR)?;
+    };
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| ERROR)?;
@@ -1046,6 +1369,84 @@ impl Journal {
     /// 打开选定运行目录下的入站库。失败必须阻止启动：没有持久化就不能声称已确认接收。
     pub fn open(context: &RuntimeContext) -> Result<Self, String> {
         Self::open_with_timeout(context, DEFAULT_BUSY_TIMEOUT)
+    }
+
+    pub(crate) fn open_for_global_reset(
+        context: &RuntimeContext,
+        epoch: &str,
+        seq: i64,
+        cutoff: ResetCutoff<'_>,
+    ) -> Result<Self, String> {
+        let required = match cutoff {
+            ResetCutoff::Bound(..) => true,
+            ResetCutoff::Sequence(n) => n > 0,
+            ResetCutoff::FirstUse(_) | ResetCutoff::ReceivedAt(_) => false,
+        };
+        let path = context.resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::ReadOptionalFile)
+            .map_err(|_| INVALID_RESET)?;
+        let created = if !required && !path.try_exists().map_err(|_| INVALID_RESET)? {
+            Some(Self::publish_reset_journal(context, &path)?)
+        } else {
+            None
+        };
+        cutoff.verify_path(&path)?;
+        let conn = boundary_connection(context, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+            .ok_or(INVALID_RESET)?;
+        // Check all the old evidence in a single snapshot on the selected
+        // handle before initialization can install tables or a journal ID.
+        {
+            let tx = conn.unchecked_transaction().map_err(|_| INVALID_RESET)?;
+            cutoff.verify_pending(&tx, epoch, seq)?;
+            if let Some((file, id)) = created {
+                if journal_file_id(&path)? != file || journal_id(&tx)? != Some(id) {
+                    return Err(INVALID_RESET.into());
+                }
+            }
+            tx.commit().map_err(|_| INVALID_RESET)?;
+        }
+        Self::init(conn, Duration::ZERO)
+    }
+
+    // Build a complete journal outside the destination. A crash before
+    // publication leaves the destination absent, so recovery can retry without
+    // ever adopting an empty or partially initialized file from another owner.
+    fn publish_reset_journal(
+        context: &RuntimeContext,
+        path: &std::path::Path,
+    ) -> Result<(String, String), String> {
+        reset_sidecars(path, false)?;
+        let stage = crate::guarded_file::stage_once(path, &mut std::io::empty())
+            .map_err(|error| error.to_string())?;
+        let file = journal_file_id(stage.temp())?;
+        reset_sidecars(stage.temp(), false)?;
+        let conn = Connection::open_with_flags(
+            stage.temp(),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ).map_err(|_| INVALID_RESET)?;
+        let journal = Self::init(conn, Duration::ZERO)?;
+        let id = journal_id(&journal.conn)?.ok_or(INVALID_RESET)?;
+        let checkpoint: (i64, i64, i64) = journal.conn.query_one(
+            "PRAGMA wal_checkpoint(TRUNCATE)", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(|_| INVALID_RESET)?;
+        if checkpoint != (0, 0, 0) {
+            return Err(INVALID_RESET.into());
+        }
+        journal.conn.close().map_err(|_| INVALID_RESET)?;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RESET_JOURNAL_CREATE.take() {
+            hook();
+        }
+        stage.publish_new_once(|candidate, target| {
+            let selected = context.resolve_path(RuntimeArea::Data, DB_NAME, PathIntent::WriteFile)
+                .map_err(|_| INVALID_RESET)?;
+            if selected != target || journal_file_id(candidate)? != file {
+                return Err(INVALID_RESET.into());
+            }
+            reset_sidecars(candidate, false)?;
+            reset_sidecars(target, false)
+        }).map_err(|error| error.to_string())?;
+        Ok((file, id))
     }
 
     fn open_with_timeout(context: &RuntimeContext, timeout: Duration) -> Result<Self, String> {
@@ -1071,6 +1472,19 @@ impl Journal {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        // A version without its ID (or vice versa) is damaged evidence.
+        // Recheck under the writer so concurrent first opens mint only one ID.
+        if journal_id(&conn)?.is_none() {
+            let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            if journal_id(&tx)?.is_none() {
+                tx.execute(
+                    "INSERT INTO inbound_meta(key,value) VALUES('journal_id_version',1),('journal_id',?1)",
+                    [crate::turn_ledger::mint_id("journal-")],
+                ).map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+        }
         let event_migrations = [
             ("transcript", "TEXT"),
             ("emotion", "TEXT"),
@@ -1567,78 +1981,48 @@ impl Journal {
 
     pub(crate) fn settle_for_global_reset(
         &self,
-        reset_epoch: &str,
-        current_epoch: &str,
-        reset_seq: i64,
-        reset_at_ms: i64,
+        epoch: &str,
+        seq: i64,
+        cutoff: ResetCutoff<'_>,
         now: i64,
-        still_latest: impl FnOnce() -> Result<bool, String>,
     ) -> Result<(), String> {
-        self.settle_for_global_reset_inner(
-            reset_epoch,
-            current_epoch,
-            reset_seq,
-            reset_at_ms,
-            now,
-            still_latest,
-        )
-        .map_err(JournalError::into_string)
-    }
-
-    fn settle_for_global_reset_inner(
-        &self,
-        reset_epoch: &str,
-        current_epoch: &str,
-        reset_seq: i64,
-        reset_at_ms: i64,
-        now: i64,
-        still_latest: impl FnOnce() -> Result<bool, String>,
-    ) -> Result<(), JournalError> {
-        let tx = self.immediate_tx_inner()?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS inbound_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )",
-        )
-        .map_err(JournalError::from_sqlite)?;
-        let last_seq: Option<i64> = tx
-            .query_row(
-                "SELECT CAST(value AS INTEGER) FROM inbound_meta WHERE key = 'last_global_reset_seq'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(JournalError::from_sqlite)?;
-        if last_seq.is_some_and(|seq| seq > reset_seq) {
-            return Ok(());
-        }
-        if !still_latest().map_err(JournalError::Other)? {
-            return Ok(());
-        }
+        let tx = self.immediate_tx()?;
+        cutoff.verify_pending(&tx, epoch, seq)?;
+        let (key, value, obsolete, prior_epoch) = match cutoff {
+            ResetCutoff::Bound(n, ..) | ResetCutoff::Sequence(n) => (RESET_THROUGH, n, RESET_AT, None),
+            ResetCutoff::FirstUse(prior) => (RESET_THROUGH, 0, RESET_AT, Some(prior)),
+            ResetCutoff::ReceivedAt(at) => (RESET_AT, at, RESET_THROUGH, None),
+        };
+        // decode_admission uses mode presence, even when the first epoch is "".
+        // On first use only the previous root proves a delayed admission is
+        // obsolete. An unstamped input has no such evidence at cutoff zero.
         tx.execute(
-            "UPDATE inbound_events
-             SET stage = 'handled', updated_ms = ?1
-             WHERE stage IN ('received', 'processing', 'interrupted')
-               AND (
-                   (admission_reset_epoch IS NOT NULL AND admission_reset_epoch <> ?2 AND admission_reset_epoch <> ?4)
-                   OR (admission_reset_epoch IS NULL AND received_ms <= ?3)
-               )",
-            params![now, reset_epoch, reset_at_ms, current_epoch],
-        )
-        .map_err(JournalError::from_sqlite)?;
-        for (meta_k, meta_v) in [
-            ("last_global_reset_seq", reset_seq.to_string()),
-            ("last_global_reset_epoch", reset_epoch.to_string()),
+            "UPDATE inbound_events SET stage='handled', updated_ms=?1
+             WHERE stage IN ('received','processing','interrupted') AND (
+                 (admission_mode IS NOT NULL AND COALESCE(admission_reset_epoch,'') <> ?2
+                  AND (?5 IS NULL OR COALESCE(admission_reset_epoch,'') = ?5))
+                 OR (admission_mode IS NULL AND ?5 IS NULL AND (CASE WHEN ?3 THEN seq ELSE received_ms END) <= ?4)
+             )",
+            params![now, epoch, key == RESET_THROUGH, value, prior_epoch],
+        ).map_err(db_err)?;
+        tx.execute("DELETE FROM inbound_meta WHERE key=?1", [obsolete]).map_err(db_err)?;
+        for (name, value) in [
+            (RESET_SEQ, seq.to_string()),
+            (RESET_EPOCH, epoch.to_owned()),
+            (key, value.to_string()),
         ] {
             tx.execute(
-                "INSERT INTO inbound_meta(key, value) VALUES(?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![meta_k, meta_v],
-            )
-            .map_err(JournalError::from_sqlite)?;
+                "INSERT INTO inbound_meta(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![name, value],
+            ).map_err(db_err)?;
         }
-        tx.commit().map_err(JournalError::from_sqlite)
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RESET_JOURNAL_COMMIT.take() {
+            hook();
+        }
+        cutoff.verify_committed(&tx, epoch, seq)?;
+        tx.commit().map_err(db_err)
     }
 
     fn admissions_for_keys_inner(

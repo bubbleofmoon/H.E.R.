@@ -569,14 +569,46 @@ impl Tools {
         }
         // Use the same gate as mode, token and settings writers. Wait first, then recheck the turn.
         let reminder = super::reminders::NAMES.contains(&call.fn_name.as_str());
-        let _gate = if reminder {
-            match crate::social_state::acquire_config_gate(&authority.context) {
-                Ok(gate) => gate,
-                Err(_) => return error("暂时无法处理提醒，请稍后再试"),
+        if reminder {
+            if !self.definitions.iter().any(|tool| tool["name"] == call.fn_name) {
+                return error("tool is no longer enabled");
             }
-        } else {
-            None
-        };
+            let Ok(gate) = crate::social_state::acquire_config_gate(&authority.context) else {
+                return error("暂时无法处理提醒，请稍后再试");
+            };
+            let Ok(selection) = crate::social_state::mode_stamp_now(&authority.context) else {
+                return error("tool authority changed");
+            };
+            let Ok(cfg) = crate::schedule::reminder_config(&authority.context, &selection) else {
+                return error("tool authority changed");
+            };
+            if authority.check_with(&authority.context, &cfg, selection.mode).is_err() {
+                return error("tool authority changed");
+            }
+            // Rebuilding the whole menu would consult unrelated voice and
+            // learning settings while the social gate is held.
+            if !authority.profile.allows_configured_tool(
+                Some(&authority.context),
+                &cfg,
+                Some(&authority.conversation),
+                &call.fn_name,
+            ) {
+                return error("tool is no longer enabled");
+            }
+            let (response, pending) = super::reminders::dispatch(
+                &authority.context, &selection, &cfg, &authority.conversation, &call.fn_name, args,
+            );
+            drop(gate);
+            if let Some(approval) = pending {
+                super::reminders::notify_owner_group_approval(
+                    &authority.context,
+                    &selection,
+                    &cfg,
+                    &approval,
+                );
+            }
+            return response;
+        }
         if matches!(call.fn_name.as_str(), "history_lookup" | "qq_get_message_detail")
             && (args["key"] != authority.conversation || args["token"] != authority.token)
         {
@@ -593,15 +625,6 @@ impl Tools {
             .any(|d| d["name"] == call.fn_name)
         {
             return error("tool is no longer enabled");
-        }
-        if reminder {
-            return super::reminders::dispatch(
-                &authority.context,
-                &cfg,
-                &authority.conversation,
-                &call.fn_name,
-                args,
-            );
         }
         if call.fn_name == PERSONA_SUGGEST_EDIT {
             let active = self.active_route();
@@ -802,8 +825,8 @@ impl Authority {
         })
     }
 
-    /// The current mode, allow-list, owner (through the profile) and token must all still be the
-    /// admitted ones.
+    /// The current mode, permissions, service list, owner profile and token must still
+    /// authorize this turn at each tool and model submission.
     fn check(&self) -> Result<(), CheckError> {
         if crate::restore::recovery_pending(&self.context) {
             return Err(CheckError::Unavailable(crate::restore::RECOVERY_REASON.into()));
@@ -828,7 +851,7 @@ impl Authority {
             ));
         }
         let allowed = if mode == crate::config::Mode::Mimic {
-            crate::social_state::inbound_admitted(cfg, &self.conversation)
+            crate::social_state::mimic_admitted(cfg, &self.conversation)
                 && crate::config::social_v2_enabled(cfg)
                 && context
                     .read_social_state()
@@ -1090,6 +1113,48 @@ mod tests {
     }
 
     #[test]
+    fn reminder_dispatch_checks_only_the_captured_and_current_tool() {
+        use crate::config::Mode;
+        use crate::settings::BEFORE_FRESH_SCHEMA_CHECK;
+
+        let fixture = Fixture::new("reminder-dispatch", "mimic");
+        fixture.edit_config(|cfg| cfg["socialV2"] = json!({"voice":{"enabled":true},"tools":{"sendVoice":true}}));
+        let tools = fixture.capture(Mode::Mimic, OWNER_KEY).unwrap();
+        let list = call("reminder_list", json!({}));
+        let args = tools.prepare(&list).unwrap();
+        // A version-zero SQLite header with an empty schema exercises the real
+        // settings reader, including any extra voice or learning policy reads.
+        rusqlite::Connection::open(fixture.context.data_dir().join("settings.db")).unwrap()
+            .execute_batch("CREATE TABLE probe(n); DROP TABLE probe;").unwrap();
+        struct Restore(Option<Box<dyn FnOnce()>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BEFORE_FRESH_SCHEMA_CHECK.set(self.0.take());
+            }
+        }
+        let restore = Restore(BEFORE_FRESH_SCHEMA_CHECK.take());
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = reads.clone();
+        BEFORE_FRESH_SCHEMA_CHECK.set(Some(Box::new(move || {
+            seen.set(1);
+            BEFORE_FRESH_SCHEMA_CHECK.set(Some(Box::new(move || seen.set(2))));
+        })));
+        let listed = tools.dispatch(&list, &args);
+        drop(restore);
+        assert_eq!(reminder_payload(listed)["items"], json!([]));
+
+        let mut omitted = tools.clone();
+        omitted.definitions.retain(|d| d["name"] != list.fn_name);
+        let refused = omitted.dispatch(&list, &args);
+        fixture.set_mode("chatonly");
+        assert_eq!(refusal_text(&tools.dispatch(&list, &args)), "tool authority changed");
+        let mut chat = fixture.capture(Mode::ChatOnly, OWNER_KEY).unwrap();
+        chat.definitions.clone_from(&tools.definitions);
+        assert_eq!(refusal_text(&chat.dispatch(&list, &args)), "tool is no longer enabled");
+        assert_eq!((reads.get(), refused["isError"] == true), (1, true));
+    }
+
+    #[test]
     fn reminder_tools_manage_the_admitted_private_conversation() {
         let fixture = Fixture::new("reminder-tools", "reserved2");
         fixture.edit_config(|cfg| cfg["time"] = json!({"zone": "Asia/Shanghai"}));
@@ -1152,6 +1217,296 @@ mod tests {
             rendered.contains("小张") && rendered.contains("记得交周报"),
             "rendered reminder line must include target member info: {rendered}"
         );
+    }
+
+    struct HeldNotice {
+        social_free: bool,
+        schedule_free: bool,
+        saved_ids: Vec<String>,
+        deliver: crate::admin_alert::HeldDelivery,
+    }
+
+    fn capture_notices(tools: &Tools, name: &str, args: Value) -> (Value, Vec<HeldNotice>) {
+        use crate::admin_alert::{PrivateSubmission, CAPTURE_PRIVATE_SUBMISSION};
+        struct Restore(Option<PrivateSubmission>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CAPTURE_PRIVATE_SUBMISSION.set(self.0.take());
+            }
+        }
+        let _restore = Restore(CAPTURE_PRIVATE_SUBMISSION.take());
+        let jobs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = jobs.clone();
+        CAPTURE_PRIVATE_SUBMISSION.set(Some(Box::new(move |context, deliver| {
+            let social_free = crate::conversation_state::try_acquire(context).is_ok();
+            let schedule_free = context
+                .open_locked_file(crate::runtime::RuntimeArea::Data, "locks/schedule.lock")
+                .is_ok();
+            let saved_ids = crate::schedule::ScheduleStore::new(context)
+                .pending_approvals()
+                .unwrap()
+                .into_iter()
+                .map(|approval| approval.id)
+                .collect();
+            captured.borrow_mut().push(HeldNotice {
+                social_free,
+                schedule_free,
+                saved_ids,
+                deliver,
+            });
+        })));
+        let outcome = reminder_call(tools, name, args);
+        (outcome, jobs.take())
+    }
+
+    #[test]
+    fn reminder_owner_notice_follows_persistence_outside_both_gates() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        let fixture = Fixture::new("approval-notice-gates", "mimic");
+        let tools = fixture
+            .capture(crate::config::Mode::Mimic, GROUP_KEY)
+            .unwrap();
+        let create = || {
+            capture_notices(
+                &tools,
+                "reminder_create",
+                json!({
+                    "text":"fixture", "at":crate::parity_clock::now_ms() + 120_000
+                }),
+            )
+        };
+        let locked = fixture
+            .context
+            .open_locked_file(crate::runtime::RuntimeArea::Data, "locks/schedule.lock")
+            .unwrap();
+        let (refused, none) = create();
+        drop(locked);
+        assert!(refused["isError"] == true && none.is_empty());
+        let (reply, mut jobs) = create();
+        let pending = reminder_payload(reply);
+        assert_eq!(jobs.len(), 1);
+        let notice = jobs.pop().unwrap();
+        assert_eq!(notice.saved_ids.len(), 1);
+        assert_eq!(pending["requestId"], notice.saved_ids[0]);
+        let transport = MemoryOneBot::new();
+        assert!((notice.deliver)(OneBot::in_memory(transport.clone())));
+        assert_eq!(transport.calls_for("send_private_msg").len(), 1);
+        assert!(
+            notice.social_free && notice.schedule_free,
+            "notice submitted under a writer gate"
+        );
+    }
+
+    #[test]
+    fn reminder_owner_notice_rechecks_recipient_and_approval_after_queueing() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        let mut unexpected = Vec::new();
+        for transition in ["owner", "denied", "retired"] {
+            let fixture = Fixture::new(transition, "mimic");
+            let tools = fixture
+                .capture(crate::config::Mode::Mimic, GROUP_KEY)
+                .unwrap();
+            let (reply, mut jobs) = capture_notices(
+                &tools,
+                "reminder_create",
+                json!({
+                    "text":"fixture", "at":crate::parity_clock::now_ms() + 120_000
+                }),
+            );
+            let pending = reminder_payload(reply);
+            let id = pending["requestId"].as_str().unwrap();
+            assert_eq!(jobs.len(), 1);
+            match transition {
+                "owner" => fixture.edit_config(|cfg| cfg["ownerQQ"] = json!(7001)),
+                "denied" => {
+                    let (status, _) = crate::console::admin_request(
+                        &fixture.context,
+                        "POST",
+                        &format!("/api/schedule/approval:{id}/deny"),
+                        Some(&json!({})),
+                    );
+                    assert_eq!(status, 200);
+                }
+                _ => {
+                    crate::social_state::set_mode(&fixture.context, "chatonly", None, None)
+                        .unwrap();
+                }
+            }
+            let transport = MemoryOneBot::new();
+            let sent = (jobs.pop().unwrap().deliver)(OneBot::in_memory(transport.clone()));
+            if sent || !transport.calls().is_empty() {
+                unexpected.push(transition);
+            }
+        }
+        assert!(unexpected.is_empty(), "stale notices after {unexpected:?}");
+    }
+
+    #[test]
+    fn reminder_owner_notice_requires_the_same_complete_request() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        use crate::schedule::{Creator, NewItem, Repeat, ScheduleStore};
+        for corrupt in [false, true] {
+            let fixture = Fixture::new("queued-reminder", "mimic");
+            let tools = fixture
+                .capture(crate::config::Mode::Mimic, GROUP_KEY)
+                .unwrap();
+            let now = crate::parity_clock::now_ms();
+            let item = ScheduleStore::new(&fixture.context)
+                .create(
+                    NewItem {
+                        creator: Creator::Her,
+                        conversation: GROUP_KEY.into(),
+                        text: "original".into(),
+                        at: now + 120_000,
+                        repeat: Repeat::Once,
+                        target_user_id: None,
+                        target_name: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            let (reply, mut jobs) = capture_notices(
+                &tools,
+                "reminder_change",
+                json!({"id": item.id, "text":"requested"}),
+            );
+            let pending = reminder_payload(reply);
+            assert_eq!(jobs.len(), 1);
+            let path = fixture.context.data_dir().join(crate::schedule::STORE_FILE);
+            let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(stored["pendingApprovals"][0]["id"], pending["requestId"]);
+            stored["pendingApprovals"][0]["text"] = json!("different");
+            let replacement = if corrupt {
+                "{broken".to_owned()
+            } else {
+                stored.to_string()
+            };
+            std::fs::write(&path, &replacement).unwrap();
+            let transport = MemoryOneBot::new();
+            assert!(!(jobs.pop().unwrap().deliver)(OneBot::in_memory(
+                transport.clone()
+            )));
+            assert!(transport.calls().is_empty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+        }
+    }
+
+    fn queued_reminder(fixture: &Fixture) -> (String, HeldNotice) {
+        let tools = fixture
+            .capture(crate::config::Mode::Mimic, GROUP_KEY)
+            .unwrap();
+        let (reply, mut jobs) = capture_notices(
+            &tools,
+            "reminder_create",
+            json!({
+                "text":"fixture", "at":crate::parity_clock::now_ms() + 120_000
+            }),
+        );
+        let pending = reminder_payload(reply);
+        assert_eq!(jobs.len(), 1);
+        (
+            pending["requestId"].as_str().unwrap().to_owned(),
+            jobs.pop().unwrap(),
+        )
+    }
+
+    #[test]
+    fn reminder_worker_one_selection_excludes_a_competing_denial_but_releases_before_send() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        use crate::runtime::MODE_READ_TEST_HOOK;
+        use crate::schedule::ScheduleStore;
+        use std::time::Duration;
+
+        struct Restore(Option<Box<dyn FnMut(Duration)>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                MODE_READ_TEST_HOOK.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        let fixture = Fixture::new("notice-selection", "mimic");
+        let (id, notice) = queued_reminder(&fixture);
+        let current = crate::social_state::mode_stamp_now(&fixture.context).unwrap();
+        let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let waits = observed.clone();
+        let ctx = fixture.context.clone();
+        let denied = std::rc::Rc::new(std::cell::Cell::new(false));
+        let raced = denied.clone();
+        let restore = Restore(MODE_READ_TEST_HOOK.with(|slot| {
+            slot.replace(Some(Box::new(move |wait| {
+                waits.borrow_mut().push(wait);
+                if !raced.get() {
+                    if let Ok(_gate) = crate::conversation_state::try_acquire(&ctx) {
+                        ScheduleStore::new(&ctx)
+                            .deny_group_approval(&id, &current, crate::parity_clock::now_ms())
+                            .unwrap();
+                        raced.set(true);
+                    }
+                }
+            })))
+        }));
+        let ctx = fixture.context.clone();
+        let transport = MemoryOneBot::new();
+        transport.set_hook(move |_, _| {
+            let _gate = crate::conversation_state::try_acquire(&ctx).unwrap();
+            let _schedule = ctx
+                .open_locked_file(crate::runtime::RuntimeArea::Data, "locks/schedule.lock")
+                .unwrap();
+            None
+        });
+        let sent = (notice.deliver)(OneBot::in_memory(transport.clone()));
+        drop(restore);
+        assert_eq!(
+            (
+                denied.get(),
+                sent,
+                transport.count("send_private_msg"),
+                observed.take()
+            ),
+            (false, true, 1, vec![Duration::ZERO]),
+        );
+    }
+
+    #[test]
+    fn reminder_worker_refuses_contended_verification_without_changing_the_queue() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        for gate in ["locks/social-v2.lock", "locks/schedule.lock"] {
+            let fixture = Fixture::new("notice-busy", "mimic");
+            let (_, notice) = queued_reminder(&fixture);
+            let path = fixture.context.data_dir().join(crate::schedule::STORE_FILE);
+            let before = std::fs::read(&path).unwrap();
+            let held = fixture
+                .context
+                .open_locked_file(crate::runtime::RuntimeArea::Data, gate)
+                .unwrap();
+            let transport = MemoryOneBot::new();
+            let sent = (notice.deliver)(OneBot::in_memory(transport.clone()));
+            drop(held);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(
+                !sent && transport.calls().is_empty(),
+                "unverified delivery under {gate}"
+            );
+        }
+    }
+
+    #[test]
+    fn reminder_worker_rejects_identical_request_from_a_new_queue_generation() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        let fixture = Fixture::new("notice-generation", "mimic");
+        let (_, notice) = queued_reminder(&fixture);
+        let path = fixture.context.data_dir().join(crate::schedule::STORE_FILE);
+        let before: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        crate::social_state::set_mode(&fixture.context, "chatonly", None, None).unwrap();
+        crate::social_state::set_mode(&fixture.context, "mimic", None, None).unwrap();
+        let mut after: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_ne!(after["reminderRetirement"], before["reminderRetirement"]);
+        after["pendingApprovals"] = before["pendingApprovals"].clone();
+        let restored = after.to_string();
+        std::fs::write(&path, &restored).unwrap();
+        let transport = MemoryOneBot::new();
+        assert!(!(notice.deliver)(OneBot::in_memory(transport.clone())));
+        assert!(transport.calls().is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), restored);
     }
 
     #[test]
@@ -1814,6 +2169,40 @@ mod tests {
         refuse(bound(), "direct admission unavailable");
         std::fs::write(fixture.root.join("config/config.json"), b"bad").unwrap();
         refuse(bound(), "direct config unavailable");
+    }
+
+    #[test]
+    fn service_loss_rechecks_captured_authority_at_model_and_tool_submission() {
+        use crate::config::Mode;
+
+        for mode in [Mode::ClosedAgent, Mode::ChatOnly, Mode::Mimic] {
+            let fixture = Fixture::new("service-submission", mode.as_str());
+            fixture.edit_config(|cfg| cfg["rollout"] = json!({"rustGroups":[OWNER_KEY, GROUP_KEY]}));
+            let context = &fixture.context;
+            let tools = fixture.capture(mode, OWNER_KEY).unwrap();
+            let menu = tools.model_tools().unwrap_or_else(|_| panic!("expected a live menu"));
+            let submit = || tools.submission_view(
+                context, &menu, std::time::Instant::now() + crate::briefing::WAKE_RECALL_BUDGET,
+            );
+            let before = submit().unwrap_or_else(|_| panic!("initial submission refused"));
+            assert!(tools.check_dispatch_authority(context, &before).is_ok());
+            let token = crate::social_state::token(context, OWNER_KEY).unwrap();
+            // Direct policy publication leaves the admitted credential in place until repair.
+            crate::settings::apply(context, "rollout.rustGroups", &json!([GROUP_KEY]), "administrator", "console").unwrap();
+            let current = context.load_config().unwrap();
+            assert_eq!(crate::social_state::token(context, OWNER_KEY).unwrap(), token);
+            assert_eq!(current["allow"], before["allow"]);
+            assert_eq!(current["rollout"]["rustGroups"], json!([GROUP_KEY]));
+            let dispatch = tools.check_dispatch_authority(context, &current);
+            let submission = submit();
+            if mode == Mode::ClosedAgent {
+                assert!(dispatch.is_ok() && submission.is_ok());
+            } else {
+                assert!(matches!(dispatch, Err(CheckError::Revoked(_))), "{mode} tool grant survived");
+                assert!(matches!(submission, Err(CheckError::Revoked(_))), "{mode} model grant survived");
+                assert!(fixture.capture(mode, GROUP_KEY).is_ok());
+            }
+        }
     }
 
     #[test]

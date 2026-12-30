@@ -43,17 +43,7 @@ pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) ->
     let authority = || private_authority(context, key, sender);
     let reply = if administrator { execute(context, plain, &authority) } else { REFUSAL.to_string() };
     let ob = crate::chat::onebot_of(context, &cfg)?;
-    let guard = || -> Result<(), String> {
-        let latest = context.load_config().map_err(str::to_string)?;
-        if administrator {
-            if !is_persona_command_authorized(&latest, key, sender) {
-                return Err("administrator changed".into());
-            }
-        } else if !crate::chat::allowed_key(&latest, key) {
-            return Err("conversation is not allowed".into());
-        }
-        Ok(())
-    };
+    let guard = || crate::chat::command_reply_guard(context, key, sender, administrator);
     let report = crate::chat::send_recorded(context, &ob, key, "chat", "persona-command", &reply, 0, &guard);
     if report.error.is_some() || report.parts == 0 || report.confirmed != report.parts {
         return Err("persona reply was not confirmed".into());

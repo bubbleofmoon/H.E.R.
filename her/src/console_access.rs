@@ -260,7 +260,20 @@ pub(super) fn requested_console_token(body: &str) -> Result<String, (u16, String
 // ── POST /api/socialV2/reset ─────────────────────────────────────────────────────────────────────
 
 pub(super) fn social_v2_reset(context: &RuntimeContext) -> Result<Value, (u16, String)> {
-    social_state::reset_all_v2(context).map_err(SocialError::into_http)
+    use social_state::GlobalResetOutcome::{Installed, RecoveredExisting};
+
+    match social_state::reset_all_v2(context).map_err(SocialError::into_http)? {
+        Installed { cleanup_pending: false } => Ok(json!({ "ok": true })),
+        Installed { cleanup_pending: true } => Ok(json!({ "ok": true, "cleanupPending": true })),
+        RecoveredExisting { cleanup_pending } => {
+            let previous = if cleanup_pending {
+                "上次重置仍在等待原回合结束。"
+            } else {
+                "上次重置已收尾。"
+            };
+            Err((409, format!("{previous}本次未重置当前状态，请先刷新并核对会话。")))
+        }
+    }
 }
 
 // ── POST /api/socialV2/wake ──────────────────────────────────────────────────────────────────────
