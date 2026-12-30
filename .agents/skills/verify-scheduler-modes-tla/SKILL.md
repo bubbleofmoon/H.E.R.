@@ -99,7 +99,7 @@ Use this for publication across social state, mode file, affinity, inbox and rem
 
 ## Scratch mutations
 
-Use a fresh scratch copy per line. Replace the literal substring on the left once with the right side. Check the named invariant separately so a baseline failure cannot mask the mutation. Discard each copy afterward. For the two baseline failures use the witnesses above.
+Use a fresh scratch copy per line. Replace the literal substring on the left once with the right side. Check the named invariant separately so a baseline failure cannot mask the mutation. Discard each copy afterward. For the four baseline failures use the witnesses above.
 
 ### TaskSchedulerRecovery
 
