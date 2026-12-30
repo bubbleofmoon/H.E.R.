@@ -175,13 +175,22 @@ fn notify_turn(
             "recovery"
         };
         let action = turn.resolution.as_deref().unwrap_or(turn.state.label());
-        format!(
-            "[{}] 回合 {} 已处理：{}（{}）",
-            turn.key,
-            turn.code(),
-            action,
-            by
-        )
+        if action == "retry" && turn.finalization_claim().is_some() {
+            format!(
+                "[{}] 回合 {} 的历史重试已跳过（已有终态声明），未重放（{}）",
+                turn.key,
+                turn.code(),
+                by
+            )
+        } else {
+            format!(
+                "[{}] 回合 {} 已处理：{}（{}）",
+                turn.key,
+                turn.code(),
+                action,
+                by
+            )
+        }
     } else {
         if turn.paused_at.is_none() || turn.pause_notified {
             return Ok(());
@@ -4240,20 +4249,62 @@ mod tests {
             let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let captured_bg = std::sync::Arc::clone(&captured);
             let server = std::thread::spawn(move || {
-                listener.set_nonblocking(false).unwrap();
-                for _ in 0..2 {
-                    let Ok((mut stream, _)) = listener.accept() else { break };
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    captured_bg.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
-                    let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
+                listener.set_nonblocking(true).unwrap();
+                let accept_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut accepted = 0usize;
+                while accepted < 2 && std::time::Instant::now() < accept_deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            accepted += 1;
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut raw = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let mut expected_total: Option<usize> = None;
+                            loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        raw.extend_from_slice(&chunk[..n]);
+                                        if expected_total.is_none() {
+                                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                                let headers = String::from_utf8_lossy(&raw[..pos]);
+                                                let cl = headers
+                                                    .lines()
+                                                    .find_map(|l| {
+                                                        let (k, v) = l.split_once(':')?;
+                                                        k.trim().eq_ignore_ascii_case("content-length")
+                                                            .then(|| v.trim().parse::<usize>().ok())
+                                                            .flatten()
+                                                    })
+                                                    .unwrap_or(0);
+                                                expected_total = Some(pos + 4 + cl);
+                                            }
+                                        }
+                                        if let Some(total) = expected_total {
+                                            if raw.len() >= total {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                                    Err(_) => break,
+                                }
+                            }
+                            captured_bg.lock().unwrap().push(String::from_utf8_lossy(&raw).to_string());
+                            let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
                 }
             });
             let _fixture = crate::runtime::tests::runtime_fixture(
@@ -4349,7 +4400,9 @@ mod tests {
         let journal = Journal::open(&context).unwrap();
         let event = "group:1|message:19".to_string();
         journal.record_received(&event, "group:1", "{}", 1).unwrap();
-        journal.mark_handled(std::slice::from_ref(&event), 2).unwrap();
+        journal.mark_processing(std::slice::from_ref(&event), 2).unwrap();
+        journal.recover_interrupted(3).unwrap();
+        assert_eq!(journal.stage_of(&event).unwrap().as_deref(), Some("interrupted"));
         let rec = Recorder::begin(
             &context,
             "group:1",
@@ -4369,6 +4422,7 @@ mod tests {
         let turns = crate::turn_ledger::read_turns(&context).unwrap();
         pass.resolutions(&journal, &turns);
         let stage = journal.stage_of(&event).unwrap();
+        let updated = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
         let queued: Vec<String> = resume_queue()
             .lock()
             .unwrap()
@@ -4377,8 +4431,94 @@ mod tests {
             .filter(|k| k == &event)
             .collect();
         drop(journal);
+        assert!(updated.resolution_applied, "legacy claimed retry must persist resolution_applied");
         assert_eq!(stage.as_deref(), Some("handled"));
         assert!(queued.is_empty(), "claimed legacy retry must never enter replay queue: {queued:?}");
+    }
+
+    #[test]
+    fn notify_turn_omits_retry_when_finalization_claim_present() {
+        use std::io::{Read, Write};
+        for has_claim in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let captured_bg = std::sync::Arc::clone(&captured);
+            let server = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut raw = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            let mut expected_total: Option<usize> = None;
+                            loop {
+                                match stream.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        raw.extend_from_slice(&buf[..n]);
+                                        if expected_total.is_none() {
+                                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                                let headers = String::from_utf8_lossy(&raw[..pos]);
+                                                let cl = headers.lines().find_map(|l| {
+                                                    let (k, v) = l.split_once(':')?;
+                                                    k.trim().eq_ignore_ascii_case("content-length")
+                                                        .then(|| v.trim().parse::<usize>().ok())
+                                                        .flatten()
+                                                }).unwrap_or(0);
+                                                expected_total = Some(pos + 4 + cl);
+                                            }
+                                        }
+                                        if expected_total.is_some_and(|t| raw.len() >= t) {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            *captured_bg.lock().unwrap() = String::from_utf8_lossy(&raw).to_string();
+                            let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let _fixture = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-notice-")),
+                &json!({"consoleToken":"synthetic-claim-token","ownerQQ":42,"allow":{"groups":[1]}}),
+                &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":format!("http://127.0.0.1:{port}")}),
+            );
+            let context = RuntimeContext::from_root(&_fixture.0).unwrap();
+            let rec = Recorder::begin(&context, "group:1", "harness", "atMention", "epoch", &[], None).unwrap();
+            rec.attempt("rpc-1", "sid").unwrap();
+            if has_claim {
+                rec.verified("cancel-requested", "turnTimeout").unwrap();
+            }
+            rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+            let cfg = context.load_config().unwrap();
+            notify_turn(&context, &cfg, &rec.id, false).unwrap();
+            let _ = server.join();
+            let body = captured.lock().unwrap().clone();
+            assert!(!body.is_empty(), "expected pause notice request for has_claim={has_claim}");
+            if has_claim {
+                assert!(body.contains("不可重试") && !body.contains("/ 重试"), "claimed pause notice must omit retry: {body}");
+            } else {
+                assert!(body.contains("/ 重试"), "unclaimed pause notice must advertise retry: {body}");
+            }
+        }
     }
 
     #[test]

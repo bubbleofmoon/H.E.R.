@@ -7,7 +7,6 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { developmentRoot } from '../../../../scripts/fixture-paths.mjs';
 
 const CONSOLE_TOKEN = 'verify-her-console-token';
@@ -16,7 +15,6 @@ const GROUP_KEY = `group:${GROUP_ID}`;
 const OWNER_ID = 8808;
 const OWNER_MARKER = '.verify-her-owned.json';
 const OWNER_MARKER_TAG = 'verify-her-owned';
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
@@ -74,10 +72,16 @@ function pathsOverlap(a, b) {
   return na === nb || na.startsWith(nb + sep) || nb.startsWith(na + sep);
 }
 
+function isChildPath(childPath, parentPath) {
+  const nc = normPath(childPath);
+  const np = normPath(parentPath);
+  return nc.startsWith(np + path.sep);
+}
+
 function protectedRoots() {
   const roots = [];
   if (process.platform === 'win32') {
-    roots.push('C:\\qqbot', 'C:\\qqbot-rust', 'C:\\her-vault');
+    roots.push('C:\\qqbot', 'C:\\qqbot-rust', 'C:\\her-vault', 'C:\\qqbot-archive', 'C:\\qqbot-quarantine');
   } else {
     roots.push('/opt/qqbot', '/root/her-vault');
   }
@@ -111,8 +115,8 @@ function assertSafePaths(runDir, evidenceDir, statePath, cliPath) {
     throw new Error(`Refusing overlapping --run-dir (${safeRun}) and --evidence-dir (${safeEvidence})`);
   }
   const safeState = assertNotProtected(statePath, '--state');
-  const insideRun = pathsOverlap(safeState, safeRun) && normPath(safeState) !== normPath(safeRun);
-  const insideEvidence = pathsOverlap(safeState, safeEvidence) && normPath(safeState) !== normPath(safeEvidence);
+  const insideRun = isChildPath(safeState, safeRun);
+  const insideEvidence = isChildPath(safeState, safeEvidence);
   if (!insideRun && !insideEvidence) {
     throw new Error(`Refusing --state outside owned --run-dir or --evidence-dir: ${safeState}`);
   }
@@ -381,21 +385,17 @@ function isolatedEnv(installRoot) {
 
 async function stopOwnedChildAndRollbackRunDir(child, recordedStart, runDir, ownedCreated) {
   if (child && child.exitCode === null && child.pid) {
-    try {
-      if (recordedStart) {
-        killVerifiedPid(child.pid, recordedStart);
-      } else {
-        // Never kill an unverified PID without creation-time identity; use the retained ChildProcess handle only.
-        child.kill('SIGKILL');
-      }
-      await waitForExit(child.pid, 5000);
-    } catch {
-      // Preserve rollback error reporting below if process stays alive.
+    if (!recordedStart) {
+      throw new Error(`Refusing to terminate PID ${child.pid} without recorded creation time; leaving ${runDir} intact`);
+    }
+    killVerifiedPid(child.pid, recordedStart);
+    const exited = await waitForExit(child.pid, 5000);
+    if (!exited) {
+      throw new Error(`Owned child PID ${child.pid} did not exit within 5s; leaving ${runDir} intact`);
     }
   }
-  const stillAlive = child?.pid ? isAlive(child.pid) : false;
-  if (ownedCreated && !stillAlive) {
-    await fs.rm(runDir, { recursive: true, force: true }).catch(() => {});
+  if (ownedCreated) {
+    await fs.rm(runDir, { recursive: true, force: true });
   }
 }
 
@@ -540,7 +540,7 @@ async function readState(opts) {
   return JSON.parse(raw);
 }
 
-async function verifyOwnedRuntime(state, { requireAlive = true } = {}) {
+async function verifyOwnedRuntime(state, { requireAlive = true, requireHealth = requireAlive } = {}) {
   if (!state?.runDir || !state?.evidenceDir || !state?.runToken || !state?.origin || !state?.cliPath) {
     throw new Error('Invalid state file: missing required ownership metadata');
   }
@@ -550,6 +550,7 @@ async function verifyOwnedRuntime(state, { requireAlive = true } = {}) {
     throw new Error('Refusing overlapping state.runDir and state.evidenceDir');
   }
   developmentRoot(safeRun, state.cliPath);
+  developmentRoot(safeEvidence, state.cliPath);
   assertLoopbackOrigin(state.origin);
 
   const expectedRuntimeRoot = path.join(safeRun, 'runtime');
@@ -573,7 +574,8 @@ async function verifyOwnedRuntime(state, { requireAlive = true } = {}) {
   if (
     marker?.marker !== OWNER_MARKER_TAG ||
     marker?.runToken !== state.runToken ||
-    normPath(marker?.runDir ?? '') !== normPath(safeRun)
+    normPath(marker?.runDir ?? '') !== normPath(safeRun) ||
+    normPath(marker?.evidenceDir ?? '') !== normPath(safeEvidence)
   ) {
     throw new Error(`Refusing runtime: ownership marker mismatch at ${markerPath}`);
   }
@@ -590,15 +592,17 @@ async function verifyOwnedRuntime(state, { requireAlive = true } = {}) {
     if (!currentStart || currentStart !== state.processStart) {
       throw new Error(`Refusing runtime: live PID ${state.pid} creation time mismatch`);
     }
-    const health = await httpJson(state.origin, '/api/health').catch(() => null);
-    const healthOk = Boolean(
-      health?.status === 200 &&
-      health.json?.ok === true &&
-      health.json.pid === state.pid &&
-      health.json.port === state.port,
-    );
-    if (!healthOk) {
-      throw new Error(`Refusing runtime: /api/health identity mismatch on ${state.origin}`);
+    if (requireHealth) {
+      const health = await httpJson(state.origin, '/api/health').catch(() => null);
+      const healthOk = Boolean(
+        health?.status === 200 &&
+        health.json?.ok === true &&
+        health.json.pid === state.pid &&
+        health.json.port === state.port,
+      );
+      if (!healthOk) {
+        throw new Error(`Refusing runtime: /api/health identity mismatch on ${state.origin}`);
+      }
     }
   }
   return { alive, safeRun, safeEvidence };
@@ -647,9 +651,14 @@ async function driveConsoleStatusAndMode(state) {
     result.error = `status before failed: ${before.status}`;
     return result;
   }
+  if (before.json?.mode !== 'mimic' || fileBefore?.mode !== 'mimic') {
+    result.error = `expected initial mimic mode (status=${before.json?.mode}, file=${fileBefore?.mode})`;
+    return result;
+  }
 
-  let switched = false;
+  let attemptedSwitch = false;
   try {
+    attemptedSwitch = true;
     const switchToChat = await httpJson(state.origin, '/api/mode', {
       method: 'POST',
       token: CONSOLE_TOKEN,
@@ -660,7 +669,6 @@ async function driveConsoleStatusAndMode(state) {
       result.error = `POST /api/mode chatonly failed: ${switchToChat.status}`;
       return result;
     }
-    switched = true;
     const afterChat = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
     const fileAfterChat = await readModeFile();
     result.afterChatHttp = afterChat.status;
@@ -669,7 +677,7 @@ async function driveConsoleStatusAndMode(state) {
   } catch (err) {
     result.error = err instanceof Error ? err.message : String(err);
   } finally {
-    if (switched) {
+    if (attemptedSwitch) {
       try {
         const restoreMimic = await httpJson(state.origin, '/api/mode', {
           method: 'POST',
@@ -708,12 +716,24 @@ async function driveConsoleStatusAndMode(state) {
 }
 
 function readSettingsLists(settingsJson) {
-  const values = settingsJson?.values ?? settingsJson?.settings ?? settingsJson;
-  const allowGroups = values?.['allow.groups'] ?? values?.allow?.groups ?? null;
-  const rustGroups = values?.['rollout.rustGroups'] ?? values?.rollout?.rustGroups ?? null;
+  if (!settingsJson || settingsJson.storeError) {
+    return { allowGroups: null, rustGroups: null, storeError: settingsJson?.storeError ?? 'missing settings response' };
+  }
+  if (!Array.isArray(settingsJson.settings)) {
+    return { allowGroups: null, rustGroups: null, storeError: 'settings field is not an array' };
+  }
+  const byKey = new Map();
+  for (const row of settingsJson.settings) {
+    if (row && typeof row.key === 'string') {
+      byKey.set(row.key, row.value);
+    }
+  }
+  const allowGroups = byKey.get('allow.groups');
+  const rustGroups = byKey.get('rollout.rustGroups');
   return {
     allowGroups: Array.isArray(allowGroups) ? allowGroups.map(String) : null,
     rustGroups: Array.isArray(rustGroups) ? rustGroups.map(String) : null,
+    storeError: null,
   };
 }
 
@@ -898,7 +918,7 @@ async function cmdDrive(opts) {
 
 async function cmdCleanup(opts) {
   const state = await readState(opts);
-  const { alive, safeRun, safeEvidence } = await verifyOwnedRuntime(state, { requireAlive: false });
+  const { alive, safeRun, safeEvidence } = await verifyOwnedRuntime(state, { requireAlive: false, requireHealth: false });
 
   let killed = false;
   if (alive) {

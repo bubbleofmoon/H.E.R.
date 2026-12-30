@@ -27,7 +27,7 @@ Use **TLA+ / TLC** via `/statechart` to explore the order of guard checks, indep
 ## Coverage record
 
 - **Sync commit:** `34a298c8` (`her/verify-skills`)
-- **Baseline and deadlock freedom** — Full `TypeOK` exploration: 44,756 generated, 26,344 distinct, depth 23, `NoDeadlock: PASS`, `TypeOK: PASS`. Via `/statechart`: the generated bug-path chart draws 21 states and 18 arrows (over the chart budget). `LostReplyNeedsProof` and `AdmissionAndBudget` pass; 4 strict invariants fail on `34a298c8` code:
+- **Baseline and deadlock freedom** — Full `TypeOK` exploration: 34,008 generated, 20,100 distinct, depth 22, `NoDeadlock: PASS`, `TypeOK: PASS`. Via `/statechart`: the generated bug-path chart draws 21 states and 18 arrows (over the chart budget). `LostReplyNeedsProof` and `AdmissionAndBudget` pass; 4 strict invariants fail on `34a298c8` code:
   - `GuardRefusalPreserved` (4 steps): Chat `RecordMute` → `Admit` → `BeginItem` → `Finish` requests a failure notice after a local mute block.
   - `FallbackRequiresDefiniteFailure` (5 steps): Voice `Admit` → `Synthesize` → `LosePermission` → `VoiceGuard` → `DecideFallback` enters text fallback after permission withdrawal.
   - `NoMutedDispatch` (6 steps): Mimic forward `Admit` → `BeginItem` → `PassGuard` → `RecordMute` → `WriteAttempt` → `Dispatch` submits after mute onset.

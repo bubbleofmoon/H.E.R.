@@ -129,9 +129,57 @@ function stripCssCommentsPreservingLines(content) {
 }
 
 function stripJsCommentsPreservingLines(content) {
-  return content.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, (comment) =>
-    comment.replace(/[^\r\n]/g, ' '),
-  );
+  let out = '';
+  let i = 0;
+  const n = content.length;
+  while (i < n) {
+    const ch = content[i];
+    const next = content[i + 1];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < n) {
+        const c = content[i];
+        out += c;
+        if (c === '\\' && i + 1 < n) {
+          out += content[i + 1];
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      out += '  ';
+      i += 2;
+      while (i < n && content[i] !== '\r' && content[i] !== '\n') {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < n) {
+        const c = content[i];
+        if (c === '*' && content[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += c === '\r' || c === '\n' ? c : ' ';
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 function stripHtmlCommentsPreservingLines(content) {

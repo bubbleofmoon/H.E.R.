@@ -88,6 +88,7 @@ LosePermission ==
                  synth, textRoom, charged, onText, refusal>>
 
 DisableVoice ==
+  /\ Voice
   /\ phase \in {"voiceGuard", "begin", "log", "dispatch"}
   /\ voiceTool
   /\ voiceTool' = FALSE

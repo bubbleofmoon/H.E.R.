@@ -108,10 +108,10 @@ STORE_DB_USE_RE = re.compile(
     r"\buse\s+crate::harness::store::(?:\{([^}]*)\}|(DB(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?))\s*;"
 )
 _ITEM_FN_HEADER_RE = re.compile(
-    r"(?:^|\n)(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+[A-Za-z_][A-Za-z0-9_]*"
+    r"(?:^|\n)[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+[A-Za-z_][A-Za-z0-9_]*"
 )
 _LET_BINDING_RE = re.compile(
-    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=;]+)?\s*=\s*"
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=;]+)?\s*="
 )
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
@@ -150,12 +150,18 @@ def _collect_store_db_aliases(text: str) -> set[str]:
 def _find_stmt_end(text: str, start: int) -> int:
     i = start
     n = len(text)
+    depth = 0
     while i < n:
         lit_end = _match_any_literal(text, i)
         if lit_end is not None:
             i = lit_end
             continue
-        if text[i] == ";":
+        ch = text[i]
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth = max(0, depth - 1)
+        elif ch == ";" and depth == 0:
             return i
         i += 1
     return n
@@ -201,6 +207,7 @@ def _scoped_db_context(
     for name, rhs_raw, rhs_masked in reversed(bindings):
         if name in needed:
             chunks.append(rhs_raw)
+            needed.discard(name)
             needed.update(_IDENT_RE.findall(rhs_masked))
     return "\n".join(chunks)
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
@@ -659,7 +666,7 @@ def scan_repository(root: Path = ROOT) -> list[str]:
             db_consts: dict[str, str] = {}
             for cm in DB_CONST_RE.finditer(non_test_code):
                 db_consts[cm.group(1)] = cm.group(2)
-            for alias in _collect_store_db_aliases(non_test_code):
+            for alias in _collect_store_db_aliases(masked_code):
                 db_consts[alias] = "conversations.db"
             for idx, (lineno, line) in enumerate(lines):
                 if rel not in MODE_ALLOWLIST and MODE_EQ_RE.search(line):
@@ -675,8 +682,8 @@ def scan_repository(root: Path = ROOT) -> list[str]:
                         f"{rel}:{lineno}: send-outbox-direct-path: reference send-outbox.jsonl only via her/src/send_outbox.rs (ISOLATED_OUTBOX_FILE / send_outbox APIs)"
                     )
 
-            for m in CONN_OPEN_RE.finditer(non_test_code):
-                lineno = non_test_code.count("\n", 0, m.start()) + 1
+            for m in CONN_OPEN_RE.finditer(masked_code):
+                lineno = masked_code.count("\n", 0, m.start()) + 1
                 open_paren = m.end() - 1
                 ctx = _scoped_db_context(non_test_code, masked_code, m.start(), open_paren)
                 const_hits = {
