@@ -337,38 +337,74 @@ def _changes_file_name(seg: str) -> bool:
     return PurePosixPath(seg) != PurePosixPath(".")
 
 
-_LOOP_KW_RE = re.compile(r"\b(?:for|while|loop)\b")
-
-
 def _loop_end_per_pos(masked: str) -> list[int]:
     """Return outermost enclosing loop close-brace index (or len(masked) if unclosed) per index, else -1."""
     n = len(masked)
     out = [-1] * (n + 1)
-    # Track open braces: (open_idx, is_loop_brace).
     stack: list[tuple[int, bool]] = []
-    pending_loop = False
+    # pending_mode: None | "loop" | "for_wait_in" | "while_wait_eq" | "ready"
+    pending_mode: str | None = None
+    pdepth = 0
+    prev_sig_ch = ""
+    prev_word = ""
     i = 0
     while i < n:
         ch = masked[i]
+        if ch.isspace():
+            i += 1
+            continue
         if ch.isalpha() or ch == "_":
             j = i + 1
             while j < n and (masked[j].isalnum() or masked[j] == "_"):
                 j += 1
-            if _LOOP_KW_RE.fullmatch(masked[i:j]):
-                pending_loop = True
+            word = masked[i:j]
+            k = j
+            while k < n and masked[k].isspace():
+                k += 1
+            next_ch = masked[k] if k < n else ""
+            if pending_mode == "for_wait_in" and pdepth == 0 and word == "in":
+                pending_mode = "ready"
+            elif pending_mode == "while_wait_eq" and pdepth == 0 and word == "let":
+                pass
+            elif word in ("for", "while", "loop"):
+                at_stmt_start = (
+                    prev_sig_ch in ("", ";", "{", "}", "=", "(", ",", "!", ":")
+                    or prev_word in ("else", "return", "break", "async", "unsafe", "move")
+                )
+                is_hrtb = word == "for" and next_ch == "<"
+                if at_stmt_start and not is_hrtb and pdepth == 0:
+                    if word == "loop":
+                        pending_mode = "ready"
+                    elif word == "for":
+                        pending_mode = "for_wait_in"
+                    else:
+                        pending_mode = "while_wait_eq" if (k < n and masked[k : k + 3] == "let" and (k + 3 >= n or not masked[k + 3].isalnum())) else "ready"
+            prev_word = word
+            prev_sig_ch = word[-1]
             i = j
             continue
-        if ch == ";":
-            pending_loop = False
+        if ch in ("(", "["):
+            pdepth += 1
+        elif ch in (")", "]"):
+            pdepth = max(0, pdepth - 1)
+        elif ch == ";" and pdepth == 0:
+            pending_mode = None
+        elif ch == "=" and pdepth == 0 and pending_mode == "while_wait_eq":
+            if i + 1 >= n or masked[i + 1] not in ("=", ">"):
+                pending_mode = "ready"
         elif ch == "{":
-            stack.append((i, pending_loop))
-            pending_loop = False
+            is_loop_body = pending_mode == "ready" and pdepth == 0
+            stack.append((i, is_loop_body))
+            if is_loop_body:
+                pending_mode = None
         elif ch == "}" and stack:
             open_idx, is_loop = stack.pop()
             if is_loop:
                 for k in range(open_idx, i + 1):
                     if out[k] == -1 or i + 1 > out[k]:
                         out[k] = i + 1
+        prev_sig_ch = ch
+        prev_word = ""
         i += 1
     for open_idx, is_loop in stack:
         if is_loop:
@@ -588,6 +624,7 @@ def _scoped_db_context(
     # prevents later shadows/mutations from overwriting earlier reads while still
     # capturing inner mutations inside block initializers (`let q = { p.set_extension("db"); p };`).
     max_pos: dict[str, int] = {name: len(prefix_raw) for name in _IDENT_RE.findall(masked_args)}
+    loop_extended: set[str] = set()
     selected: dict[int, _VarEvent] = {}
     ev_idents = [frozenset(_IDENT_RE.findall(ev.masked)) for ev in events]
     changed = True
@@ -600,7 +637,7 @@ def _scoped_db_context(
             if limit is None or ev.pos >= limit:
                 continue
             shadow_pos = cur_shadowed.get(ev.name)
-            if shadow_pos is not None and ev.pos < shadow_pos:
+            if ev.name not in loop_extended and shadow_pos is not None and ev.pos < shadow_pos:
                 continue
             if idx not in selected:
                 selected[idx] = ev
@@ -609,8 +646,9 @@ def _scoped_db_context(
                 for ref in refs:
                     if ref == ev.name:
                         bound = ev.pos
-                    elif in_loop_end != -1:
-                        bound = in_loop_end if in_loop_end > ev.end_pos else ev.end_pos
+                    elif in_loop_end != -1 and in_loop_end > ev.end_pos:
+                        bound = in_loop_end
+                        loop_extended.add(ref)
                     else:
                         bound = ev.end_pos
                     if bound > max_pos.get(ref, -1):
@@ -622,6 +660,7 @@ def _scoped_db_context(
                 ev.kind == "let"
                 and not ev.conditional_let
                 and ev.name not in refs
+                and ev.name not in loop_extended
                 and _same_scope_to_call(ev.pos, depths, suffix_min)
             ):
                 prev_shadow = cur_shadowed.get(ev.name)
@@ -640,6 +679,7 @@ def _scoped_db_context(
             continue
         if (
             len(fwd) >= 2
+            and fwd[0].name not in loop_extended
             and fwd[0].kind == "let"
             and not fwd[0].conditional_let
             and all(ev.kind == "mut" and _is_standalone_stmt(prefix_masked, ev) for ev in fwd[1:])
