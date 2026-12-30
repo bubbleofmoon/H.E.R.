@@ -400,7 +400,7 @@ def _loop_end_per_pos(masked: str) -> list[int]:
         elif ch == ";":
             pending_mode = None
         elif ch == "=" and pending_mode == "while_wait_eq":
-            if prev_sig not in ("=", "!", "<", ">") and (i + 1 >= n or masked[i + 1] not in ("=", ">")):
+            if (i == 0 or masked[i - 1] not in ("=", "!", "<", ">")) and (i + 1 >= n or masked[i + 1] not in ("=", ">")):
                 pending_mode = "ready"
         elif ch == "{":
             is_loop_body = pending_mode == "ready"

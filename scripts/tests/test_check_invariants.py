@@ -1252,6 +1252,13 @@ class InvariantCheckTests(unittest.TestCase):
                 '        x.set_file_name("cache.db");',
                 "        let _ = Connection::open(y);",
                 "    }",
+                '    let mut g1 = "cache.db";',
+                "    let mut g2 = g1;",
+                "    while let None::<u8> = next() {",
+                "        g2 = g1;",
+                '        g1 = "memory.db";',
+                "    }",
+                "    let _ = Connection::open(g2);",
                 "}",
             ]) + "\n",
         )
@@ -1280,10 +1287,15 @@ class InvariantCheckTests(unittest.TestCase):
             "her/src/r10_cases.rs:134: memory-db-direct-open:",
             "her/src/r10_cases.rs:141: memory-db-direct-open:",
             "her/src/r10_cases.rs:146: memory-db-direct-open:",
+            "her/src/r10_cases.rs:154: memory-db-direct-open:",
         ])
         self.assertEqual(len(findings), len(expected), "\n".join(findings))
         for actual, prefix in zip(findings, expected):
             self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
+
+        # Discriminating assertion: parenthesized loop does not mark enclosing `if` as a loop body.
+        non_loop = "if cond(loop { break true }) { BODY }"
+        self.assertEqual(mod._loop_end_per_pos(non_loop)[non_loop.index("BODY")], -1)
 
         # Verify long same-line dependency chain stays well below cubic timing.
         chain_stmts = ['let a0 = "memory.db";'] + [f"let a{i} = a{i - 1};" for i in range(1, 200)]
