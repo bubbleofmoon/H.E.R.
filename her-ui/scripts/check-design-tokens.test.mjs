@@ -132,6 +132,25 @@ describe('checkSourceContent', () => {
       }),
     ]);
   });
+
+  it('flags multiline JSX style attributes and style after URLs while ignoring JS assignments, data-style, and comments', () => {
+    const bad = [
+      '<a href="https://example.com" style={{ color: "red" }}>link</a>',
+      'const block = (',
+      '  <div',
+      '    style =',
+      '    {{ margin: 0 }}',
+      '  />',
+      ');',
+      'const ok1 = { color: "red" };',
+      'const style = { color: "red" };',
+      'const ok2 = <div data-style={style} />;',
+      '// <div style={{ color: "red" }} />',
+      '/* <div style={{ margin: 0 }} /> */',
+    ].join('\n');
+    const hits = checkSourceContent(bad, 'src/components/UrlAndMultiline.tsx').filter((v) => v.rule === 'inline-style');
+    expect(hits.map((v) => v.line)).toEqual([1, 4]);
+  });
 });
 
 describe('checkCssContent', () => {

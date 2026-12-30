@@ -9,17 +9,34 @@ Enforces:
    and her/src/backup.rs.
 4. evolution-db-direct-open: no Connection::open* on evolution.db / evolution_db_path
    outside her/src/evolution_store.rs and her/src/backup.rs.
-5. no-reqwest-blocking: no reqwest::blocking in non-test Rust sources under
+5. inbound-db-direct-open: no Connection::open* or open_sqlite_read_only on inbound.db
+   outside her/src/inbound.rs, her/src/backup.rs, and her/src/eval/dream_rsi.rs.
+6. conversations-db-direct-open: no Connection::open* or open_sqlite_read_only on
+   conversations.db outside her/src/harness/store.rs, her/src/turn_ledger.rs,
+   her/src/backup.rs, her/src/restore.rs, her/src/report.rs, her/src/faithfulness.rs,
+   her/src/faithfulness/model_fixture.rs, her/src/persona_suggestions.rs, and
+   her/src/eval/dream_rsi.rs.
+7. send-outbox-direct-path: no send-outbox.jsonl path literal in non-test her/src/
+   outside her/src/send_outbox.rs.
+8. no-reqwest-blocking: no reqwest::blocking in non-test Rust sources under
    her/src, her-memory/src, and her-voice/src.
-6. no-upward-console-import: no console::, console_agent, console_reply, or
+9. no-upward-console-import: no console::, console_agent, console_reply, or
    console_voice references in lower-layer modules (briefing, faithfulness, eval,
    runtime, voice_delivery, wake_snapshot, reply_timing).
-7. no-regression-gate-caller-cycle: no persona_suggestions, playbook, or hand_skills
-   module references in non-test code under her/src/regression_gate/.
-8. shrinking per-file ratchet (scripts/invariants-ratchet.json) across her/src,
-   her-memory/src, and her-voice/src for non-test `.unwrap()`, `.expect()`, and
-   undocumented `unsafe {` blocks (blocks lacking a `SAFETY:` comment on the same
-   line or within 5 preceding lines).
+10. no-regression-gate-caller-cycle: no persona_suggestions, playbook, or hand_skills
+    module references in non-test code under her/src/regression_gate/.
+11. shrinking per-file ratchet (scripts/invariants-ratchet.json) across her/src,
+    her-memory/src, and her-voice/src for non-test `.unwrap()`, `.expect()`, and
+    undocumented `unsafe {` blocks (blocks lacking a `SAFETY:` comment on the same
+    line or within 5 preceding lines).
+
+Path-tracking scope for DB direct-open checks:
+- Exact straight-line folding for same-scope `let` bindings followed solely by
+  literal `push`/`set_file_name`/`set_extension` mutations with no braces between
+  binding and `Connection::open*`.
+- Conservative bounded deduplicated fallback across branches, matches, closures,
+  macros, non-literal helpers, and shadowing (capped literal stem/extension
+  combinations; prefers rare conservative flags over false negatives).
 
 Run: python -I scripts/check-invariants.py [--root PATH] [--update-ratchet]
 """
@@ -27,9 +44,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_SCAN_ROOTS = ("her/src", "her-memory/src", "her-voice/src")
@@ -51,6 +69,25 @@ EVOLUTION_DB_OPEN_ALLOWLIST = frozenset({
     "her/src/evolution_store.rs",
     "her/src/backup.rs",
 })
+INBOUND_DB_OPEN_ALLOWLIST = frozenset({
+    "her/src/inbound.rs",
+    "her/src/backup.rs",
+    "her/src/eval/dream_rsi.rs",
+})
+CONVERSATIONS_DB_OPEN_ALLOWLIST = frozenset({
+    "her/src/harness/store.rs",
+    "her/src/turn_ledger.rs",
+    "her/src/backup.rs",
+    "her/src/restore.rs",
+    "her/src/report.rs",
+    "her/src/faithfulness.rs",
+    "her/src/faithfulness/model_fixture.rs",
+    "her/src/persona_suggestions.rs",
+    "her/src/eval/dream_rsi.rs",
+})
+SEND_OUTBOX_ALLOWLIST = frozenset({
+    "her/src/send_outbox.rs",
+})
 UPWARD_CONSOLE_RESTRICTED_FILES = frozenset({
     "her/src/briefing.rs",
     "her/src/faithfulness.rs",
@@ -67,9 +104,609 @@ MODE_EQ_RE = re.compile(rf'(?:==|!=)\s*{MODE_STRING}|{MODE_STRING}\s*(?:==|!=)')
 OWNER_QQ_READ_RE = re.compile(
     r'(?:\.get\(\s*"ownerQQ"\s*\)|\[\s*"ownerQQ"\s*\]|\.pointer\(\s*"/ownerQQ"\s*\))'
 )
-CONN_OPEN_RE = re.compile(r"\bConnection::open\w*\s*\(")
+CONN_OPEN_RE = re.compile(r"\b(?:Connection\s*::\s*open\w*|open_sqlite_read_only)\s*\(")
 MEMORY_DB_CTX_RE = re.compile(r"memory\.db|RuntimeArea::Memory|\bmemory_db_path\b")
 EVOLUTION_DB_CTX_RE = re.compile(r"evolution\.db|\bevolution_db_path\b")
+INBOUND_DB_CTX_RE = re.compile(r"inbound\.db")
+CONVERSATIONS_DB_CTX_RE = re.compile(r"conversations\.db|\b(?:crate::harness::)?store::DB\b")
+SEND_OUTBOX_LITERAL_RE = re.compile(r'send-outbox\.jsonl"')
+DB_CONST_RE = re.compile(
+    r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*[^=]+=\s*"[^"]*(memory\.db|evolution\.db|inbound\.db|conversations\.db)"'
+)
+STORE_DB_USE_RE = re.compile(
+    r"\buse\s+crate::harness::store::(?:\{([^}]*)\}|(DB(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?))\s*;"
+)
+_ITEM_FN_HEADER_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+[A-Za-z_][A-Za-z0-9_]*"
+)
+_LET_BINDING_START_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)"
+)
+_LET_TUPLE_START_RE = re.compile(
+    r"\blet\s+\(([^()]+)\)"
+)
+_ASSIGN_RE = re.compile(
+    r"(?<![=!<>])\b([A-Za-z_][A-Za-z0-9_]*)\s*=(?![=>])"
+)
+_PATH_MUT_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(push|set_file_name|set_extension)\s*\("
+)
+_WITH_EXT_RE = re.compile(r"\.\s*with_extension\s*\(")
+_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_RAW_EVIDENCE_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+_SIMPLE_INIT_RE = re.compile(
+    r"^\s*(?:&\s*)?"
+    r"(?:(?:std::path::)?(?:PathBuf::from|Path::new)\s*\(\s*(?:(?:b?r#*\"[^\"]*\"#*|b?\"(?:\\.|[^\"\\])*\")\s*)?\)"
+    r"|[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*to_path_buf\s*\(\s*\))?)"
+    r"(?:\s*\.\s*(?:join\s*\(\s*(?:b?r#*\"[^\"]*\"#*|b?\"(?:\\.|[^\"\\])*\")\s*\)"
+    r"|to_path_buf\s*\(\s*\)|clone\s*\(\s*\)|as_path\s*\(\s*\)|to_owned\s*\(\s*\)))*"
+    r"\s*$"
+)
+_MAX_FALLBACK_STEMS = 64
+_MAX_FALLBACK_EXTS = 16
+_MAX_EXT_STRIP_STEPS = 3
+
+
+def _find_call_args_end(text: str, open_paren_idx: int) -> int:
+    depth = 0
+    i = open_paren_idx
+    n = len(text)
+    while i < n:
+        lit_end = _match_any_literal(text, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return min(n, open_paren_idx + 240)
+
+
+def _collect_store_db_aliases(text: str) -> set[str]:
+    aliases: set[str] = set()
+    for m in STORE_DB_USE_RE.finditer(text):
+        spec = m.group(1) if m.group(1) is not None else m.group(2)
+        for item in spec.split(","):
+            entry = item.strip()
+            am = re.fullmatch(r"DB(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?", entry)
+            if am:
+                aliases.add(am.group(1) or "DB")
+    return aliases
+
+
+def _find_stmt_end(text: str, start: int, *, stop_at_arm: bool = False) -> int:
+    i = start
+    n = len(text)
+    depth = 0
+    while i < n:
+        lit_end = _match_any_literal(text, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        ch = text[i]
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            if stop_at_arm and ch == "}" and depth == 0:
+                return i
+            depth = max(0, depth - 1)
+        elif depth == 0 and (ch == ";" or (stop_at_arm and ch == ",")):
+            return i
+        i += 1
+    return n
+
+
+def _find_let_eq(masked: str, start: int) -> int | None:
+    """Linear-time scan past optional `: Type` annotation to top-level `=`; None if absent."""
+    n = len(masked)
+    i = start
+    while i < n and masked[i].isspace():
+        i += 1
+    if i >= n:
+        return None
+    if masked[i] == ":":
+        i += 1
+        depth = 0
+        while i < n:
+            ch = masked[i]
+            if ch in "([{<":
+                depth += 1
+            elif ch in ")]}>":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if ch == "=":
+                    return i if (i + 1 >= n or masked[i + 1] not in ("=", ">")) else None
+                if ch == ";":
+                    return None
+            i += 1
+        return None
+    if masked[i] == "=" and (i + 1 >= n or masked[i + 1] not in ("=", ">")):
+        return i
+    return None
+
+
+class _VarEvent(NamedTuple):
+    pos: int
+    end_pos: int
+    kind: str  # "let" | "let_tuple" | "assign" | "mut"
+    name: str
+    method: str
+    raw: str
+    masked: str
+    conditional_let: bool = False
+
+
+def _rust_set_extension(path: PurePosixPath, ext: str) -> PurePosixPath | None:
+    name = path.name
+    if not name or name in (".", ".."):
+        return path
+    if "/" in ext:
+        return None
+    dot = name.rfind(".")
+    stem = name[:dot] if dot > 0 else name
+    new_name = stem if not ext else f"{stem}.{ext}"
+    try:
+        return path.with_name(new_name)
+    except ValueError:
+        return None
+
+
+def _decode_string_token(token: str) -> str | None:
+    first_q = token.find('"')
+    last_q = token.rfind('"')
+    if first_q == -1 or last_q <= first_q:
+        return None
+    return token[first_q + 1 : last_q]
+
+
+def _extract_string_literals(raw: str) -> list[str]:
+    lits: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        lit_end = _match_any_literal(raw, i)
+        if lit_end is not None:
+            decoded = _decode_string_token(raw[i:lit_end])
+            if decoded is not None:
+                lits.append(decoded)
+            i = lit_end
+            continue
+        i += 1
+    return lits
+
+
+def _extract_evidence_tokens(raw: str, masked: str) -> set[str]:
+    """Extract deduplicated string literals and identifier/qualified-path tokens (avoids nested-slice bloat)."""
+    out: set[str] = {f'"{lit}"' for lit in _extract_string_literals(raw)}
+    out.update(_RAW_EVIDENCE_TOKEN_RE.findall(masked))
+    return out
+
+
+def _is_single_string_arg(raw: str) -> str | None:
+    if len(raw) < 2 or raw[0] != "(" or raw[-1] != ")":
+        return None
+    inner = raw[1:-1].strip()
+    if not inner:
+        return None
+    lit_end = _match_any_literal(inner, 0)
+    if lit_end != len(inner):
+        return None
+    return _decode_string_token(inner)
+
+
+def _brace_depths(masked: str) -> tuple[list[int], list[int]]:
+    n = len(masked)
+    depths: list[int] = [0] * (n + 1)
+    d = 0
+    for idx, ch in enumerate(masked):
+        depths[idx] = d
+        if ch == "{":
+            d += 1
+        elif ch == "}":
+            d = max(0, d - 1)
+    depths[n] = d
+    suffix_min: list[int] = [0] * (n + 1)
+    suffix_min[n] = d
+    for idx in range(n - 1, -1, -1):
+        suffix_min[idx] = depths[idx] if depths[idx] < suffix_min[idx + 1] else suffix_min[idx + 1]
+    return depths, suffix_min
+
+
+def _same_scope_to_call(pos: int, depths: list[int], suffix_min: list[int]) -> bool:
+    call_depth = depths[-1]
+    return depths[pos] == call_depth and suffix_min[pos] >= call_depth
+
+
+def _preceded_by_cond_kw(masked: str, pos: int) -> bool:
+    i = pos - 1
+    while i >= 0 and masked[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    end = i + 1
+    while i >= 0 and (masked[i].isalnum() or masked[i] == "_"):
+        i -= 1
+    return masked[i + 1 : end] in ("if", "while")
+
+
+def _changes_file_name(seg: str) -> bool:
+    return PurePosixPath(seg) != PurePosixPath(".")
+
+
+def _loop_end_per_pos(masked: str) -> list[int]:
+    """Return outermost enclosing loop close-brace index (or len(masked) if unclosed) per index, else -1."""
+    n = len(masked)
+    out = [-1] * (n + 1)
+    # Unified delimiter stack: (delim_ch, open_idx, is_loop_body, saved_pending_mode)
+    # pending_mode: None | "for_wait_in" | "while_wait_eq" | "ready"
+    stack: list[tuple[str, int, bool, str | None]] = []
+    pending_mode: str | None = None
+    prev_sig = ""
+    prev_word = ""
+    i = 0
+    while i < n:
+        ch = masked[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (masked[j].isalnum() or masked[j] == "_"):
+                j += 1
+            word = masked[i:j]
+            k = j
+            while k < n and masked[k].isspace():
+                k += 1
+            next_ch = masked[k] if k < n else ""
+            if pending_mode == "for_wait_in" and word == "in":
+                pending_mode = "ready"
+            elif word in ("for", "while", "loop"):
+                at_stmt_start = (
+                    prev_sig in ("", ";", "{", "}", "=", "=>", "|", "(", "[", ",", "!", ":")
+                    or prev_word in ("else", "return", "break", "async", "unsafe", "move")
+                )
+                is_hrtb = word == "for" and next_ch == "<"
+                if at_stmt_start and not is_hrtb:
+                    if word == "loop":
+                        pending_mode = "ready"
+                    elif word == "for":
+                        pending_mode = "for_wait_in"
+                    else:
+                        is_while_let = (
+                            masked[k : k + 3] == "let"
+                            and (k + 3 >= n or not (masked[k + 3].isalnum() or masked[k + 3] == "_"))
+                        )
+                        pending_mode = "while_wait_eq" if is_while_let else "ready"
+            prev_word = word
+            prev_sig = word[-1]
+            i = j
+            continue
+        if i + 1 < n and masked[i : i + 2] == "=>":
+            prev_sig = "=>"
+            prev_word = ""
+            i += 2
+            continue
+        if ch in ("(", "["):
+            stack.append((ch, i, False, pending_mode))
+            pending_mode = None
+        elif ch in (")", "]"):
+            expected = "(" if ch == ")" else "["
+            if stack and stack[-1][0] == expected:
+                _, _, _, pending_mode = stack.pop()
+        elif ch == ";":
+            pending_mode = None
+        elif ch == "=" and pending_mode == "while_wait_eq":
+            if (i == 0 or masked[i - 1] not in ("=", "!", "<", ">")) and (i + 1 >= n or masked[i + 1] not in ("=", ">")):
+                pending_mode = "ready"
+        elif ch == "{":
+            is_loop_body = pending_mode == "ready"
+            stack.append(("{", i, is_loop_body, None if is_loop_body else pending_mode))
+            pending_mode = None
+        elif ch == "}":
+            if stack and stack[-1][0] == "{":
+                _, open_idx, is_loop, pending_mode = stack.pop()
+                if is_loop:
+                    for k in range(open_idx, i + 1):
+                        if out[k] == -1 or i + 1 > out[k]:
+                            out[k] = i + 1
+        prev_sig = ch
+        prev_word = ""
+        i += 1
+    for delim, open_idx, is_loop, _ in stack:
+        if delim == "{" and is_loop:
+            for k in range(open_idx, n + 1):
+                out[k] = n
+    return out
+
+
+def _is_standalone_stmt(prefix_masked: str, ev: _VarEvent) -> bool:
+    before = prefix_masked[: ev.pos].rstrip()
+    if before and before[-1] not in (";", "{", "}"):
+        return False
+    after = prefix_masked[ev.end_pos :].lstrip()
+    return after.startswith(";")
+
+
+def _eval_straight_line(fwd: list[_VarEvent]) -> set[str] | None:
+    """Fold a straight-line same-scope `let` + literal mutations; return None to fall back."""
+    if not _SIMPLE_INIT_RE.match(fwd[0].raw):
+        return None
+    init_lits = _extract_string_literals(fwd[0].raw)
+    if init_lits:
+        cur = PurePosixPath(init_lits[0])
+        for seg in init_lits[1:]:
+            cur = cur / seg
+        has_concrete_base = any(_changes_file_name(seg) for seg in init_lits)
+        keep_init_raw = not has_concrete_base
+    else:
+        cur = PurePosixPath("_")
+        keep_init_raw = True
+        has_concrete_base = False
+    for ev in fwd[1:]:
+        arg = _is_single_string_arg(ev.raw)
+        if arg is None:
+            return None
+        try:
+            if ev.method == "push":
+                cur = cur / arg
+                if _changes_file_name(arg):
+                    has_concrete_base = True
+            elif ev.method == "set_file_name":
+                if not arg or arg in (".", ".."):
+                    return None
+                cur = cur.parent / arg
+                keep_init_raw = False
+                has_concrete_base = True
+            elif ev.method == "set_extension":
+                if not has_concrete_base:
+                    return None
+                updated = _rust_set_extension(cur, arg)
+                if updated is None:
+                    return None
+                cur = updated
+            else:
+                return None
+        except ValueError:
+            return None
+    result = {f'"{cur.as_posix()}"'}
+    if keep_init_raw:
+        result.update(_extract_evidence_tokens(fwd[0].raw, fwd[0].masked))
+    return result
+
+
+def _pool_conservative_fallback(all_events: list[_VarEvent], args_raw: str, args_masked: str) -> set[str]:
+    """Emit deduplicated token evidence plus bounded pooled stem x extension combinations."""
+    out: set[str] = set(_extract_evidence_tokens(args_raw, args_masked))
+    stems: list[str] = []
+    seen_stems: set[str] = set()
+    exts: list[str] = []
+    seen_exts: set[str] = set()
+
+    def add_stem(lit: str) -> None:
+        if lit not in seen_stems and len(stems) < _MAX_FALLBACK_STEMS:
+            seen_stems.add(lit)
+            stems.append(lit)
+
+    def add_ext(lit: str) -> None:
+        if lit not in seen_exts and len(exts) < _MAX_FALLBACK_EXTS:
+            seen_exts.add(lit)
+            exts.append(lit)
+
+    ext_arg_idents: set[str] = set()
+
+    def scan_with_ext(raw_s: str, mask_s: str) -> None:
+        for wm in _WITH_EXT_RE.finditer(mask_s):
+            open_idx = wm.end() - 1
+            end_idx = _find_call_args_end(raw_s, open_idx)
+            ext_arg_idents.update(_IDENT_RE.findall(mask_s[open_idx:end_idx]))
+            for lit in _extract_string_literals(raw_s[open_idx:end_idx]):
+                add_ext(lit)
+
+    scan_with_ext(args_raw, args_masked)
+    for lit in _extract_string_literals(args_raw):
+        add_stem(lit)
+
+    for ev in all_events:
+        if ev.kind == "mut" and ev.method == "set_extension":
+            ext_arg_idents.update(_IDENT_RE.findall(ev.masked))
+        else:
+            scan_with_ext(ev.raw, ev.masked)
+
+    for ev in all_events:
+        out.update(_extract_evidence_tokens(ev.raw, ev.masked))
+        lits = _extract_string_literals(ev.raw)
+        if ev.kind == "mut" and ev.method == "set_extension":
+            for lit in lits:
+                add_ext(lit)
+        else:
+            for lit in lits:
+                add_stem(lit)
+            if ev.kind in ("let", "assign", "let_tuple") and ev.name in ext_arg_idents:
+                for lit in lits:
+                    add_ext(lit)
+
+    # If any empty extension (`set_extension("")`) was seen, also add iteratively stripped stems.
+    if "" in seen_exts:
+        for stem in list(stems):
+            cur = PurePosixPath(stem)
+            for _ in range(_MAX_EXT_STRIP_STEPS):
+                stripped = _rust_set_extension(cur, "")
+                if stripped is None or stripped == cur:
+                    break
+                cur = stripped
+                text = cur.as_posix()
+                out.add(f'"{text}"')
+                add_stem(text)
+
+    for stem in stems:
+        base = PurePosixPath(stem)
+        for ext in exts:
+            updated = _rust_set_extension(base, ext)
+            if updated is not None:
+                out.add(f'"{updated.as_posix()}"')
+    return out
+
+
+def _scoped_db_context(
+    non_test_code: str, masked_code: str, call_start: int, open_paren_idx: int
+) -> str:
+    """Return call arguments plus transitively referenced local path bindings and mutations."""
+    args_end = _find_call_args_end(non_test_code, open_paren_idx)
+    args_text = non_test_code[open_paren_idx:args_end]
+    masked_args = masked_code[open_paren_idx:args_end]
+
+    line_start = call_start
+    newlines = 0
+    while line_start > 0 and newlines < 40:
+        line_start -= 1
+        if masked_code[line_start] == "\n":
+            newlines += 1
+    masked_prefix = masked_code[line_start:call_start]
+    trim = 0
+    last_fn = -1
+    for fm in _ITEM_FN_HEADER_RE.finditer(masked_prefix):
+        last_fn = fm.start()
+    if last_fn != -1:
+        trim = last_fn
+    else:
+        last_close = masked_prefix.rfind("\n}")
+        if last_close != -1:
+            trim = last_close + 2
+    scope_start = line_start + trim
+    prefix_raw = non_test_code[scope_start:call_start]
+    prefix_masked = masked_code[scope_start:call_start]
+    depths, suffix_min = _brace_depths(prefix_masked)
+    loop_ends = _loop_end_per_pos(prefix_masked)
+
+    events: list[_VarEvent] = []
+    let_eq_positions: set[int] = set()
+    for lm in _LET_BINDING_START_RE.finditer(prefix_masked):
+        eq_pos = _find_let_eq(prefix_masked, lm.end())
+        if eq_pos is None:
+            continue
+        let_eq_positions.add(eq_pos)
+        rhs_start = eq_pos + 1
+        rhs_end = _find_stmt_end(prefix_raw, rhs_start)
+        if rhs_end >= len(prefix_raw):
+            continue
+        is_cond = _preceded_by_cond_kw(prefix_masked, lm.start())
+        events.append(
+            _VarEvent(lm.start(), rhs_end, "let", lm.group(1), "", prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end], is_cond)
+        )
+    for tm in _LET_TUPLE_START_RE.finditer(prefix_masked):
+        eq_pos = _find_let_eq(prefix_masked, tm.end())
+        if eq_pos is None:
+            continue
+        let_eq_positions.add(eq_pos)
+        rhs_start = eq_pos + 1
+        rhs_end = _find_stmt_end(prefix_raw, rhs_start)
+        if rhs_end >= len(prefix_raw):
+            continue
+        is_cond = _preceded_by_cond_kw(prefix_masked, tm.start())
+        raw_rhs = prefix_raw[rhs_start:rhs_end]
+        mask_rhs = prefix_masked[rhs_start:rhs_end]
+        for name in _IDENT_RE.findall(tm.group(1)):
+            if name != "_":
+                events.append(_VarEvent(tm.start(), rhs_end, "let_tuple", name, "", raw_rhs, mask_rhs, is_cond))
+    for am in _ASSIGN_RE.finditer(prefix_masked):
+        if (am.end() - 1) in let_eq_positions:
+            continue
+        rhs_start = am.end()
+        rhs_end = _find_stmt_end(prefix_raw, rhs_start, stop_at_arm=True)
+        if rhs_end >= len(prefix_raw):
+            continue
+        events.append(
+            _VarEvent(am.start(), rhs_end, "assign", am.group(1), "", prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end])
+        )
+    for pm in _PATH_MUT_RE.finditer(prefix_masked):
+        open_idx = pm.end() - 1
+        end_idx = _find_call_args_end(prefix_raw, open_idx)
+        events.append(
+            _VarEvent(pm.start(), end_idx, "mut", pm.group(1), pm.group(2), prefix_raw[open_idx:end_idx], prefix_masked[open_idx:end_idx])
+        )
+    events.sort(key=lambda item: item.pos, reverse=True)
+
+    # Position-bounded fixed-point reverse dependency closure:
+    # prevents later shadows/mutations from overwriting earlier reads while still
+    # capturing inner mutations inside block initializers (`let q = { p.set_extension("db"); p };`).
+    max_pos: dict[str, int] = {name: len(prefix_raw) for name in _IDENT_RE.findall(masked_args)}
+    loop_extended: set[str] = set()
+    selected: dict[int, _VarEvent] = {}
+    ev_idents = [frozenset(_IDENT_RE.findall(ev.masked)) for ev in events]
+    changed = True
+    while changed:
+        changed = False
+        cur_max = dict(max_pos)
+        cur_shadowed: dict[str, int] = {}
+        for idx, ev in enumerate(events):
+            limit = cur_max.get(ev.name)
+            if limit is None or ev.pos >= limit:
+                continue
+            shadow_pos = cur_shadowed.get(ev.name)
+            if ev.name not in loop_extended and shadow_pos is not None and ev.pos < shadow_pos:
+                continue
+            if idx not in selected:
+                selected[idx] = ev
+                refs = ev_idents[idx]
+                in_loop_end = loop_ends[ev.pos]
+                for ref in refs:
+                    if ref == ev.name:
+                        bound = ev.pos
+                    elif in_loop_end != -1 and in_loop_end > ev.end_pos:
+                        bound = in_loop_end
+                        if ref not in loop_extended:
+                            loop_extended.add(ref)
+                            changed = True
+                    else:
+                        bound = ev.end_pos
+                    if bound > max_pos.get(ref, -1):
+                        max_pos[ref] = bound
+                        changed = True
+            else:
+                refs = ev_idents[idx]
+            if (
+                ev.kind == "let"
+                and not ev.conditional_let
+                and ev.name not in refs
+                and ev.name not in loop_extended
+                and _same_scope_to_call(ev.pos, depths, suffix_min)
+            ):
+                prev_shadow = cur_shadowed.get(ev.name)
+                if prev_shadow is None or ev.pos > prev_shadow:
+                    cur_shadowed[ev.name] = ev.pos
+
+    per_var_events: dict[str, list[_VarEvent]] = {}
+    for ev in sorted(selected.values(), key=lambda item: item.pos):
+        per_var_events.setdefault(ev.name, []).append(ev)
+
+    out: set[str] = set()
+    fallback_events: list[_VarEvent] = []
+    for fwd in per_var_events.values():
+        if not any(ev.kind == "mut" for ev in fwd):
+            fallback_events.extend(fwd)
+            continue
+        if (
+            len(fwd) >= 2
+            and fwd[0].name not in loop_extended
+            and fwd[0].kind == "let"
+            and not fwd[0].conditional_let
+            and all(ev.kind == "mut" and _is_standalone_stmt(prefix_masked, ev) for ev in fwd[1:])
+            and _same_scope_to_call(fwd[0].pos, depths, suffix_min)
+            and "{" not in prefix_masked[fwd[0].pos :]
+            and "}" not in prefix_masked[fwd[0].pos :]
+        ):
+            folded = _eval_straight_line(fwd)
+            if folded is not None:
+                out.update(folded)
+                continue
+        fallback_events.extend(fwd)
+
+    out.update(_pool_conservative_fallback(fallback_events, args_text, masked_args))
+    return "\n".join([args_text, *sorted(out)])
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
 UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")
 REGRESSION_GATE_CYCLE_RE = re.compile(r"\b(?:persona_suggestions|playbook|hand_skills)\b")
@@ -523,6 +1160,11 @@ def scan_repository(root: Path = ROOT) -> list[str]:
 
         if rel.startswith("her/src/"):
             lines = [(idx, line) for idx, line in enumerate(non_test_code.splitlines(), 1)]
+            db_consts: dict[str, str] = {}
+            for cm in DB_CONST_RE.finditer(non_test_code):
+                db_consts[cm.group(1)] = cm.group(2)
+            for alias in _collect_store_db_aliases(masked_code):
+                db_consts[alias] = "conversations.db"
             for idx, (lineno, line) in enumerate(lines):
                 if rel not in MODE_ALLOWLIST and MODE_EQ_RE.search(line):
                     findings.append(
@@ -532,16 +1174,35 @@ def scan_repository(root: Path = ROOT) -> list[str]:
                     findings.append(
                         f"{rel}:{lineno}: owner-qq-direct-read: read ownerQQ via config::owner_id / config_tx / settings registry"
                     )
-                if CONN_OPEN_RE.search(line):
-                    window = "\n".join(wline for _, wline in lines[max(0, idx - 12) : min(len(lines), idx + 7)])
-                    if rel not in MEMORY_DB_OPEN_ALLOWLIST and MEMORY_DB_CTX_RE.search(window):
-                        findings.append(
-                            f"{rel}:{lineno}: memory-db-direct-open: open memory.db only via her/src/memory.rs or her/src/backup.rs"
-                        )
-                    if rel not in EVOLUTION_DB_OPEN_ALLOWLIST and EVOLUTION_DB_CTX_RE.search(window):
-                        findings.append(
-                            f"{rel}:{lineno}: evolution-db-direct-open: open evolution.db only via her/src/evolution_store.rs or her/src/backup.rs"
-                        )
+                if rel not in SEND_OUTBOX_ALLOWLIST and SEND_OUTBOX_LITERAL_RE.search(line):
+                    findings.append(
+                        f"{rel}:{lineno}: send-outbox-direct-path: reference send-outbox.jsonl only via her/src/send_outbox.rs (ISOLATED_OUTBOX_FILE / send_outbox APIs)"
+                    )
+
+            for m in CONN_OPEN_RE.finditer(masked_code):
+                lineno = masked_code.count("\n", 0, m.start()) + 1
+                open_paren = m.end() - 1
+                ctx = _scoped_db_context(non_test_code, masked_code, m.start(), open_paren)
+                const_hits = {
+                    db_name for ident, db_name in db_consts.items()
+                    if re.search(rf"\b{re.escape(ident)}\b", ctx)
+                }
+                if rel not in MEMORY_DB_OPEN_ALLOWLIST and (MEMORY_DB_CTX_RE.search(ctx) or "memory.db" in const_hits):
+                    findings.append(
+                        f"{rel}:{lineno}: memory-db-direct-open: open memory.db only via her/src/memory.rs or her/src/backup.rs"
+                    )
+                if rel not in EVOLUTION_DB_OPEN_ALLOWLIST and (EVOLUTION_DB_CTX_RE.search(ctx) or "evolution.db" in const_hits):
+                    findings.append(
+                        f"{rel}:{lineno}: evolution-db-direct-open: open evolution.db only via her/src/evolution_store.rs or her/src/backup.rs"
+                    )
+                if rel not in INBOUND_DB_OPEN_ALLOWLIST and (INBOUND_DB_CTX_RE.search(ctx) or "inbound.db" in const_hits):
+                    findings.append(
+                        f"{rel}:{lineno}: inbound-db-direct-open: open inbound.db only via her/src/inbound.rs (Journal / SharedJournal) or her/src/backup.rs"
+                    )
+                if rel not in CONVERSATIONS_DB_OPEN_ALLOWLIST and (CONVERSATIONS_DB_CTX_RE.search(ctx) or "conversations.db" in const_hits):
+                    findings.append(
+                        f"{rel}:{lineno}: conversations-db-direct-open: open conversations.db only via her/src/harness/store.rs, her/src/turn_ledger.rs, or audited maintenance/diagnostic allowlist modules"
+                    )
 
             check_console = _is_upward_console_restricted(rel)
             check_reg_cycle = rel.startswith(REGRESSION_GATE_PREFIX)

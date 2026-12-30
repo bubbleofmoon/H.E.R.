@@ -72,6 +72,14 @@ pub fn resolve(
     } else {
         None
     };
+    if action == "retry" {
+        if let Some((claim, _)) = turn.finalization_claim() {
+            return Err((
+                409,
+                format!("该回合已有终态声明（{claim}），不能重试；请使用 abandon 关闭"),
+            ));
+        }
+    }
     if action == "retry" && turn.pause_reason == "send-unresolved" && !confirmed {
         return Err((409, "该回合有发送结果未知的消息，重试可能重复发送；确认可以接受后请带 confirm:true 再次提交".to_string()));
     }
@@ -167,13 +175,22 @@ fn notify_turn(
             "recovery"
         };
         let action = turn.resolution.as_deref().unwrap_or(turn.state.label());
-        format!(
-            "[{}] 回合 {} 已处理：{}（{}）",
-            turn.key,
-            turn.code(),
-            action,
-            by
-        )
+        if action == "retry" && turn.finalization_claim().is_some() {
+            format!(
+                "[{}] 回合 {} 已有终态声明，当前版本不会重放历史重试请求（{}）",
+                turn.key,
+                turn.code(),
+                by
+            )
+        } else {
+            format!(
+                "[{}] 回合 {} 已处理：{}（{}）",
+                turn.key,
+                turn.code(),
+                action,
+                by
+            )
+        }
     } else {
         if turn.paused_at.is_none() || turn.pause_notified {
             return Ok(());
@@ -190,14 +207,18 @@ fn notify_turn(
                 format!("{}（{}）自动放弃", deadline, crate::local_time::label(&time))
             })
             .unwrap_or_else(|| "自动放弃已禁用".to_string());
+        let actions = if turn.finalization_claim().is_some() {
+            format!("私聊命令：放弃 {}（该回合已有终态声明，不可重试）", turn.code())
+        } else {
+            format!("私聊命令：放弃 {} / 重试 {}", turn.code(), turn.code())
+        };
         format!(
-            "[{}] 回合暂停：{}；回合码 {}；{}。私聊命令：放弃 {} / 重试 {}",
+            "[{}] 回合暂停：{}；回合码 {}；{}。{}",
             turn.key,
             turn.last_pause_reason,
             turn.code(),
             expiry,
-            turn.code(),
-            turn.code()
+            actions
         )
     };
     match private_notice(context, cfg, body, || {
@@ -299,6 +320,12 @@ pub async fn owner_command(
             Some(turn) if matches.next().is_none() && turn.state == State::Paused => turn,
             _ => return Ok(Some("回合码不存在或已失效。".to_string())),
         };
+        if action == "retry" && turn.finalization_claim().is_some() {
+            return Ok(Some(format!(
+                "该回合已有终态声明，不能重试。放弃请发：放弃 {}",
+                turn.code()
+            )));
+        }
         if action == "retry" && turn.pause_reason == "send-unresolved" && !confirmed {
             return Ok(Some(format!(
                 "发送结果未知，重试可能重复发送。确认请发：重试 {} 确认",
@@ -958,12 +985,15 @@ impl Pass<'_> {
                 println!("[recovery] ❌ 管理员决定写不进账本，稍后重试：{error}");
                 continue;
             }
-            if action == "retry" && !voided {
+            let has_claim = turn.finalization_claim().is_some();
+            if action == "retry" && !voided && !has_claim {
                 hand_back(journal, &turn.inbound);
             } else {
                 settle(journal, &turn.inbound, "handled");
             }
-            if action == "retry" && voided {
+            if action == "retry" && has_claim {
+                println!("[recovery] 回合 {} 的重试已跳过：回合已有终态声明", turn.id);
+            } else if action == "retry" && voided {
                 println!("[recovery] 回合 {} 的重试已作废：会话在此之后已撤权或重置", turn.id);
             } else {
                 println!("[recovery] 管理员对回合 {} 选择 {action}", turn.id);
@@ -4111,6 +4141,462 @@ mod tests {
         let t = turn(vec![begun()]);
         assert!(matches!(decide(&t, &SendState::None, Ok(())), Verdict::Resume(_)));
         assert!(matches!(decide(&t, &SendState::None, Err("reset".into())), Verdict::Abandon(_)));
+    }
+
+    #[test]
+    fn resolve_rejects_retry_for_paused_turn_with_finalization_claim_counterexample() {
+        for (verdict, detail) in [
+            ("cancel-requested", "turnTimeout"),
+            ("cancel-requested", "observationSleep"),
+            ("completion-observed", "turn completed"),
+        ] {
+            let _fixture = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-resolve-")),
+                &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
+                &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+            );
+            let root = _fixture.0.to_path_buf();
+            std::fs::create_dir_all(root.join("user/dsh")).unwrap();
+            std::fs::write(
+                root.join("data/social-v2.json"),
+                r#"{"conversations":{"group:1":{"agentToken":"old-token"}}}"#,
+            )
+            .unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            let input = "group:1|message:9".to_string();
+            let rec = Recorder::begin(
+                &context,
+                "group:1",
+                "harness",
+                "atMention",
+                &crate::send_outbox::token_epoch("old-token"),
+                std::slice::from_ref(&input),
+                None,
+            )
+            .unwrap();
+            rec.attempt("rpc-1", "sid").unwrap();
+            rec.verified(verdict, detail).unwrap();
+            let pending = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+            assert!(matches!(
+                decide(&pending, &SendState::Unreadable("outbox unreadable".into()), Ok(())),
+                Verdict::Pause { ref reason, rotate: true, .. } if reason == "send-unresolved"
+            ));
+            rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+
+            assert_eq!(
+                resolve(&context, &rec.id, "retry", true, "console").unwrap_err().0,
+                409,
+                "confirmed retry must be rejected when finalization claim {verdict}/{detail} exists"
+            );
+            assert_eq!(
+                resolve(&context, &rec.id, "retry", false, "console").unwrap_err().0,
+                409
+            );
+            assert_eq!(
+                crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap().state,
+                State::Paused
+            );
+
+            let abandoned = resolve(&context, &rec.id, "abandon", false, "console").unwrap();
+            assert_eq!(abandoned["action"], "abandon");
+            let ended = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+            assert_eq!(ended.state, State::Resolved);
+            assert_eq!(ended.resolution.as_deref(), Some("abandon"));
+        }
+
+        // Control: paused send-unresolved turn without a finalization claim accepts confirmed retry.
+        let _fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-resolve-ctrl-")),
+            &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
+            &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let root = _fixture.0.to_path_buf();
+        std::fs::create_dir_all(root.join("user/dsh")).unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            r#"{"conversations":{"group:1":{"agentToken":"old-token"}}}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let rec = Recorder::begin(
+            &context,
+            "group:1",
+            "harness",
+            "atMention",
+            &crate::send_outbox::token_epoch("old-token"),
+            &[],
+            None,
+        )
+        .unwrap();
+        rec.attempt("rpc-1", "sid").unwrap();
+        rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+        let retried = resolve(&context, &rec.id, "retry", true, "console").unwrap();
+        assert_eq!(retried["action"], "retry");
+        let ended = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+        assert_eq!(ended.state, State::Resolved);
+        assert_eq!(ended.resolution.as_deref(), Some("retry"));
+    }
+
+    #[tokio::test]
+    async fn owner_command_rejects_retry_for_paused_turn_with_finalization_claim() {
+        use std::io::{Read, Write};
+        for (verdict, detail) in [
+            ("cancel-requested", "observationSleep"),
+            ("completion-observed", "turn completed"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let captured_bg = std::sync::Arc::clone(&captured);
+            let server = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let accept_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut accepted = 0usize;
+                while accepted < 2 && std::time::Instant::now() < accept_deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            accepted += 1;
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut raw = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let mut expected_total: Option<usize> = None;
+                            loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        raw.extend_from_slice(&chunk[..n]);
+                                        if expected_total.is_none() {
+                                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                                let headers = String::from_utf8_lossy(&raw[..pos]);
+                                                let cl = headers
+                                                    .lines()
+                                                    .find_map(|l| {
+                                                        let (k, v) = l.split_once(':')?;
+                                                        k.trim().eq_ignore_ascii_case("content-length")
+                                                            .then(|| v.trim().parse::<usize>().ok())
+                                                            .flatten()
+                                                    })
+                                                    .unwrap_or(0);
+                                                expected_total = Some(pos + 4 + cl);
+                                            }
+                                        }
+                                        if let Some(total) = expected_total {
+                                            if raw.len() >= total {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                                    Err(_) => break,
+                                }
+                            }
+                            captured_bg.lock().unwrap().push(String::from_utf8_lossy(&raw).to_string());
+                            let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let _fixture = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-owner-cmd-")),
+                &json!({"consoleToken":"synthetic-claim-token","ownerQQ":42,"allow":{"groups":[1]}}),
+                &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":format!("http://127.0.0.1:{port}")}),
+            );
+            let root = _fixture.0.to_path_buf();
+            std::fs::create_dir_all(root.join("user/dsh")).unwrap();
+            std::fs::write(
+                root.join("data/social-v2.json"),
+                r#"{"conversations":{"group:1":{"agentToken":"old-token"}}}"#,
+            )
+            .unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            let journal = crate::inbound::SharedJournal::new(Journal::open(&context).unwrap());
+            let rec = Recorder::begin(
+                &context,
+                "group:1",
+                "harness",
+                "atMention",
+                &crate::send_outbox::token_epoch("old-token"),
+                &[],
+                None,
+            )
+            .unwrap();
+            rec.attempt("rpc-1", "sid").unwrap();
+            rec.verified(verdict, detail).unwrap();
+            rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+            let code = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap().code().to_string();
+
+            for (idx, cmd) in [format!("重试 {code}"), format!("重试 {code} 确认")].into_iter().enumerate() {
+                let ev = crate::Event {
+                    post_type: "message".to_string(),
+                    message_type: "private".to_string(),
+                    user_id: Some(42),
+                    message_id: Some(json!(idx + 1)),
+                    raw_message: cmd.clone(),
+                    message: json!(cmd),
+                    ..Default::default()
+                };
+                assert!(owner_command(&context, &journal, &ev, &cmd, false).await.unwrap());
+                assert_eq!(
+                    crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap().state,
+                    State::Paused
+                );
+            }
+            let _ = server.join();
+            {
+                let replies = captured.lock().unwrap();
+                assert_eq!(replies.len(), 2, "expected 2 owner rejection replies for {verdict}/{detail}");
+                for raw_req in replies.iter() {
+                    assert!(
+                        raw_req.contains("不能重试") && raw_req.contains(&format!("放弃 {code}")),
+                        "unexpected owner reply: {raw_req}"
+                    );
+                }
+            }
+
+            let abandon_cmd = format!("放弃 {code}");
+            let abandon_ev = crate::Event {
+                post_type: "message".to_string(),
+                message_type: "private".to_string(),
+                user_id: Some(42),
+                message_id: Some(json!(3)),
+                raw_message: abandon_cmd.clone(),
+                message: json!(abandon_cmd),
+                ..Default::default()
+            };
+            assert!(owner_command(&context, &journal, &abandon_ev, &abandon_cmd, false).await.unwrap());
+            let ended = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+            assert_eq!(ended.state, State::Resolved);
+            assert_eq!(ended.resolution.as_deref(), Some("abandon"));
+            journal.drain().await;
+        }
+    }
+
+    #[test]
+    fn resolutions_settles_legacy_retry_with_finalization_claim_without_replay() {
+        let _fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-legacy-res-")),
+            &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
+            &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let root = _fixture.0.to_path_buf();
+        std::fs::create_dir_all(root.join("user/dsh")).unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            r#"{"conversations":{"group:1":{"agentToken":"epoch"}}}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = Journal::open(&context).unwrap();
+        let event = "group:1|message:19".to_string();
+        journal.record_received(&event, "group:1", "{}", 1).unwrap();
+        journal.mark_processing(std::slice::from_ref(&event), 2).unwrap();
+        journal.recover_interrupted(3).unwrap();
+        assert_eq!(journal.stage_of(&event).unwrap().as_deref(), Some("interrupted"));
+        let rec = Recorder::begin(
+            &context,
+            "group:1",
+            "harness",
+            "atMention",
+            &crate::send_outbox::token_epoch("epoch"),
+            std::slice::from_ref(&event),
+            None,
+        )
+        .unwrap();
+        rec.attempt("rpc-1", "sid").unwrap();
+        rec.verified("cancel-requested", "turnTimeout").unwrap();
+        rec.unknown("send-unresolved", "synthetic").unwrap();
+        rec.resolved("retry").unwrap();
+        let cfg = context.load_config().unwrap();
+        let pass = Pass { context: &context, cfg: &cfg };
+        let turns = crate::turn_ledger::read_turns(&context).unwrap();
+        pass.resolutions(&journal, &turns);
+        let stage = journal.stage_of(&event).unwrap();
+        let updated = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+        let queued: Vec<String> = resume_queue()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.event_key.clone())
+            .filter(|k| k == &event)
+            .collect();
+        drop(journal);
+        assert!(updated.resolution_applied, "legacy claimed retry must persist resolution_applied");
+        assert_eq!(stage.as_deref(), Some("handled"));
+        assert!(queued.is_empty(), "claimed legacy retry must never enter replay queue: {queued:?}");
+    }
+
+    #[test]
+    fn notify_turn_omits_retry_when_finalization_claim_present() {
+        use std::io::{Read, Write};
+        for has_claim in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let captured_bg = std::sync::Arc::clone(&captured);
+            let server = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut raw = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            let mut expected_total: Option<usize> = None;
+                            loop {
+                                match stream.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        raw.extend_from_slice(&buf[..n]);
+                                        if expected_total.is_none() {
+                                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                                let headers = String::from_utf8_lossy(&raw[..pos]);
+                                                let cl = headers.lines().find_map(|l| {
+                                                    let (k, v) = l.split_once(':')?;
+                                                    k.trim().eq_ignore_ascii_case("content-length")
+                                                        .then(|| v.trim().parse::<usize>().ok())
+                                                        .flatten()
+                                                }).unwrap_or(0);
+                                                expected_total = Some(pos + 4 + cl);
+                                            }
+                                        }
+                                        if expected_total.is_some_and(|t| raw.len() >= t) {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            *captured_bg.lock().unwrap() = String::from_utf8_lossy(&raw).to_string();
+                            let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let _fixture = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-notice-")),
+                &json!({"consoleToken":"synthetic-claim-token","ownerQQ":42,"allow":{"groups":[1]}}),
+                &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":format!("http://127.0.0.1:{port}")}),
+            );
+            let context = RuntimeContext::from_root(&_fixture.0).unwrap();
+            let rec = Recorder::begin(&context, "group:1", "harness", "atMention", "epoch", &[], None).unwrap();
+            rec.attempt("rpc-1", "sid").unwrap();
+            if has_claim {
+                rec.verified("cancel-requested", "turnTimeout").unwrap();
+            }
+            rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+            let cfg = context.load_config().unwrap();
+            notify_turn(&context, &cfg, &rec.id, false).unwrap();
+            let _ = server.join();
+            let body = captured.lock().unwrap().clone();
+            assert!(!body.is_empty(), "expected pause notice request for has_claim={has_claim}");
+            if has_claim {
+                assert!(body.contains("不可重试") && !body.contains("/ 重试"), "claimed pause notice must omit retry: {body}");
+            } else {
+                assert!(body.contains("/ 重试"), "unclaimed pause notice must advertise retry: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn notify_turn_uses_neutral_wording_for_legacy_claimed_retry_resolution() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_bg = std::sync::Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if expected_total.is_none() {
+                                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                                            let cl = headers.lines().find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.trim().eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            }).unwrap_or(0);
+                                            expected_total = Some(pos + 4 + cl);
+                                        }
+                                    }
+                                    if expected_total.is_some_and(|t| raw.len() >= t) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        *captured_bg.lock().unwrap() = String::from_utf8_lossy(&raw).to_string();
+                        let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let _fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-res-notice-")),
+            &json!({"consoleToken":"synthetic-claim-token","ownerQQ":42,"allow":{"groups":[1]}}),
+            &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":format!("http://127.0.0.1:{port}")}),
+        );
+        let context = RuntimeContext::from_root(&_fixture.0).unwrap();
+        let rec = Recorder::begin(&context, "group:1", "harness", "atMention", "epoch", &[], None).unwrap();
+        rec.attempt("rpc-1", "sid").unwrap();
+        rec.verified("cancel-requested", "turnTimeout").unwrap();
+        rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+        rec.resolved("retry").unwrap();
+        let cfg = context.load_config().unwrap();
+        notify_turn(&context, &cfg, &rec.id, true).unwrap();
+        let _ = server.join();
+        let body = captured.lock().unwrap().clone();
+        assert!(body.contains("已有终态声明") && body.contains("当前版本不会重放历史重试请求"), "unexpected resolved notice: {body}");
+        assert!(!body.contains("已处理：retry"), "must not claim retry succeeded: {body}");
     }
 
     #[test]

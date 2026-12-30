@@ -55,13 +55,13 @@ const SOURCE_RULES = [
 
 const INLINE_JSX_STYLE_RULE = {
   rule: 'inline-style',
-  pattern: /\bstyle\s*=\s*\{/,
+  pattern: /(?<![A-Za-z0-9_.-])(?<!\b(?:const|let|var)\s+)style\s*=\s*\{/,
   message: () => 'Inline style={{...}} attribute is forbidden under strict CSP.',
 };
 
 const INLINE_HTML_STYLE_RULE = {
   rule: 'inline-style',
-  pattern: /\bstyle\s*=/,
+  pattern: /(?<![A-Za-z0-9_-])style\s*=/,
   message: () => 'Inline style= attribute is forbidden under strict CSP.',
 };
 
@@ -128,26 +128,102 @@ function stripCssCommentsPreservingLines(content) {
   );
 }
 
+function stripJsCommentsPreservingLines(content) {
+  let out = '';
+  let i = 0;
+  const n = content.length;
+  while (i < n) {
+    const ch = content[i];
+    const next = content[i + 1];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < n) {
+        const c = content[i];
+        out += c;
+        if (c === '\\' && i + 1 < n) {
+          out += content[i + 1];
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      out += '  ';
+      i += 2;
+      while (i < n && content[i] !== '\r' && content[i] !== '\n') {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < n) {
+        const c = content[i];
+        if (c === '*' && content[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += c === '\r' || c === '\n' ? c : ' ';
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function stripHtmlCommentsPreservingLines(content) {
+  return content.replace(/<!--[\s\S]*?-->/g, (comment) =>
+    comment.replace(/[^\r\n]/g, ' '),
+  );
+}
+
+function collectMultilineRuleMatches(content, ruleDef, filePath) {
+  const violations = [];
+  const globalRegex = new RegExp(ruleDef.pattern.source, 'g');
+  for (const hit of content.matchAll(globalRegex)) {
+    const line = content.slice(0, hit.index ?? 0).split('\n').length;
+    violations.push({
+      file: filePath,
+      line,
+      rule: ruleDef.rule,
+      match: hit[0],
+      message: ruleDef.message(hit[0]),
+    });
+  }
+  return violations;
+}
+
 function normalizeDisplayPath(filePath) {
   return filePath.replaceAll('\\', '/');
 }
 
 export function checkSourceContent(content, filePath) {
+  const normalizedPath = normalizeDisplayPath(filePath);
   const lines = content.split(/\r?\n/);
-  return collectLineRuleMatches(
-    lines,
-    [...SOURCE_RULES, INLINE_JSX_STYLE_RULE],
-    normalizeDisplayPath(filePath),
-  );
+  const violations = collectLineRuleMatches(lines, SOURCE_RULES, normalizedPath);
+  const stripped = stripJsCommentsPreservingLines(content);
+  violations.push(...collectMultilineRuleMatches(stripped, INLINE_JSX_STYLE_RULE, normalizedPath));
+  return violations;
 }
 
 export function checkHtmlContent(content, filePath) {
+  const normalizedPath = normalizeDisplayPath(filePath);
   const lines = content.split(/\r?\n/);
-  return collectLineRuleMatches(
-    lines,
-    [...SOURCE_RULES, INLINE_HTML_STYLE_RULE],
-    normalizeDisplayPath(filePath),
-  );
+  const violations = collectLineRuleMatches(lines, SOURCE_RULES, normalizedPath);
+  const stripped = stripHtmlCommentsPreservingLines(content);
+  violations.push(...collectMultilineRuleMatches(stripped, INLINE_HTML_STYLE_RULE, normalizedPath));
+  return violations;
 }
 
 export function checkCssContent(content, filePath) {
