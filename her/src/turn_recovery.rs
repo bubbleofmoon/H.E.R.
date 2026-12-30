@@ -4302,15 +4302,16 @@ mod tests {
                 );
             }
             let _ = server.join();
-            let replies = captured.lock().unwrap();
-            assert_eq!(replies.len(), 2, "expected 2 owner rejection replies for {verdict}/{detail}");
-            for raw_req in replies.iter() {
-                assert!(
-                    raw_req.contains("不能重试") && raw_req.contains(&format!("放弃 {code}")),
-                    "unexpected owner reply: {raw_req}"
-                );
+            {
+                let replies = captured.lock().unwrap();
+                assert_eq!(replies.len(), 2, "expected 2 owner rejection replies for {verdict}/{detail}");
+                for raw_req in replies.iter() {
+                    assert!(
+                        raw_req.contains("不能重试") && raw_req.contains(&format!("放弃 {code}")),
+                        "unexpected owner reply: {raw_req}"
+                    );
+                }
             }
-            drop(replies);
 
             let abandon_cmd = format!("放弃 {code}");
             let abandon_ev = crate::Event {
