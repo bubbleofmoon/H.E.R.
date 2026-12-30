@@ -6,8 +6,8 @@
 EXTENDS Naturals, Sequences
 
 CONSTANT Profiles
-VARIABLES phase, kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early
-vars == <<phase, kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
+VARIABLES phase, kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early
+vars == <<phase, kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
 
 \* Ordinary rows use slot 1. Codes 0 absent, 1 set, 2 JSON null, 3 global default.
 Empty == <<0,0,0>>
@@ -25,7 +25,7 @@ Valid(t) ==
 Init ==
     /\ kind \in Profiles /\ phase = "start" /\ writer = 1
     /\ early = FALSE /\ timingExpected = Initial
-    /\ draft = Initial /\ expected = 0 /\ value = Initial
+    /\ draft = Initial /\ expected = 0 /\ supplied = FALSE /\ value = Initial
     /\ revision = 0 /\ history = <<>> /\ prior = Initial /\ wanted = Initial
     /\ stale = FALSE /\ superseded = FALSE /\ target = 0 /\ actor = 0
 
@@ -33,18 +33,19 @@ Init ==
 EarlyRead ==
     /\ phase = "waiting" /\ writer = 1 /\ ~early
     /\ early' = TRUE
-    /\ UNCHANGED <<phase, kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected>>
+    /\ UNCHANGED <<phase, kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected>>
 
 Snapshot ==
     /\ phase = "start"
     /\ expected' = IF writer = 2 /\ early THEN 0 ELSE revision
+    /\ supplied' \in (IF kind = "timing" THEN {TRUE} ELSE BOOLEAN)
     /\ draft' \in Choices
     /\ phase' = "waiting"
     /\ UNCHANGED <<kind, writer, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
 
 Busy ==
     /\ phase = "waiting" /\ phase' = "released"
-    /\ UNCHANGED <<kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
+    /\ UNCHANGED <<kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
 
 \* console_settings.rs 244-247. Expected timing uses effective values.
 Acquire ==
@@ -52,14 +53,15 @@ Acquire ==
     /\ phase' = IF kind = "timing" /\
                     (~Valid(draft) \/ (expected = 0 /\ value # Initial))
                 THEN "released" ELSE "locked"
-    /\ UNCHANGED <<kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
+    /\ UNCHANGED <<kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
 
-\* Expected revision is tested before seed in this immediate transaction.
-Compare == kind = "timing" \/ expected = revision
+\* console_settings.rs 153-155,286-290 and store.rs 3003-3005,4078-4079 allow
+\* omitting expectedRevision on ordinary edits; compare only when supplied.
+Compare == kind = "timing" \/ ~supplied \/ expected = revision
 Reject ==
     /\ phase = "locked" /\ (~Compare \/ draft = value)
     /\ phase' = "released"
-    /\ UNCHANGED <<kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
+    /\ UNCHANGED <<kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
 
 \* history projects all changed rows of a batch to one vector, with writer identity.
 Edit ==
@@ -70,24 +72,24 @@ Edit ==
     /\ revision' = Len(history) + 1
     /\ history' = Append(history, <<writer, value, draft>>)
     /\ phase' = "released"
-    /\ UNCHANGED <<kind, writer, draft, expected, superseded, target, timingExpected, early>>
+    /\ UNCHANGED <<kind, writer, draft, expected, supplied, superseded, target, timingExpected, early>>
 
 Abort ==
     /\ phase \in {"locked","undo"} /\ phase' = "released"
-    /\ UNCHANGED <<kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
+    /\ UNCHANGED <<kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
 
 Advance ==
     /\ phase = "released" /\ writer < 3
     /\ writer' = writer + 1
     /\ phase' = IF writer = 1 THEN "start" ELSE "choose"
-    /\ UNCHANGED <<kind, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
+    /\ UNCHANGED <<kind, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
 
 ChooseEntry ==
     /\ phase = "choose"
     /\ target' \in 1..(Len(history) + 1)
     /\ timingExpected' \in (IF kind = "timing" THEN {Initial,value} ELSE {Initial})
     /\ phase' = "undo"
-    /\ UNCHANGED <<kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, actor, early>>
+    /\ UNCHANGED <<kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, actor, early>>
 
 \* Schedule undo addresses only the digest key, with an optional stale triple.
 Restore == IF kind = "timing"
@@ -103,7 +105,7 @@ CanUndo ==
 RefuseUndo ==
     /\ phase = "undo" /\ ~CanUndo
     /\ phase' = "released"
-    /\ UNCHANGED <<kind, writer, draft, expected, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
+    /\ UNCHANGED <<kind, writer, draft, expected, supplied, value, revision, history, prior, wanted, stale, superseded, target, actor, timingExpected, early>>
 
 Undo ==
     /\ phase = "undo" /\ CanUndo
@@ -113,7 +115,7 @@ Undo ==
     /\ revision' = revision + 1
     /\ history' = Append(history, <<writer, value, Restore>>)
     /\ phase' = "released"
-    /\ UNCHANGED <<kind, writer, draft, expected, stale, target, timingExpected, early>>
+    /\ UNCHANGED <<kind, writer, draft, expected, supplied, stale, target, timingExpected, early>>
 
 Done == phase = "released" /\ writer = 3 /\ UNCHANGED vars
 
@@ -121,7 +123,7 @@ Vector(t) == DOMAIN t = 1..3 /\ \A j \in 1..3 : t[j] \in 0..180
 TypeOK ==
     /\ phase \in {"start","waiting","locked","released","choose","undo"}
     /\ kind \in {"global","switch","route","timing"} /\ writer \in 1..3 /\ actor \in 0..3
-    /\ expected \in 0..1 /\ revision \in 0..3 /\ target \in 0..3
+    /\ expected \in 0..1 /\ supplied \in BOOLEAN /\ revision \in 0..3 /\ target \in 0..3
     /\ stale \in BOOLEAN /\ superseded \in BOOLEAN
     /\ early \in BOOLEAN /\ Vector(timingExpected)
     /\ Vector(draft) /\ Vector(value) /\ Vector(prior) /\ Vector(wanted)

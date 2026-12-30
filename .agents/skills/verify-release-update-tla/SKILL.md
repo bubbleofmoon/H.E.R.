@@ -43,7 +43,7 @@ A dry run exits at 316–319. A real stage checks a single three-image statement
 | SeparatePublicationAuthority | Only an explicit publication request with approval may go public. Staging or review alone must leave the draft private. |
 | UncertainPublicationStopsDistribution | The script can report readiness only after verified publication. An ambiguous response must never authorize use of an unchecked release. |
 
-**Expected counterexamples.** At 530–535 the script verifies a snapshot. The separate PATCH at 537 addresses the release ID without conditioning on that snapshot. After `Refresh`, remove and replace an image from the other revision for `SourceBinding`, remove the signature for `CompleteAssetSet`, or edit notes for `ApprovalBinding`. Then take `Publish` with server success. Verification at 542 can detect the change only after exposure. A lost reply at 538–540 can also hide success. `useOK` represents the local success report at 550. This check gives no guarantee that remote clients wait for it.
+**Expected counterexamples.** At 530–535 the script verifies a snapshot. The separate PATCH at 537 addresses the release ID without conditioning on that snapshot. After `Refresh`, change the draft target revision (shortest `SourceBinding` path, 24 steps) or remove and replace an image from the other revision (25-step alternative), remove the signature for `CompleteAssetSet`, or edit notes for `ApprovalBinding`. Then take `Publish` with server success. Verification at 542 can detect the change only after exposure. A lost reply at 538–540 can also hide success. `useOK` represents the local success report at 550. This check gives no guarantee that remote clients wait for it.
 
 ## ReleaseInstallTrust
 

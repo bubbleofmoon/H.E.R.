@@ -17,8 +17,8 @@ Measured baseline at `623923d6` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, all 6 mode
 
 | Model | Strict gen / dist / depth | Full `TypeOK` gen / dist / depth | `NoDeadlock` | `Next` coverage (excl. `Init`) | Holding | Broken (shortest steps) | Mutations |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `SettingsBootstrapMigration` | 2,856 / 1,366 / 16 | 2,856 / 1,366 / 16 | pass | 16/16 non-`Done` + `Done` (130) | 7/7 hold | none | 6/6 caught |
-| `SettingsTransactions` | 1,311 / 789 / 11 | 1,311 / 789 / 11 | pass | 12/12 `Next` (9 distinct-producing; `Reject` 26, `RefuseUndo` 130; `Done` 244) | 8/8 hold | none | 7/7 caught |
+| `SettingsBootstrapMigration` | 3,120 / 1,494 / 16 | 3,120 / 1,494 / 16 | pass | 16/16 non-`Done` + `Done` (138) | 7/7 hold | none | 7/7 caught |
+| `SettingsTransactions` | 852 / 559 / 9 | 2,178 / 1,269 / 12 | pass | 12/12 `Next` (9 distinct-producing; `Reject` 40, `RefuseUndo` 192; `Done` 386) | `TypeOK`, `NoRevisionABA`, `AtomicTimingTriple`, `AuditMatchesValue`, `ScopedOverrideIntegrity`, `UndoRejectsSupersession`, `NoDeadlock` | `CompareInsideCommit` (8) | 6/6 caught |
 | `ConfigurationAuditUndo` | 387 / 304 / 5 | 1,016 / 654 / 9 | pass | 15/15 non-`Done` + `Done` (258) | `TypeOK`, `RegistryOwnershipPreserved`, `NoPartialSuccessClaim`, `CompensationPreservesConcurrentWork`, `SensitiveHistoryExcluded`, `NoDeadlock` | `ExactUndoTarget` (4) | 5/5 caught |
 | `ConsoleAuthentication` | 84 / 64 / 3 | 200 / 128 / 9 | pass | 19/19 non-`Done` + `Done` (55) | `TypeOK`, `SingleInitialAdministrator`, `CurrentChallengeOnly`, `RevocationDominates`, `PasswordAndSessionAtomicity`, `BrowserBoundary`, `NoDeadlock` | `ThrottlePersists` (2) | 6/6 caught |
 | `ConsoleAuthorityRotation` | 619 / 443 / 9 | 793 / 517 / 10 | pass | 30/30 `Next` (28 distinct-producing; `RepairConfig` 12; `Done` 154) | `TypeOK`, `RotationRecoverable`, `GrantIssuerCurrent`, `RouteAuthoritySeparation`, `NoUnverifiedCredentialTransmission`, `NoDeadlock` | `RestoreInvalidatesPriorProofs` (8), `WriterRecheck` (8) | 5/5 caught |
@@ -54,7 +54,7 @@ Two writers and one undo request serialize on the configuration gate. Writer two
 
 Use one key per ordinary trace, initially absent, two editing revisions and a fresh audit identity on undo. The count of committed edits abstracts the scoped token including the latest audit ID and request ID. Global reset stores a default, switch reset removes a row and route reset stores JSON null. Assume a canonical admitted conversation and valid stored values. The schedule profile projects each changed batch to one history vector with a writer identity. Both valid batches change all three keys. The undo target is the digest row alone. Schedule saves compare effective timing and validate the complete candidate under the outer gate before opening the immediate transaction. Timing undo compares the triple again inside its transaction. The unrelated ordered-window checks in `validate_timing` do not enforce the daily-job gap. Excludes browser drafts, access repair, secrets and file cleanup on a global removal.
 
-- `CompareInsideCommit` requires a matching ordinary edit identity at commit. A late stale request could erase a newer edit.
+- **Break** — `CompareInsideCommit` requires a matching ordinary edit identity at commit. Because ordinary writes permit omitting the expected revision (`her/src/console_settings.rs:153–155,286–290`, `her/src/settings/store.rs:3003–3005,4078–4079`, `docs/agents/social-state.md:18–19`), a second writer can take an early snapshot, omit the precondition, and overwrite the first writer's commit in 8 steps (`Snapshot -> EarlyRead -> Acquire -> Edit -> Advance -> Snapshot -> Acquire -> Edit`).
 - `NoRevisionABA` keeps edit identity advancing even when undo restores absence or the former value. Otherwise an obsolete draft could look current.
 - `AtomicTimingTriple` requires the entire intended vector, a circular gap of at least 30 minutes and a distinct check minute modulo 30. A partial update could collide with another heavy job.
 - `AuditMatchesValue` checks the previous value, committed value and writer of every change as it becomes visible. Incorrect history would misattribute edits or restore the wrong value.
@@ -63,7 +63,7 @@ Use one key per ordinary trace, initially absent, two editing revisions and a fr
 
 Source map
 
-- `her/src/console_settings.rs` — `set` 171, `schedule` 233–261, `reset` 276, `undo` 310. `her/src/config_tx.rs` — `commit_setting_write` 843.
+- `her/src/console_settings.rs` — `set` 171, `schedule` 233–261, `reset` 276, `undo` 310 (optional expected revision parsing at 153–155,286–290). `her/src/config_tx.rs` — `commit_setting_write` 843.
 - `her/src/settings/store.rs` — `validate_timing` 460, `write_store` 2965 (immediate transaction 3000, revision 3004, seed 3010, commit 3028), `record_with_request` 3397, `apply_checked` 3544, `check_expected_timing` 3561, `check_expected_timing_in_transaction` 3599, `store` 4060, `reset_checked` 4264, `undo_with_timing` 4315, `apply_schedule` 4781, `store_batch` 4813–4879. `her/src/settings/registry/schedule.rs` — `check_schedule` 148–163.
 - `her/src/settings/store/edit_revision.rs` — `token` 11, `snapshot` 36, `conversations` 50, `check` 92, `check_edit` 103.
 - `her/src/settings/store/conversation.rs` — `revision_if_allowed` 267 concerns learning eligibility. Editing uses `record_change` 349 and `edit_conversation` 423. `apply_conversation` 460 and `reset_conversation` 472 are test wrappers. See `undo_entry` 490 and the separate access cleanup `clear_unadmitted` 567.
@@ -153,6 +153,7 @@ Use one disposable copy per pair. Each left side occurs exactly once in the name
 
 - `TypeOK`  `run' = 2` -> `run' = 3`
 - `OriginalPreserved`  `THEN "end" ELSE "copy"` -> `THEN "end" ELSE "seed"`
+- `OriginalPreserved` (verification bypass)  `copy' = TRUE /\ phase' = "verify"` -> `copy' = TRUE /\ phase' = "seed"`
 - `CommitBeforeStrip`  `rows' = rows \cup staged` -> `rows' = rows`
 - `RequiredStoreBinding`  `check' = IF Matched` -> `check' = IF TRUE`
 - `IdempotentStartup`  `Cardinality(Remaining \ rows)` -> `Cardinality(Remaining)`
@@ -161,12 +162,13 @@ Use one disposable copy per pair. Each left side occurs exactly once in the name
 ### SettingsTransactions.tla
 
 - `TypeOK`  `writer' = writer + 1` -> `writer' = 4`
-- `CompareInsideCommit`  `Compare == kind = "timing" \/ expected = revision` -> `Compare == TRUE`
 - `NoRevisionABA`  `revision' = revision + 1` -> `revision' = 0`
 - `AtomicTimingTriple`  `~Valid(draft)` -> `FALSE`
 - `AuditMatchesValue`  `<<writer, value, draft>>` -> `<<writer, draft, draft>>`
 - `ScopedOverrideIntegrity`  `value' = draft` -> `value' = IF kind = "route" THEN Empty ELSE draft`
 - `UndoRejectsSupersession`  `phase = "undo" /\ CanUndo` -> `phase = "undo" /\ target <= Len(history)`
+
+Exercise `CompareInsideCommit` unchanged using the omitted-precondition witness above (to test the supplied-precondition guard itself, restrict `supplied' \in ...` to `{TRUE}` in scratch and replace `Compare == ...` with `Compare == TRUE`).
 
 ### ConfigurationAuditUndo.tla
 
