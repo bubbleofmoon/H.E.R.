@@ -30,6 +30,14 @@ Enforces:
     undocumented `unsafe {` blocks (blocks lacking a `SAFETY:` comment on the same
     line or within 5 preceding lines).
 
+Path-tracking scope for DB direct-open checks:
+- Exact straight-line folding for same-scope `let` bindings followed solely by
+  literal `push`/`set_file_name`/`set_extension` mutations with no braces between
+  binding and `Connection::open*`.
+- Conservative bounded deduplicated fallback across branches, matches, closures,
+  macros, non-literal helpers, and shadowing (capped literal stem/extension
+  combinations; prefers rare conservative flags over false negatives).
+
 Run: python -I scripts/check-invariants.py [--root PATH] [--update-ratchet]
 """
 from __future__ import annotations
@@ -111,6 +119,21 @@ STORE_DB_USE_RE = re.compile(
 _ITEM_FN_HEADER_RE = re.compile(
     r"(?:^|\n)[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+[A-Za-z_][A-Za-z0-9_]*"
 )
+_LET_BINDING_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=;]+)?\s*="
+)
+_LET_TUPLE_RE = re.compile(
+    r"\blet\s+\(([^()]+)\)(?:\s*:\s*[^=;]+)?\s*="
+)
+_ASSIGN_RE = re.compile(
+    r"(?<![=!<>])\b([A-Za-z_][A-Za-z0-9_]*)\s*=(?![=>])"
+)
+_PATH_MUT_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(push|set_file_name|set_extension)\s*\("
+)
+_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_MAX_FALLBACK_STEMS = 64
+_MAX_FALLBACK_EXTS = 16
 
 
 def _find_call_args_end(text: str, open_paren_idx: int) -> int:
@@ -144,22 +167,36 @@ def _collect_store_db_aliases(text: str) -> set[str]:
     return aliases
 
 
-class _PathVal(NamedTuple):
-    paths: frozenset[PurePosixPath]
-    raws: frozenset[str]
+def _find_stmt_end(text: str, start: int, *, stop_at_arm: bool = False) -> int:
+    i = start
+    n = len(text)
+    depth = 0
+    while i < n:
+        lit_end = _match_any_literal(text, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        ch = text[i]
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            if stop_at_arm and ch == "}" and depth == 0:
+                return i
+            depth = max(0, depth - 1)
+        elif depth == 0 and (ch == ";" or (stop_at_arm and ch == ",")):
+            return i
+        i += 1
+    return n
 
 
-_EMPTY_VAL = _PathVal(frozenset(), frozenset())
-
-
-class _Tok(NamedTuple):
-    kind: str  # "STR" | "CHAR" | "IDENT" | "PUNCT"
-    text: str
+class _VarEvent(NamedTuple):
+    pos: int
+    end_pos: int
+    kind: str  # "let" | "assign" | "mut"
+    name: str
+    method: str
     raw: str
-
-
-_TWO_CHAR_PUNCT = frozenset({"=>", "::", "==", "!=", "<=", ">=", "&&", "||", "->"})
-_ONE_CHAR_PUNCT = frozenset("{}()[];,.=&*?!:<>|")
+    masked: str
 
 
 def _rust_set_extension(path: PurePosixPath, ext: str) -> PurePosixPath | None:
@@ -177,508 +214,134 @@ def _rust_set_extension(path: PurePosixPath, ext: str) -> PurePosixPath | None:
         return None
 
 
-def _tokenize_rust(code: str) -> list[_Tok]:
-    toks: list[_Tok] = []
+def _decode_string_token(token: str) -> str | None:
+    first_q = token.find('"')
+    last_q = token.rfind('"')
+    if first_q == -1 or last_q <= first_q:
+        return None
+    return token[first_q + 1 : last_q]
+
+
+def _extract_string_literals(raw: str) -> list[str]:
+    lits: list[str] = []
     i = 0
-    n = len(code)
+    n = len(raw)
     while i < n:
-        ch = code[i]
-        if ch.isspace():
-            i += 1
-            continue
-        lit_end = _match_any_literal(code, i)
+        lit_end = _match_any_literal(raw, i)
         if lit_end is not None:
-            raw = code[i:lit_end]
-            first_q = raw.find('"')
-            last_q = raw.rfind('"')
-            if first_q != -1 and last_q > first_q:
-                toks.append(_Tok("STR", raw[first_q + 1 : last_q], raw))
-            else:
-                toks.append(_Tok("CHAR", raw, raw))
+            decoded = _decode_string_token(raw[i:lit_end])
+            if decoded is not None:
+                lits.append(decoded)
             i = lit_end
             continue
-        if ch.isalpha() or ch == "_":
-            j = i + 1
-            while j < n and (code[j].isalnum() or code[j] == "_"):
-                j += 1
-            word = code[i:j]
-            toks.append(_Tok("IDENT", word, word))
-            i = j
-            continue
-        two = code[i : i + 2]
-        if two in _TWO_CHAR_PUNCT:
-            toks.append(_Tok("PUNCT", two, two))
-            i += 2
-            continue
-        if ch in _ONE_CHAR_PUNCT:
-            toks.append(_Tok("PUNCT", ch, ch))
         i += 1
-    return toks
+    return lits
 
 
-def _merge_vals(vals: list[_PathVal]) -> _PathVal:
-    paths: set[PurePosixPath] = set()
-    raws: set[str] = set()
-    for v in vals:
-        paths.update(v.paths)
-        raws.update(v.raws)
-    return _PathVal(frozenset(paths), frozenset(raws))
+def _is_single_string_arg(raw: str) -> str | None:
+    if len(raw) < 2 or raw[0] != "(" or raw[-1] != ")":
+        return None
+    inner = raw[1:-1].strip()
+    if not inner:
+        return None
+    lit_end = _match_any_literal(inner, 0)
+    if lit_end != len(inner):
+        return None
+    return _decode_string_token(inner)
 
 
-def _merge_envs(envs: list[dict[str, _PathVal]]) -> dict[str, _PathVal]:
-    keys: set[str] = set()
-    for env in envs:
-        keys.update(env.keys())
-    merged: dict[str, _PathVal] = {}
-    for k in keys:
-        merged[k] = _merge_vals([env[k] for env in envs if k in env])
-    return merged
+def _brace_depths(masked: str) -> list[int]:
+    depths: list[int] = [0] * (len(masked) + 1)
+    d = 0
+    for idx, ch in enumerate(masked):
+        depths[idx] = d
+        if ch == "{":
+            d += 1
+        elif ch == "}":
+            d = max(0, d - 1)
+    depths[len(masked)] = d
+    return depths
 
 
-def _skip_balanced_toks(toks: list[_Tok], i: int, open_p: str, close_p: str) -> tuple[int, bool]:
-    depth = 0
-    n = len(toks)
-    while i < n:
-        if toks[i].kind == "PUNCT":
-            if toks[i].text == open_p:
-                depth += 1
-            elif toks[i].text == close_p:
-                depth -= 1
-                if depth == 0:
-                    return i + 1, False
-        i += 1
-    return n, True
+def _same_scope_to_call(pos: int, depths: list[int]) -> bool:
+    call_depth = depths[-1]
+    return depths[pos] == call_depth and min(depths[pos:]) >= call_depth
 
 
-def _skip_header_to_brace(toks: list[_Tok], i: int) -> tuple[int, bool]:
-    """Advance past condition/scrutinee/loop header to `{` at balanced `()[]` depth 0."""
-    pdepth = 0
-    n = len(toks)
-    while i < n:
-        t = toks[i]
-        if t.kind == "PUNCT":
-            if t.text in ("(", "["):
-                pdepth += 1
-            elif t.text in (")", "]"):
-                pdepth = max(0, pdepth - 1)
-            elif t.text == "{" and pdepth == 0:
-                return i, False
-        i += 1
-    return n, True
-
-
-def _find_fn_body_start(masked_code: str, fn_end: int, call_start: int) -> int | None:
-    """Advance past a function signature to its opening `{` + 1."""
-    i = fn_end
-    paren = 0
-    bracket = 0
-    angle = 0
-    while i < call_start:
-        ch = masked_code[i]
-        if i + 1 < call_start and masked_code[i : i + 2] in ("->", "=>", "<<", ">>", "<=", ">="):
-            i += 2
-            continue
-        if ch == "(":
-            paren += 1
-        elif ch == ")":
-            paren = max(0, paren - 1)
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]":
-            bracket = max(0, bracket - 1)
-        elif ch == "<" and paren == 0 and bracket == 0:
-            angle += 1
-        elif ch == ">" and paren == 0 and bracket == 0 and angle > 0:
-            angle -= 1
-        elif ch == ";" and paren == 0 and bracket == 0 and angle == 0:
+def _eval_straight_line(fwd: list[_VarEvent]) -> set[str] | None:
+    """Fold a straight-line same-scope `let` + literal mutations; return None to fall back."""
+    init_lits = _extract_string_literals(fwd[0].raw)
+    if init_lits:
+        cur = PurePosixPath(init_lits[0])
+        for seg in init_lits[1:]:
+            cur = cur / seg
+        keep_init_raw = False
+    else:
+        cur = PurePosixPath("_")
+        keep_init_raw = True
+    for ev in fwd[1:]:
+        arg = _is_single_string_arg(ev.raw)
+        if arg is None:
             return None
-        elif ch == "{" and paren == 0 and bracket == 0 and angle == 0:
-            return i + 1
-        i += 1
-    return None
-
-
-class _PathEvaluator:
-    """Small conservative recursive-descent evaluator for Rust path bindings and mutations."""
-
-    def __init__(self, toks: list[_Tok], env: dict[str, _PathVal]) -> None:
-        self.toks = toks
-        self.env = env
-
-    def _at(self, i: int) -> _Tok | None:
-        return self.toks[i] if i < len(self.toks) else None
-
-    def _is_punct(self, i: int, ch: str) -> bool:
-        t = self._at(i)
-        return t is not None and t.kind == "PUNCT" and t.text == ch
-
-    def _is_ident(self, i: int, word: str | None = None) -> bool:
-        t = self._at(i)
-        return t is not None and t.kind == "IDENT" and (word is None or t.text == word)
-
-    def _clone_env(self) -> dict[str, _PathVal]:
-        return dict(self.env)
-
-    def eval_block(self, i: int, *, stop_at_brace: bool) -> tuple[_PathVal, int, bool]:
-        n = len(self.toks)
-        last = _EMPTY_VAL
-        while i < n:
-            if stop_at_brace and self._is_punct(i, "}"):
-                return last, i + 1, False
-            if self._is_punct(i, ";"):
-                i += 1
-                continue
-            if self._is_ident(i, "let"):
-                last, i, trunc = self._eval_let(i + 1)
-                if trunc:
-                    return last, i, True
-                continue
-            if self._is_ident(i) and self._is_punct(i + 1, "="):
-                name = self.toks[i].text
-                val, next_i, trunc = self._eval_expr(i + 2)
-                self.env[name] = val
-                last = val
-                i = next_i
-                if trunc:
-                    return last, i, True
-                if self._is_punct(i, ";"):
-                    i += 1
-                continue
-            prev_i = i
-            last, i, trunc = self._eval_expr(i)
-            if trunc:
-                return last, i, True
-            if self._is_punct(i, ";"):
-                i += 1
-            elif i == prev_i:
-                i += 1
-        return last, n, stop_at_brace
-
-    def _eval_let(self, i: int) -> tuple[_PathVal, int, bool]:
-        if self._is_ident(i, "mut"):
-            i += 1
-        if not self._is_ident(i):
-            return self._eval_expr(i)
-        name = self.toks[i].text
-        i += 1
-        n = len(self.toks)
-        depth = 0
-        while i < n:
-            t = self.toks[i]
-            if t.kind == "PUNCT":
-                if t.text in ("(", "[", "<"):
-                    depth += 1
-                elif t.text in (")", "]", ">"):
-                    depth = max(0, depth - 1)
-                elif t.text == "=" and depth == 0:
-                    val, next_i, trunc = self._eval_expr(i + 1)
-                    self.env[name] = val
-                    return val, next_i, trunc
-                elif t.text == ";" and depth == 0:
-                    return _EMPTY_VAL, i + 1, False
-            i += 1
-        return _EMPTY_VAL, n, True
-
-    def _eval_call_args(self, i: int) -> tuple[list[_PathVal], int, bool]:
-        """Given index right after `(`, evaluate comma-separated argument expressions."""
-        args: list[_PathVal] = []
-        n = len(self.toks)
-        while i < n:
-            if self._is_punct(i, ")"):
-                return args, i + 1, False
-            if self._is_punct(i, ","):
-                i += 1
-                continue
-            prev_i = i
-            val, i, trunc = self._eval_expr(i)
-            args.append(val)
-            if trunc:
-                return args, i, True
-            if self._is_punct(i, ","):
-                i += 1
-            elif i == prev_i:
-                i += 1
-        return args, n, True
-
-    def _eval_if(self, i: int) -> tuple[_PathVal, int, bool]:
-        base_env = self._clone_env()
-        arm_envs: list[dict[str, _PathVal]] = []
-        arm_vals: list[_PathVal] = []
-        exhaustive = False
-        while True:
-            brace_i, trunc = _skip_header_to_brace(self.toks, i)
-            if trunc:
-                return _EMPTY_VAL, brace_i, True
-            self.env = dict(base_env)
-            val, next_i, trunc = self.eval_block(brace_i + 1, stop_at_brace=True)
-            if trunc:
-                return val, next_i, True
-            arm_envs.append(self.env)
-            arm_vals.append(val)
-            if self._is_ident(next_i, "else"):
-                if self._is_ident(next_i + 1, "if"):
-                    i = next_i + 2
-                    continue
-                if self._is_punct(next_i + 1, "{"):
-                    self.env = dict(base_env)
-                    else_val, after_else, trunc = self.eval_block(next_i + 2, stop_at_brace=True)
-                    if trunc:
-                        return else_val, after_else, True
-                    arm_envs.append(self.env)
-                    arm_vals.append(else_val)
-                    exhaustive = True
-                    next_i = after_else
-            self.env = _merge_envs(arm_envs if exhaustive else [base_env, *arm_envs])
-            return _merge_vals(arm_vals), next_i, False
-
-    def _eval_match(self, i: int) -> tuple[_PathVal, int, bool]:
-        brace_i, trunc = _skip_header_to_brace(self.toks, i)
-        if trunc:
-            return _EMPTY_VAL, brace_i, True
-        base_env = self._clone_env()
-        arm_envs: list[dict[str, _PathVal]] = []
-        arm_vals: list[_PathVal] = []
-        i = brace_i + 1
-        n = len(self.toks)
-        while i < n:
-            if self._is_punct(i, "}"):
-                if arm_envs:
-                    self.env = _merge_envs(arm_envs)
-                else:
-                    self.env = base_env
-                return _merge_vals(arm_vals), i + 1, False
-            if self._is_punct(i, ","):
-                i += 1
-                continue
-            # Skip pattern and optional `if` guard until `=>` at bracket depth 0.
-            pdepth = 0
-            arrow_i = -1
-            while i < n:
-                t = self.toks[i]
-                if t.kind == "PUNCT":
-                    if t.text in ("(", "[", "{"):
-                        pdepth += 1
-                    elif t.text in (")", "]", "}"):
-                        if t.text == "}" and pdepth == 0:
-                            break
-                        pdepth = max(0, pdepth - 1)
-                    elif t.text == "=>" and pdepth == 0:
-                        arrow_i = i
-                        break
-                i += 1
-            if arrow_i == -1:
-                if self._is_punct(i, "}"):
-                    if arm_envs:
-                        self.env = _merge_envs(arm_envs)
-                    else:
-                        self.env = base_env
-                    return _merge_vals(arm_vals), i + 1, False
-                self.env = _merge_envs(arm_envs) if arm_envs else base_env
-                return _merge_vals(arm_vals), n, True
-            self.env = dict(base_env)
-            body_i = arrow_i + 1
-            if self._is_punct(body_i, "{"):
-                val, next_i, trunc = self.eval_block(body_i + 1, stop_at_brace=True)
+        try:
+            if ev.method == "push":
+                cur = cur / arg
+            elif ev.method == "set_file_name":
+                if not arg or arg in (".", ".."):
+                    return None
+                cur = cur.parent / arg
+                keep_init_raw = False
+            elif ev.method == "set_extension":
+                updated = _rust_set_extension(cur, arg)
+                if updated is None:
+                    return None
+                cur = updated
             else:
-                val, next_i, trunc = self._eval_expr(body_i)
-            if trunc:
-                return val, next_i, True
-            arm_envs.append(self.env)
-            arm_vals.append(val)
-            i = next_i + 1 if self._is_punct(next_i, ",") else next_i
-        self.env = _merge_envs(arm_envs) if arm_envs else base_env
-        return _merge_vals(arm_vals), n, True
+                return None
+        except ValueError:
+            return None
+    result = {f'"{cur.as_posix()}"'}
+    if keep_init_raw:
+        result.add(fwd[0].raw)
+    return result
 
-    def _eval_loop(self, i: int) -> tuple[_PathVal, int, bool]:
-        brace_i, trunc = _skip_header_to_brace(self.toks, i)
-        if trunc:
-            return _EMPTY_VAL, brace_i, True
-        base_env = self._clone_env()
-        self.env = dict(base_env)
-        val, next_i, trunc = self.eval_block(brace_i + 1, stop_at_brace=True)
-        if trunc:
-            return val, next_i, True
-        self.env = _merge_envs([base_env, self.env])
-        return val, next_i, False
 
-    def _eval_expr(self, i: int) -> tuple[_PathVal, int, bool]:
-        val, var_name, i, trunc = self._eval_primary(i)
-        if trunc:
-            return val, i, True
-        n = len(self.toks)
-        while i < n:
-            if self._is_punct(i, "?"):
-                i += 1
-                continue
-            if self._is_punct(i, ".") and self._is_ident(i + 1):
-                method = self.toks[i + 1].text
-                i += 2
-                if not self._is_punct(i, "("):
-                    var_name = None
-                    continue
-                args, next_i, trunc = self._eval_call_args(i + 1)
-                if trunc:
-                    return val, next_i, True
-                i = next_i
-                arg_val = _merge_vals(args) if args else _EMPTY_VAL
-                if method == "join" and args:
-                    first = args[0]
-                    combined_paths = (
-                        frozenset(b / s for b in val.paths for s in first.paths)
-                        if (val.paths and first.paths)
-                        else (first.paths or val.paths)
-                    )
-                    val = _PathVal(combined_paths, val.raws | arg_val.raws)
-                    var_name = None
-                elif method in ("push", "set_file_name", "set_extension", "with_file_name", "with_extension") and args:
-                    arg = args[0]
-                    bases = val.paths or frozenset({PurePosixPath("_")})
-                    if method == "push":
-                        if arg.paths:
-                            new_paths = frozenset(b / s for b in bases for s in arg.paths)
-                            val = _PathVal(new_paths, val.raws | arg.raws)
-                        else:
-                            val = _PathVal(val.paths, val.raws | arg.raws)
-                    elif method in ("set_file_name", "with_file_name"):
-                        if arg.paths:
-                            new_p_set: set[PurePosixPath] = set()
-                            all_valid = not arg.raws
-                            for s in arg.paths:
-                                s_str = s.as_posix()
-                                if not s_str or s_str in (".", ".."):
-                                    all_valid = False
-                                    new_p_set.update(bases)
-                                    continue
-                                for b in bases:
-                                    try:
-                                        new_p_set.add(b.parent / s_str)
-                                    except ValueError:
-                                        all_valid = False
-                                        new_p_set.add(b)
-                            new_raws = frozenset() if all_valid else (val.raws | arg.raws)
-                            val = _PathVal(frozenset(new_p_set), new_raws)
-                        else:
-                            val = _PathVal(val.paths, val.raws | arg.raws)
-                    else:  # set_extension / with_extension
-                        if arg.paths:
-                            new_p_set = set()
-                            kept_raws: set[str] = set(val.raws | arg.raws)
-                            for s in arg.paths:
-                                ext_str = "" if s == PurePosixPath("") else s.as_posix()
-                                for b in bases:
-                                    updated = _rust_set_extension(b, ext_str)
-                                    if updated is None:
-                                        new_p_set.add(b)
-                                    else:
-                                        new_p_set.add(updated)
-                            val = _PathVal(frozenset(new_p_set), frozenset(kept_raws))
-                        else:
-                            val = _PathVal(val.paths, val.raws | arg.raws)
-                    if method in ("push", "set_file_name", "set_extension") and var_name is not None:
-                        self.env[var_name] = val
-                    elif method in ("with_file_name", "with_extension"):
-                        var_name = None
-                elif method in ("to_path_buf", "clone", "as_path", "to_owned", "as_ref", "unwrap", "expect"):
-                    val = _PathVal(val.paths, val.raws | (arg_val.raws if method != "expect" else frozenset()))
-                    var_name = None
-                else:
-                    val = _PathVal(val.paths, val.raws | arg_val.raws)
-                    var_name = None
-                continue
-            break
-        return val, i, False
-
-    def _eval_primary(self, i: int) -> tuple[_PathVal, str | None, int, bool]:
-        if i >= len(self.toks):
-            return _EMPTY_VAL, None, i, True
-        t = self.toks[i]
-        if t.kind == "PUNCT" and t.text in ("&", "*"):
-            return self._eval_primary(i + 1)
-        if t.kind == "IDENT" and t.text == "mut":
-            return self._eval_primary(i + 1)
-        if t.kind == "STR":
-            return _PathVal(frozenset({PurePosixPath(t.text)}), frozenset()), None, i + 1, False
-        if t.kind == "IDENT":
-            if t.text == "if":
-                val, next_i, trunc = self._eval_if(i + 1)
-                return val, None, next_i, trunc
-            if t.text == "match":
-                val, next_i, trunc = self._eval_match(i + 1)
-                return val, None, next_i, trunc
-            if t.text in ("for", "while", "loop"):
-                val, next_i, trunc = self._eval_loop(i + 1)
-                return val, None, next_i, trunc
-            parts = [t.text]
-            j = i + 1
-            while self._is_punct(j, "::") and self._is_ident(j + 1):
-                parts.append(self.toks[j + 1].text)
-                j += 2
-            path_text = "::".join(parts)
-            # Macro invocation like `format!(...)` or `matches!(...)`.
-            if self._is_punct(j, "!"):
-                j += 1
-                if self._is_punct(j, "("):
-                    args, next_j, trunc = self._eval_call_args(j + 1)
-                    if trunc:
-                        return _EMPTY_VAL, None, next_j, True
-                    return _PathVal(frozenset(), frozenset({path_text}) | _merge_vals(args).raws), None, next_j, False
-                if self._is_punct(j, "["):
-                    next_j, trunc = _skip_balanced_toks(self.toks, j, "[", "]")
-                    return _PathVal(frozenset(), frozenset({path_text})), None, next_j, trunc
-                if self._is_punct(j, "{"):
-                    next_j, trunc = _skip_balanced_toks(self.toks, j, "{", "}")
-                    return _PathVal(frozenset(), frozenset({path_text})), None, next_j, trunc
-                return _PathVal(frozenset(), frozenset({path_text})), None, j, False
-            # Struct literal like `Foo { a: 1 }`.
-            if self._is_punct(j, "{"):
-                next_j, trunc = _skip_balanced_toks(self.toks, j, "{", "}")
-                return _PathVal(frozenset(), frozenset({path_text})), None, next_j, trunc
-            # Function or constructor call.
-            if self._is_punct(j, "("):
-                args, next_j, trunc = self._eval_call_args(j + 1)
-                if trunc:
-                    return _EMPTY_VAL, None, next_j, True
-                if path_text in ("PathBuf::from", "Path::new", "std::path::PathBuf::from", "std::path::Path::new") and args:
-                    return args[0], None, next_j, False
-                merged_raws = set(_merge_vals(args).raws)
-                merged_raws.add(path_text)
-                return _PathVal(frozenset(), frozenset(merged_raws)), None, next_j, False
-            if len(parts) == 1:
-                if path_text in self.env:
-                    return self.env[path_text], path_text, j, False
-                return _PathVal(frozenset(), frozenset({path_text})), path_text, j, False
-            return _PathVal(frozenset(), frozenset({path_text})), None, j, False
-        if t.kind == "PUNCT" and t.text == "(":
-            inner_vals: list[_PathVal] = []
-            j = i + 1
-            while j < len(self.toks):
-                if self._is_punct(j, ")"):
-                    return _merge_vals(inner_vals), None, j + 1, False
-                if self._is_punct(j, ","):
-                    j += 1
-                    continue
-                prev_j = j
-                v, j, trunc = self._eval_expr(j)
-                inner_vals.append(v)
-                if trunc:
-                    return _merge_vals(inner_vals), None, j, True
-                if self._is_punct(j, ","):
-                    j += 1
-                elif j == prev_j:
-                    j += 1
-            return _merge_vals(inner_vals), None, len(self.toks), True
-        if t.kind == "PUNCT" and t.text == "{":
-            val, next_i, trunc = self.eval_block(i + 1, stop_at_brace=True)
-            return val, None, next_i, trunc
-        return _EMPTY_VAL, None, i + 1, False
+def _eval_conservative_fallback(fwd: list[_VarEvent]) -> set[str]:
+    """Emit deduplicated raw evidence plus bounded stem x extension combinations."""
+    out: set[str] = set()
+    stems: list[str] = []
+    seen_stems: set[str] = set()
+    exts: list[str] = []
+    seen_exts: set[str] = set()
+    for ev in fwd:
+        out.add(ev.raw)
+        lits = _extract_string_literals(ev.raw)
+        if ev.kind == "mut" and ev.method == "set_extension":
+            for lit in lits:
+                if lit not in seen_exts and len(exts) < _MAX_FALLBACK_EXTS:
+                    seen_exts.add(lit)
+                    exts.append(lit)
+        else:
+            for lit in lits:
+                if lit not in seen_stems and len(stems) < _MAX_FALLBACK_STEMS:
+                    seen_stems.add(lit)
+                    stems.append(lit)
+    for stem in stems:
+        base = PurePosixPath(stem)
+        for ext in exts:
+            updated = _rust_set_extension(base, ext)
+            if updated is not None:
+                out.add(f'"{updated.as_posix()}"')
+    return out
 
 
 def _scoped_db_context(
     non_test_code: str, masked_code: str, call_start: int, open_paren_idx: int
 ) -> str:
-    """Return call arguments plus conservatively evaluated path values for local bindings."""
+    """Return call arguments plus transitively referenced local path bindings and mutations."""
     args_end = _find_call_args_end(non_test_code, open_paren_idx)
     args_text = non_test_code[open_paren_idx:args_end]
+    masked_args = masked_code[open_paren_idx:args_end]
 
     line_start = call_start
     newlines = 0
@@ -687,31 +350,91 @@ def _scoped_db_context(
         if masked_code[line_start] == "\n":
             newlines += 1
     masked_prefix = masked_code[line_start:call_start]
-    scope_start = line_start
-    last_fn = None
+    trim = 0
+    last_fn = -1
     for fm in _ITEM_FN_HEADER_RE.finditer(masked_prefix):
-        last_fn = fm
-    if last_fn is not None:
-        body_start = _find_fn_body_start(masked_code, line_start + last_fn.end(), call_start)
-        scope_start = body_start if body_start is not None else (line_start + last_fn.start())
+        last_fn = fm.start()
+    if last_fn != -1:
+        trim = last_fn
     else:
         last_close = masked_prefix.rfind("\n}")
         if last_close != -1:
-            scope_start = line_start + last_close + 2
+            trim = last_close + 2
+    scope_start = line_start + trim
+    prefix_raw = non_test_code[scope_start:call_start]
+    prefix_masked = masked_code[scope_start:call_start]
+    depths = _brace_depths(prefix_masked)
 
-    prefix_toks = _tokenize_rust(non_test_code[scope_start:call_start])
-    evaluator = _PathEvaluator(prefix_toks, {})
-    evaluator.eval_block(0, stop_at_brace=False)
+    events: list[_VarEvent] = []
+    let_spans: list[tuple[int, int]] = []
+    for lm in _LET_BINDING_RE.finditer(prefix_masked):
+        let_spans.append((lm.start(), lm.end()))
+        rhs_start = lm.end()
+        rhs_end = _find_stmt_end(prefix_raw, rhs_start)
+        if rhs_end >= len(prefix_raw):
+            continue
+        events.append(
+            _VarEvent(lm.start(), rhs_end, "let", lm.group(1), "", prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end])
+        )
+    for tm in _LET_TUPLE_RE.finditer(prefix_masked):
+        let_spans.append((tm.start(), tm.end()))
+        rhs_start = tm.end()
+        rhs_end = _find_stmt_end(prefix_raw, rhs_start)
+        if rhs_end >= len(prefix_raw):
+            continue
+        raw_rhs = prefix_raw[rhs_start:rhs_end]
+        mask_rhs = prefix_masked[rhs_start:rhs_end]
+        for name in _IDENT_RE.findall(tm.group(1)):
+            if name != "_":
+                events.append(_VarEvent(tm.start(), rhs_end, "let", name, "", raw_rhs, mask_rhs))
+    for am in _ASSIGN_RE.finditer(prefix_masked):
+        if any(s <= am.start() < e for s, e in let_spans):
+            continue
+        rhs_start = am.end()
+        rhs_end = _find_stmt_end(prefix_raw, rhs_start, stop_at_arm=True)
+        if rhs_end >= len(prefix_raw):
+            continue
+        events.append(
+            _VarEvent(am.start(), rhs_end, "assign", am.group(1), "", prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end])
+        )
+    for pm in _PATH_MUT_RE.finditer(prefix_masked):
+        open_idx = pm.end() - 1
+        end_idx = _find_call_args_end(prefix_raw, open_idx)
+        events.append(
+            _VarEvent(pm.start(), end_idx, "mut", pm.group(1), pm.group(2), prefix_raw[open_idx:end_idx], prefix_masked[open_idx:end_idx])
+        )
+    events.sort(key=lambda item: item.pos, reverse=True)
 
-    arg_toks = _tokenize_rust(args_text)
-    arg_eval = _PathEvaluator(arg_toks, evaluator.env)
-    arg_val, _, _ = arg_eval._eval_expr(0)
+    needed = set(_IDENT_RE.findall(masked_args))
+    per_var_events: dict[str, list[_VarEvent]] = {}
+    for ev in events:
+        if ev.name in needed:
+            per_var_events.setdefault(ev.name, []).append(ev)
+            if ev.kind == "let" and _same_scope_to_call(ev.pos, depths):
+                needed.discard(ev.name)
+            needed.update(_IDENT_RE.findall(ev.masked))
 
-    chunks = [args_text]
-    for p in sorted(arg_val.paths, key=lambda item: item.as_posix()):
-        chunks.append(f'"{p.as_posix()}"')
-    chunks.extend(sorted(arg_val.raws))
-    return "\n".join(chunks)
+    out: set[str] = set()
+    for rev_list in per_var_events.values():
+        fwd = list(reversed(rev_list))
+        if not any(ev.kind == "mut" for ev in fwd):
+            out.update(ev.raw for ev in fwd)
+            continue
+        if (
+            len(fwd) >= 2
+            and fwd[0].kind == "let"
+            and all(ev.kind == "mut" for ev in fwd[1:])
+            and _same_scope_to_call(fwd[0].pos, depths)
+            and "{" not in prefix_masked[fwd[0].pos :]
+            and "}" not in prefix_masked[fwd[0].pos :]
+        ):
+            folded = _eval_straight_line(fwd)
+            if folded is not None:
+                out.update(folded)
+                continue
+        out.update(_eval_conservative_fallback(fwd))
+
+    return "\n".join([args_text, *sorted(out)])
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
 UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")
 REGRESSION_GATE_CYCLE_RE = re.compile(r"\b(?:persona_suggestions|playbook|hand_skills)\b")

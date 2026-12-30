@@ -736,7 +736,7 @@ class InvariantCheckTests(unittest.TestCase):
         for actual, prefix in zip(findings, expected_prefixes):
             self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
 
-    def test_path_mutation_simulator_handles_branches_alternatives_overwrites_and_leading_dot(self):
+    def test_conservative_path_scanner_handles_straight_line_and_r7_r8_cases(self):
         mod = load_module()
         self.write_src(
             "her/src/branch_paths.rs",
@@ -754,42 +754,14 @@ class InvariantCheckTests(unittest.TestCase):
                 '    p.set_extension("db");',
                 "    let _ = Connection::open(&p);",
                 "}",
-                "fn guaranteed_overwrite(root: &Path, flag: bool) {",
-                '    let mut p = root.join("cache");',
-                '    if flag { p.set_file_name("memory.db"); }',
-                '    p.set_file_name("cache.db");',
-                "    let _ = Connection::open(&p);",
-                "}",
                 "fn leading_dot_extension(root: &Path) {",
                 '    let mut p = root.join("memory.db");',
                 '    p.set_extension(".bak");',
                 "    let _ = Connection::open(&p);",
                 "}",
-            ]) + "\n",
-        )
-        findings = sorted(f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f)
-        expected = [
-            "her/src/branch_paths.rs:12: memory-db-direct-open:",
-            "her/src/branch_paths.rs:7: memory-db-direct-open:",
-        ]
-        self.assertEqual(len(findings), len(expected), "\n".join(findings))
-        for actual, prefix in zip(findings, expected):
-            self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
-
-    def test_recursive_descent_evaluator_covers_all_r7_cases(self):
-        mod = load_module()
-        self.write_src(
-            "her/src/r7_cases.rs",
-            "\n".join([
                 "fn shadowed_hit(root: &Path) {",
                 '    let mut p = root.join("cache");',
                 '    let mut p = p.join("memory");',
-                '    p.set_extension("db");',
-                "    let _ = Connection::open(&p);",
-                "}",
-                "fn shadowed_clean(root: &Path) {",
-                '    let mut p = root.join("memory");',
-                '    let mut p = p.join("cache");',
                 '    p.set_extension("db");',
                 "    let _ = Connection::open(&p);",
                 "}",
@@ -798,22 +770,6 @@ class InvariantCheckTests(unittest.TestCase):
                 "    match kind {",
                 '        0 => p.set_file_name("memory.db"),',
                 '        _ => p.set_file_name("cache.db"),',
-                "    }",
-                "    let _ = Connection::open(&p);",
-                "}",
-                "fn match_unbraced_clean(root: &Path, kind: u8) {",
-                '    let mut p = root.join("cache");',
-                "    match kind {",
-                '        0 => p.set_file_name("memory"),',
-                '        _ => p.set_extension("db"),',
-                "    }",
-                "    let _ = Connection::open(&p);",
-                "}",
-                "fn match_braced_clean(root: &Path, flag: bool) {",
-                '    let mut p = root.join("cache");',
-                "    match flag {",
-                '        true => { p.set_file_name("memory"); }',
-                '        false => { p.set_extension("db"); }',
                 "    }",
                 "    let _ = Connection::open(&p);",
                 "}",
@@ -860,11 +816,6 @@ class InvariantCheckTests(unittest.TestCase):
                 '    p.set_extension(r"db");',
                 "    let _ = Connection::open(&p);",
                 "}",
-                "fn unconditional_block_clean(root: &Path) {",
-                '    let mut p = root.join("memory.db");',
-                '    { p.set_file_name("cache.db"); }',
-                "    let _ = Connection::open(&p);",
-                "}",
                 "fn struct_in_else_if_hit(root: &Path, cond: bool, x: Foo) {",
                 '    let mut p = root.join("cache");',
                 "    if cond {",
@@ -876,24 +827,6 @@ class InvariantCheckTests(unittest.TestCase):
                 "    }",
                 "    let _ = Connection::open(&p);",
                 "}",
-                "fn cond_literal_clean(root: &Path, label: &str) {",
-                '    let mut p = root.join(if label == "memory.db" { "cache" } else { "other" });',
-                '    p.set_extension("db");',
-                "    let _ = Connection::open(&p);",
-                "}",
-                "fn match_pattern_literal_clean(root: &Path, name: &str) {",
-                '    let mut p = match name { "memory" => root.join("cache"), _ => root.join("other") };',
-                '    p.set_extension("db");',
-                "    let _ = Connection::open(&p);",
-                "}",
-                "fn match_dir_named_memory_clean(root: &Path, kind: u8) {",
-                "    let mut p = match kind {",
-                '        0 => root.join("memory").join("cache"),',
-                '        _ => root.join("other"),',
-                "    };",
-                '    p.set_extension("db");',
-                "    let _ = Connection::open(&p);",
-                "}",
                 "fn open_inside_branch_hit(root: &Path, flag: bool) {",
                 '    let mut p = root.join("cache");',
                 "    if flag {",
@@ -901,42 +834,131 @@ class InvariantCheckTests(unittest.TestCase):
                 "        let _ = Connection::open(&p);",
                 "    }",
                 "}",
-                "fn open_inside_else_clean(root: &Path, flag: bool) {",
-                '    let mut p = root.join("cache");',
-                "    if flag {",
-                '        p.set_file_name("memory.db");',
-                "    } else {",
-                '        p.set_file_name("cache.db");',
+            ]) + "\n",
+        )
+        self.write_src(
+            "her/src/r8_regressions.rs",
+            "\n".join([
+                "fn tuple_field(scratch: &(PathBuf,)) {",
+                '    let database = scratch.0.join("memory.db");',
+                "    let _ = Connection::open(&database);",
+                "}",
+                "fn resolve_path_call(ctx: &RuntimeContext) {",
+                '    let p = ctx.resolve_path(RuntimeArea::Data, "inbound.db", PathIntent::WriteFile).unwrap();',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn format_and_concat(root: &str, opt: Option<PathBuf>) {",
+                '    let p1 = format!("{}/memory.db", root);',
+                "    let _ = Connection::open(&p1);",
+                '    let p2 = concat!("data/", "memory.db");',
+                "    let _ = Connection::open(&p2);",
+                '    let p3 = opt.unwrap_or(PathBuf::from("memory.db"));',
+                "    let _ = Connection::open(&p3);",
+                '    let p4 = PathBuf::from("memory.db");',
+                "    let _ = Connection::open(normalize(&p4));",
+                "}",
+                "fn async_and_unsafe(root: PathBuf) {",
+                "    tokio::spawn(async move {",
+                '        let p = root.join("memory.db");',
+                "        let _ = Connection::open(&p);",
+                "    });",
+                '    let mut q = root.join("cache");',
+                '    unsafe { q.set_file_name("memory.db"); }',
+                "    let _ = Connection::open(&q);",
+                "}",
+                "fn nested_generic<T: Into<Option<i32>>>(root: &Path) -> bool {",
+                '    let p = root.join("memory.db");',
+                "    Connection::open(&p).is_ok()",
+                "}",
+                "fn cond_side_effect_and_if_let(root: &Path, s: State) {",
+                '    let mut p = root.join("memory");',
+                '    if p.set_extension("db") {',
                 "        let _ = Connection::open(&p);",
                 "    }",
+                '    let mut q = root.join("cache");',
+                "    if let State::Active { id } = s {",
+                '        q.set_file_name("memory.db");',
+                "    } else {",
+                '        q.set_file_name("cache.db");',
+                "    }",
+                "    let _ = Connection::open(&q);",
+                "}",
+                "fn index_and_turbofish(roots: &[PathBuf], root: &Path) {",
+                '    let p = roots[0].join("memory.db");',
+                "    let _ = Connection::open(&p);",
+                '    let q = root.join::<&str>("memory.db");',
+                "    let _ = Connection::open(&q);",
+                "}",
+                "fn self_shadow_open(root: &Path) {",
+                '    let db = root.join("memory.db");',
+                "    let db = Connection::open(&db);",
+                "}",
+                "fn inner_block_shadow() {",
+                '    let p = "memory.db";',
+                '    { let p = "cache"; }',
+                "    let _ = Connection::open(p);",
+                "}",
+                "fn uncalled_closure() {",
+                '    let mut p = PathBuf::from("memory.db");',
+                '    let _c = || { p.set_file_name("cache"); };',
+                "    let _ = Connection::open(p);",
+                "}",
+                "fn match_assign_and_tuple(root: &Path, kind: u8) {",
+                '    let mut p = root.join("cache");',
+                "    match kind {",
+                '        0 => p = root.join("memory.db"),',
+                '        _ => p = root.join("other.db"),',
+                "    }",
+                "    let _ = Connection::open(&p);",
+                '    let (t, _x) = (root.join("memory.db"), 1);',
+                "    let _ = Connection::open(&t);",
                 "}",
             ]) + "\n",
         )
         findings = sorted(f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f)
         expected = sorted([
-            "her/src/r7_cases.rs:5: memory-db-direct-open:",
-            "her/src/r7_cases.rs:19: memory-db-direct-open:",
-            "her/src/r7_cases.rs:40: memory-db-direct-open:",
-            "her/src/r7_cases.rs:45: memory-db-direct-open:",
-            "her/src/r7_cases.rs:51: memory-db-direct-open:",
-            "her/src/r7_cases.rs:57: memory-db-direct-open:",
-            "her/src/r7_cases.rs:67: memory-db-direct-open:",
-            "her/src/r7_cases.rs:73: memory-db-direct-open:",
-            "her/src/r7_cases.rs:78: memory-db-direct-open:",
-            "her/src/r7_cases.rs:94: memory-db-direct-open:",
-            "her/src/r7_cases.rs:118: memory-db-direct-open:",
+            "her/src/branch_paths.rs:7: memory-db-direct-open:",
+            "her/src/branch_paths.rs:12: memory-db-direct-open:",
+            "her/src/branch_paths.rs:23: memory-db-direct-open:",
+            "her/src/branch_paths.rs:31: memory-db-direct-open:",
+            "her/src/branch_paths.rs:36: memory-db-direct-open:",
+            "her/src/branch_paths.rs:41: memory-db-direct-open:",
+            "her/src/branch_paths.rs:47: memory-db-direct-open:",
+            "her/src/branch_paths.rs:53: memory-db-direct-open:",
+            "her/src/branch_paths.rs:63: memory-db-direct-open:",
+            "her/src/branch_paths.rs:69: memory-db-direct-open:",
+            "her/src/branch_paths.rs:74: memory-db-direct-open:",
+            "her/src/branch_paths.rs:85: memory-db-direct-open:",
+            "her/src/branch_paths.rs:91: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:3: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:7: inbound-db-direct-open:",
+            "her/src/r8_regressions.rs:11: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:13: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:15: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:17: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:22: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:26: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:30: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:35: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:43: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:47: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:49: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:53: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:58: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:63: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:71: memory-db-direct-open:",
+            "her/src/r8_regressions.rs:73: memory-db-direct-open:",
         ])
         self.assertEqual(len(findings), len(expected), "\n".join(findings))
         for actual, prefix in zip(findings, expected):
             self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
 
-    def test_empty_conditionals_do_not_blow_up_context(self):
+    def test_bounded_context_and_deep_parens_do_not_blow_up_or_recurse(self):
         mod = load_module()
         src = "\n".join([
-            "fn many_empty(root: &Path, flag: bool) {",
+            "fn many_pushes(root: &Path, flag: bool) {",
             "    let mut p = root.to_path_buf();",
-            '    p.push("cache");',
-            *["    if flag {}" for _ in range(15)],
+            *['    if flag { p.push("d' + str(i) + '"); }' for i in range(18)],
             "    let _ = Connection::open(&p);",
             "}",
         ]) + "\n"
@@ -944,7 +966,13 @@ class InvariantCheckTests(unittest.TestCase):
         m = mod.CONN_OPEN_RE.search(masked)
         assert m is not None
         ctx = mod._scoped_db_context(src, masked, m.start(), m.end() - 1)
-        self.assertLessEqual(len(ctx.splitlines()), 10, ctx)
+        self.assertLessEqual(len(ctx.splitlines()), 50, ctx)
+
+        deep = f'fn deep() {{\n    let p = {"(" * 500}"memory.db"{")" * 500};\n    let _ = Connection::open(p);\n}}\n'
+        self.write_src("her/src/deep_parens.rs", deep)
+        findings = [f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f]
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("her/src/deep_parens.rs:3: memory-db-direct-open:", findings[0])
 
 
 if __name__ == "__main__":
