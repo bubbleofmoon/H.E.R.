@@ -72,12 +72,6 @@ function pathsOverlap(a, b) {
   return na === nb || na.startsWith(nb + sep) || nb.startsWith(na + sep);
 }
 
-function isChildPath(childPath, parentPath) {
-  const nc = normPath(childPath);
-  const np = normPath(parentPath);
-  return nc.startsWith(np + path.sep);
-}
-
 function protectedRoots() {
   const roots = [];
   if (process.platform === 'win32') {
@@ -115,14 +109,13 @@ function assertSafePaths(runDir, evidenceDir, statePath, cliPath) {
     throw new Error(`Refusing overlapping --run-dir (${safeRun}) and --evidence-dir (${safeEvidence})`);
   }
   const safeState = assertNotProtected(statePath, '--state');
-  const markerPath = path.join(safeRun, OWNER_MARKER);
-  if (normPath(safeState) === normPath(markerPath)) {
-    throw new Error(`Refusing --state colliding with ownership marker: ${safeState}`);
-  }
-  const insideRun = isChildPath(safeState, safeRun);
-  const insideEvidence = isChildPath(safeState, safeEvidence);
-  if (!insideRun && !insideEvidence) {
-    throw new Error(`Refusing --state outside owned --run-dir or --evidence-dir: ${safeState}`);
+  const reservedNames = new Set([OWNER_MARKER.toLowerCase(), 'console.stderr.log', 'proof.json']);
+  const stateDir = normPath(path.dirname(safeState));
+  const stateBase = path.basename(safeState).toLowerCase();
+  const inDirectRun = stateDir === normPath(safeRun);
+  const inDirectEvidence = stateDir === normPath(safeEvidence);
+  if ((!inDirectRun && !inDirectEvidence) || reservedNames.has(stateBase)) {
+    throw new Error(`Refusing --state outside dedicated file directly in --run-dir or --evidence-dir: ${safeState}`);
   }
   // Enforce the repository Rust development-root boundary before any write or removal.
   developmentRoot(safeRun, cliPath);
@@ -757,14 +750,23 @@ async function driveConversationAdmission(state) {
     beforeLists.allowGroups.includes(targetId) ||
     beforeLists.rustGroups.includes(target)
   ) {
+    let reason;
+    if (beforeSettings.status !== 200) {
+      reason = `GET /api/settings returned HTTP ${beforeSettings.status} before admission`;
+    } else if (beforeLists.storeError) {
+      reason = `settings store error before admission: ${beforeLists.storeError}`;
+    } else if (!Array.isArray(beforeLists.allowGroups) || !Array.isArray(beforeLists.rustGroups)) {
+      reason = 'malformed allow.groups or rollout.rustGroups before admission';
+    } else {
+      reason = `target ${target} already present before admission`;
+    }
     return {
       feature: 'conversation-admission',
       ok: false,
       target,
+      beforeSettingsHttp: beforeSettings.status,
       beforeLists,
-      error: beforeLists.storeError
-        ? `settings store error before admission: ${beforeLists.storeError}`
-        : `invalid or pre-existing admission baseline for ${target}`,
+      error: reason,
     };
   }
   let admitted = false;

@@ -662,6 +662,24 @@ class InvariantCheckTests(unittest.TestCase):
                 '    p.push("memory.db");',
                 "    let _ = Connection::open(&p);",
                 "}",
+                "fn mutable_ext(root: &Path) {",
+                "    let mut p = root.to_path_buf();",
+                '    p.push("memory");',
+                '    p.set_extension("db");',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn mutable_replaced(root: &Path) {",
+                "    let mut p = root.to_path_buf();",
+                '    p.push("memory.db");',
+                '    p.set_file_name("cache.db");',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn mutable_ext_bak(root: &Path) {",
+                "    let mut p = root.to_path_buf();",
+                '    p.set_file_name("inbound.db");',
+                '    p.set_extension("bak");',
+                "    let _ = Connection::open(&p);",
+                "}",
             ]) + "\n",
         )
         findings = sorted(f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f)
@@ -682,6 +700,7 @@ class InvariantCheckTests(unittest.TestCase):
             "her/src/store_import.rs:22: conversations-db-direct-open:",
             "her/src/store_import.rs:32: inbound-db-direct-open:",
             "her/src/store_import.rs:45: memory-db-direct-open:",
+            "her/src/store_import.rs:51: memory-db-direct-open:",
             "her/src/unrelated_adj.rs:4: inbound-db-direct-open:",
         ])
         self.assertEqual(len(findings), len(expected_prefixes), "\n".join(findings))

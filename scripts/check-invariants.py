@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 
@@ -114,8 +114,9 @@ _LET_BINDING_RE = re.compile(
     r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=;]+)?\s*="
 )
 _PATH_MUT_RE = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(?:push|set_file_name|set_extension)\s*\("
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(push|set_file_name|set_extension)\s*\("
 )
+_QUOTED_ARG_RE = re.compile(r'^\(\s*"([^"]*)"\s*\)$')
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
@@ -205,26 +206,64 @@ def _scoped_db_context(
         rhs_end = _find_stmt_end(prefix_raw, rhs_start)
         bindings.append((lm.start(), lm.group(1), prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end]))
 
-    mutations: list[tuple[int, str, str, str]] = []
+    mutations: list[tuple[int, str, str, str, str]] = []
     for pm in _PATH_MUT_RE.finditer(prefix_masked):
         open_idx = pm.end() - 1
         end_idx = _find_call_args_end(prefix_raw, open_idx)
-        mutations.append((pm.start(), pm.group(1), prefix_raw[open_idx:end_idx], prefix_masked[open_idx:end_idx]))
+        mutations.append((pm.start(), pm.group(1), pm.group(2), prefix_raw[open_idx:end_idx], prefix_masked[open_idx:end_idx]))
 
+    # Track the latest let-binding RHS and any subsequent path mutations in forward order
+    # so set_file_name / set_extension replace overwritten filenames instead of accumulating them.
     events = sorted(
-        [(pos, "let", name, raw_s, mask_s) for pos, name, raw_s, mask_s in bindings]
-        + [(pos, "mut", name, raw_s, mask_s) for pos, name, raw_s, mask_s in mutations],
+        [(pos, "let", name, "", raw_s, mask_s) for pos, name, raw_s, mask_s in bindings]
+        + [(pos, "mut", name, method, raw_s, mask_s) for pos, name, method, raw_s, mask_s in mutations],
         key=lambda item: item[0],
         reverse=True,
     )
     needed = set(_IDENT_RE.findall(masked_args))
-    chunks = [args_text]
-    for _, kind, name, rhs_raw, rhs_masked in events:
+    per_var_events: dict[str, list[tuple[str, str, str, str]]] = {}
+    for _, kind, name, method, rhs_raw, rhs_masked in events:
         if name in needed:
-            chunks.append(rhs_raw)
+            per_var_events.setdefault(name, []).append((kind, method, rhs_raw, rhs_masked))
             if kind == "let":
                 needed.discard(name)
             needed.update(_IDENT_RE.findall(rhs_masked))
+
+    chunks = [args_text]
+    for _, rev_list in per_var_events.items():
+        fwd = list(reversed(rev_list))
+        simulated: PurePosixPath | None = None
+        has_mutation = any(k == "mut" for k, _, _, _ in fwd)
+        if not has_mutation:
+            for _, _, rhs_raw, _ in fwd:
+                chunks.append(rhs_raw)
+            continue
+        fallback_raw: list[str] = []
+        for kind, method, rhs_raw, _ in fwd:
+            if kind == "let":
+                lit = re.search(r'"([^"]*)"', rhs_raw)
+                simulated = PurePosixPath(lit.group(1)) if lit else PurePosixPath("_")
+                if not lit:
+                    fallback_raw.append(rhs_raw)
+                continue
+            am = _QUOTED_ARG_RE.match(rhs_raw)
+            if not am:
+                fallback_raw.append(rhs_raw)
+                continue
+            arg = am.group(1)
+            base = simulated if simulated is not None else PurePosixPath("_")
+            if method == "push":
+                simulated = base / arg
+            elif method == "set_file_name":
+                simulated = base.with_name(arg)
+            elif method == "set_extension":
+                if not arg:
+                    simulated = base.with_suffix("")
+                else:
+                    simulated = base.with_suffix("." + arg.lstrip("."))
+        if simulated is not None:
+            chunks.append(f'"{simulated.as_posix()}"')
+        chunks.extend(fallback_raw)
     return "\n".join(chunks)
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
 UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")

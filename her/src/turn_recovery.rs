@@ -177,7 +177,7 @@ fn notify_turn(
         let action = turn.resolution.as_deref().unwrap_or(turn.state.label());
         if action == "retry" && turn.finalization_claim().is_some() {
             format!(
-                "[{}] 回合 {} 的历史重试记录已结算（回合已有终态声明，当前版本不再重放）（{}）",
+                "[{}] 回合 {} 已有终态声明，当前版本不会重放历史重试请求（{}）",
                 turn.key,
                 turn.code(),
                 by
@@ -4595,7 +4595,7 @@ mod tests {
         notify_turn(&context, &cfg, &rec.id, true).unwrap();
         let _ = server.join();
         let body = captured.lock().unwrap().clone();
-        assert!(body.contains("历史重试记录已结算") && body.contains("当前版本不再重放"), "unexpected resolved notice: {body}");
+        assert!(body.contains("已有终态声明") && body.contains("当前版本不会重放历史重试请求"), "unexpected resolved notice: {body}");
         assert!(!body.contains("已处理：retry"), "must not claim retry succeeded: {body}");
     }
 
