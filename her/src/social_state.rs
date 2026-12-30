@@ -597,9 +597,8 @@ pub(crate) fn capture_affinity_generation(
     key: &str,
 ) -> Result<Option<i64>, String> {
     let _gate = acquire_config_gate(context).map_err(|e| e.into_http().1)?;
-    let cfg = context.load_config().map_err(|e| e.to_string())?;
-    let mode = mode_stamp_now(context).map_err(|e| e.into_http().1)?.mode;
-    if !participation_admitted(&cfg, mode, key) {
+    let (stamp, cfg) = current_policy_now(context).map_err(|e| e.into_http().1)?;
+    if !participation_admitted(&cfg, stamp.mode, key) {
         return Ok(None);
     }
     store
@@ -1538,6 +1537,7 @@ pub(crate) fn ensure_or_rotate_admitted(
                         &mut conv,
                         &rotating_epoch,
                         None,
+                        false,
                     )
                     .map_err(|error| {
                         transient = error.is_transient();
@@ -1605,6 +1605,7 @@ fn rotate_if_epoch_inner(
                     conv,
                     &rotating_epoch,
                     repair_turn_id,
+                    true,
                 )
                 .map_err(|error| {
                     transient = error.is_transient();

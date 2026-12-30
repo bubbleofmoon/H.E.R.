@@ -1297,7 +1297,7 @@ impl RuntimeContext {
                 _ => OnceWriteError::Fatal,
             })?;
         self.resolve_path_detailed(RuntimeArea::Data, file, PathIntent::ReadFile)
-            .map_err(resolve_err)?;
+            .map_err(|_| OnceWriteError::Fatal)?;
         Ok(())
     }
 

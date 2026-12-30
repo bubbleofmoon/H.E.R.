@@ -1367,18 +1367,25 @@ impl Hub {
                 })
                 .await
                 .map_err(|e| e.to_string())?;
-                if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
-                    self.journal.mark_handled(vec![inbound_key], now).await?;
-                    let ctx = self.context.clone();
-                    let reply_key = key.clone();
-                    let admitted = routed.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::chat::send_owner_approval_reply(
-                            &ctx, &cfg, &admitted, &reply_key, &uid_str, &reply,
-                        );
-                    })
-                    .await;
-                    return Ok(None);
+                match outcome {
+                    crate::schedule::OwnerApprovalOutcome::Pending(_) => {
+                        return Ok(Some(inbound_key));
+                    }
+                    crate::schedule::OwnerApprovalOutcome::Reply(reply) => {
+                        self.journal.mark_handled(vec![inbound_key], now).await?;
+                        let ctx = self.context.clone();
+                        let reply_key = key.clone();
+                        let admitted = routed.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::chat::send_owner_approval_reply(
+                                &ctx, &cfg, &admitted, &reply_key, &uid_str, &reply,
+                            );
+                        })
+                        .await;
+                        return Ok(None);
+                    }
+                    crate::schedule::OwnerApprovalOutcome::NotCommand
+                    | crate::schedule::OwnerApprovalOutcome::DeferToClosedAgent => {}
                 }
             }
         }

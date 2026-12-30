@@ -435,9 +435,10 @@ fn restore_source_matches_epoch(
         return false;
     };
     if let Some(obs) = &observed {
-        if obs
-            .iter()
-            .any(|(k, ep)| restored.source.epochs.get(k) != ep.as_ref())
+        if obs.get(key).and_then(Option::as_deref) != Some(rotating_epoch)
+            || obs
+                .iter()
+                .any(|(k, ep)| restored.source.epochs.get(k) != ep.as_ref())
         {
             return false;
         }
@@ -486,16 +487,21 @@ fn entry_mode_no_wait(
     }
 }
 
+pub(crate) enum PendingEpochMatch {
+    None,
+    Revoked { pending_ledger_id: Option<String> },
+}
+
 pub(crate) fn pending_revokes_epoch(
     context: &RuntimeContext,
     key: &str,
     rotating_epoch: &str,
-) -> Result<bool, PendingCheckError> {
+) -> Result<PendingEpochMatch, PendingCheckError> {
     let Some(key) = canonical_key(key) else {
-        return Ok(false);
+        return Ok(PendingEpochMatch::None);
     };
     if !epoch(rotating_epoch) {
-        return Ok(false);
+        return Ok(PendingEpochMatch::None);
     }
     let record = read_record_no_wait(context)?;
     let stops = stop_pairs(&record).map_err(PendingCheckError::Fatal)?;
@@ -537,19 +543,25 @@ pub(crate) fn pending_revokes_epoch(
                 },
             };
             if matched {
-                return Ok(true);
+                return Ok(PendingEpochMatch::Revoked {
+                    pending_ledger_id: None,
+                });
             }
             continue;
         }
         if let Ok(Some(marker)) = PendingLedger::parse(entry) {
             if marker.original_epochs.get(&key).and_then(Option::as_deref) == Some(rotating_epoch) {
-                return Ok(true);
+                return Ok(PendingEpochMatch::Revoked {
+                    pending_ledger_id: entry["id"].as_str().map(str::to_owned),
+                });
             }
             continue;
         }
         if let Ok(Some(prior)) = PriorInventory::parse(entry) {
             if prior.epochs.get(&key).map(String::as_str) == Some(rotating_epoch) {
-                return Ok(true);
+                return Ok(PendingEpochMatch::Revoked {
+                    pending_ledger_id: None,
+                });
             }
             continue;
         }
@@ -561,11 +573,13 @@ pub(crate) fn pending_revokes_epoch(
                     .is_some_and(|mode| losing_access(entry, mode, &key))
             };
             if targeted && restore_source_matches_epoch(entry, r, &stops, &key, rotating_epoch) {
-                return Ok(true);
+                return Ok(PendingEpochMatch::Revoked {
+                    pending_ledger_id: None,
+                });
             }
         }
     }
-    Ok(false)
+    Ok(PendingEpochMatch::None)
 }
 
 pub(super) fn prepare_outage(

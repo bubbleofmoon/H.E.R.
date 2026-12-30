@@ -1791,6 +1791,101 @@ fn historical_repair_ledger_outage_rotation_only_replacement_hold_conflicts() {
 }
 
 #[test]
+fn historical_repair_ledger_outage_cancellation_stamps_fence_while_replacement_conflicts() {
+    use crate::social_state::{finish_pending_revocations, generation, revoke_if_current_for_repair, PENDING_REVOCATIONS};
+    use crate::turn_ledger as ledger;
+
+    // Positive: pre-invalidation pendingLedgerV1 rotated by cancellation stamps revocationFence.
+    let (root, context) = admitted("pendingLedger cancellation fence");
+    let old = ledger::Recorder::begin(
+        &context,
+        GROUP,
+        "harness",
+        "mention",
+        &generation(OLD_TOKEN),
+        &[],
+        None,
+    )
+    .unwrap();
+    ledger::record_held(&context, GROUP, &["prior-held".into()]).unwrap();
+    let entry_id = ledger::mint_id("revoke-");
+    let file = root.0.join("data").join(PENDING_REVOCATIONS);
+    std::fs::write(
+        &file,
+        json!({
+            "pending": [{
+                "id": entry_id,
+                "mode": "mimic",
+                "why": "access-revoked",
+                "before": {"allow": {"groups": [420042]}},
+                "after": {},
+                "targets": [GROUP],
+                "pendingLedgerV1": {"originalEpochs": {GROUP: generation(OLD_TOKEN)}}
+            }],
+            "stops": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rotated = revoke_if_current_for_repair(&context, GROUP, OLD_TOKEN, Some(&old.id))
+        .unwrap()
+        .unwrap();
+    let social_before = crate::conversation_state::read_document(&context).unwrap();
+    assert_eq!(
+        social_before["conversations"][GROUP]["revocationFence"]["id"],
+        json!(entry_id)
+    );
+    assert_eq!(
+        social_before["conversations"][GROUP]["revocationFence"]["epoch"],
+        json!(generation(&rotated))
+    );
+    let (_, errors) = finish_pending_revocations(&context).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        ledger::read_turn(&context, &old.id).unwrap().unwrap().state,
+        ledger::State::Cancelled
+    );
+    assert!(ledger::has_ended_hold(&context, GROUP, "prior-held").unwrap());
+    assert!(pending(&root).is_empty());
+    let social_after = crate::conversation_state::read_document(&context).unwrap();
+    assert!(
+        social_after["conversations"][GROUP]
+            .get("revocationFence")
+            .is_none(),
+        "revocationFence must clear after settlement: {social_after}"
+    );
+
+    // Negative: pre-invalidation pendingLedgerV1 rotated by replacement admission must conflict.
+    let (root, context) = admitted("pendingLedger replacement without fence");
+    let file = root.0.join("data").join(PENDING_REVOCATIONS);
+    std::fs::write(
+        &file,
+        json!({
+            "pending": [{
+                "id": ledger::mint_id("revoke-"),
+                "mode": "mimic",
+                "why": "access-revoked",
+                "before": {"allow": {"groups": [420042]}},
+                "after": {},
+                "targets": [GROUP],
+                "pendingLedgerV1": {"originalEpochs": {GROUP: generation(OLD_TOKEN)}}
+            }],
+            "stops": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let replacement = ensure_or_rotate_agent_token(&context, GROUP, true).unwrap();
+    ledger::record_held(&context, GROUP, &["replacement-held".into()]).unwrap();
+    let (_, errors) = finish_pending_revocations(&context).unwrap();
+    assert!(!errors.is_empty(), "replacement rotation without fence must conflict");
+    assert_eq!(conversation_token(&context, GROUP).unwrap().unwrap(), replacement);
+    assert_eq!(ledger::held_events_of(&context, GROUP).unwrap(), ["replacement-held"]);
+    assert!(!ledger::has_ended_hold(&context, GROUP, "replacement-held").unwrap());
+    assert!(!pending(&root).is_empty());
+}
+
+#[test]
 fn historical_repair_ledger_outage_requires_durable_evidence_before_rotation() {
     let (root, context) = admitted("uncertain outage marker");
     obstruct_ledger(&root);
@@ -3878,6 +3973,62 @@ fn historical_repair_a12_joint_restore_source_observed_epochs_checks_epoch_match
                 "binding": ledger::mint_id("restore-"),
                 "destinationLedger": inv.ledger,
                 "source": {"inventory": inv, "epochs": {GROUP: generation(&e2)}},
+                "duties": {}
+            },
+            "stops": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = revoke_if_current_for_repair(&context, GROUP, &e2, Some(&t2.id)).unwrap();
+    let social = crate::conversation_state::read_document(&context).unwrap();
+    let conv = &social["conversations"][GROUP];
+    assert_eq!(conv["bootstrapSent"], json!(true), "{conv}");
+    assert!(conv.get("engineHandover").is_some(), "{conv}");
+    assert!(conv.get("pendingWakeRepair").is_some(), "{conv}");
+
+    // Negative: key absent from restored observedEpochsV1 must preserve replacement init state.
+    let (root, context) = admitted("restore observedEpochsV1 missing key");
+    let e2 = ensure_or_rotate_agent_token(&context, GROUP, true).unwrap();
+    let t2 = ledger::Recorder::begin(
+        &context,
+        GROUP,
+        "harness",
+        "mention",
+        &generation(&e2),
+        &[],
+        None,
+    )
+    .unwrap();
+    mutate_social_state_for(&context, |doc| {
+        doc["conversations"][GROUP]["bootstrapSent"] = json!(true);
+        doc["conversations"][GROUP]["engineHandover"] = json!({"reason": "replacement"});
+        Ok(())
+    })
+    .unwrap();
+    let inv = ledger::access::inventory(&context, false).unwrap();
+    let other_epoch = generation(OLD_TOKEN);
+    let file = root.0.join("data").join(PENDING_REVOCATIONS);
+    std::fs::write(
+        &file,
+        json!({
+            "pending": [{
+                "id": ledger::mint_id("revoke-"),
+                "why": "access-revoked",
+                "mode": "reserved2",
+                "before": {"allow": {"groups": [111, 420042]}},
+                "after": {"allow": {"groups": []}},
+                "targets": ["group:111"],
+                "requiresExistingLedger": true,
+                "observedEpochsV1": {"group:111": other_epoch}
+            }],
+            "restoreAccessV1": {
+                "binding": ledger::mint_id("restore-"),
+                "destinationLedger": inv.ledger,
+                "source": {
+                    "inventory": inv,
+                    "epochs": {"group:111": other_epoch, GROUP: generation(&e2)}
+                },
                 "duties": {}
             },
             "stops": []

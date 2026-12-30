@@ -1757,17 +1757,31 @@ pub(crate) fn apply_token_rotation_for_repair(
     conv: &mut Conversation,
     rotating_epoch: &str,
     repair_turn_id: Option<&str>,
+    stamp_fence: bool,
 ) -> Result<String, crate::social_state::access::PendingCheckError> {
-    let revoked = crate::social_state::access::pending_revokes_epoch(context, key, rotating_epoch)?;
+    let matched = crate::social_state::access::pending_revokes_epoch(context, key, rotating_epoch)?;
     let replacement = conv.rotate_token();
-    if revoked {
-        conv.wake_lifecycle_mut().set_bootstrap_sent(false);
-        conv.remove_field("engineHandover");
-    } else if let Some(turn_id) = repair_turn_id.filter(|id| !id.is_empty()) {
-        conv.set_pending_wake_repair(Some(wake_repair_marker(
-            turn_id,
-            &token_epoch(&replacement),
-        )));
+    match matched {
+        crate::social_state::access::PendingEpochMatch::Revoked { pending_ledger_id } => {
+            conv.wake_lifecycle_mut().set_bootstrap_sent(false);
+            conv.remove_field("engineHandover");
+            if stamp_fence {
+                if let Some(entry_id) = pending_ledger_id {
+                    conv.set_field(
+                        "revocationFence",
+                        json!({ "id": entry_id, "epoch": token_epoch(&replacement) }),
+                    );
+                }
+            }
+        }
+        crate::social_state::access::PendingEpochMatch::None => {
+            if let Some(turn_id) = repair_turn_id.filter(|id| !id.is_empty()) {
+                conv.set_pending_wake_repair(Some(wake_repair_marker(
+                    turn_id,
+                    &token_epoch(&replacement),
+                )));
+            }
+        }
     }
     Ok(replacement)
 }
@@ -1785,12 +1799,19 @@ pub(crate) fn revoke_agent_token_if_current_for_repair(
             if !conv.matches_token(expected) {
                 return Ok(None);
             }
-            apply_token_rotation_for_repair(context, key, conv, &rotating_epoch, repair_turn_id)
-                .map(Some)
-                .map_err(|error| {
-                    transient = error.is_transient();
-                    (503, error.message())
-                })
+            apply_token_rotation_for_repair(
+                context,
+                key,
+                conv,
+                &rotating_epoch,
+                repair_turn_id,
+                true,
+            )
+            .map(Some)
+            .map_err(|error| {
+                transient = error.is_transient();
+                (503, error.message())
+            })
         });
         result.map_err(|error| (transient, error))
     })
@@ -1809,11 +1830,18 @@ pub(crate) fn ensure_or_rotate_agent_token(
         let result = ConversationState::for_runtime(context).update_or_init(key, |conv| {
             if rotate {
                 if let Some(rotating_epoch) = conv.generation() {
-                    apply_token_rotation_for_repair(context, key, conv, &rotating_epoch, None)
-                        .map_err(|error| {
-                            transient = error.is_transient();
-                            (503, error.message())
-                        })
+                    apply_token_rotation_for_repair(
+                        context,
+                        key,
+                        conv,
+                        &rotating_epoch,
+                        None,
+                        false,
+                    )
+                    .map_err(|error| {
+                        transient = error.is_transient();
+                        (503, error.message())
+                    })
                 } else {
                     Ok(conv.rotate_token())
                 }
