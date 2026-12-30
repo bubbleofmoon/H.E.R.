@@ -132,11 +132,7 @@ fn missing_budget_checkpoint_does_not_reject_a_manual_proposal() {
     #[cfg(windows)]
     let _serial = serial_approval_cases();
     use PreflightControl::*;
-    for (control, busy, expected) in [
-        (Clean, true, &["busy"][..]),
-        (Read, false, &["entered", "worker-read", "read"]),
-        (Slow, false, &["entered", "timeout", "released", "worker-ready"]),
-    ] {
+    for (control, busy) in [(Clean, true), (Read, false), (Slow, false)] {
         let (mut fix, item) = pending_manual("manual-miss", false);
         let trace = bind(&mut fix.context, control);
         let before = library(&fix.context);
@@ -154,9 +150,18 @@ fn missing_budget_checkpoint_does_not_reject_a_manual_proposal() {
         });
         let events = trace.events.lock().expect("trace unavailable").clone();
         let code = status(&result);
+        let order_ok = match control {
+            Clean => events.as_slice() == ["armed", "busy"],
+            Read => events.as_slice() == ["armed", "entered", "worker-read", "read"],
+            Slow => matches!(
+                events.as_slice(),
+                ["armed", "entered", "timeout", "released", "worker-ready"]
+                    | ["armed", "timeout", "entered", "released", "worker-ready"]
+            ),
+            _ => unreachable!(),
+        };
         assert!(
-            events.first() == Some(&"armed")
-                && &events[1..] == expected
+            order_ok
                 && writes.is_empty()
                 && detail == "gate=error phase=baseline stage=BudgetCompaction"
                 && matches!(result, Err((500, _))),

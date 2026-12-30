@@ -804,11 +804,18 @@ struct Seed {
     /// `(name, content)` role cards under `resources/roles`.
     roles: Vec<(&'static str, &'static str)>,
     current_role: Option<Value>,
+    visual_trace: Option<std::sync::mpsc::Sender<String>>,
 }
 
 impl Default for Seed {
     fn default() -> Self {
-        Seed { mode: "chat", config: json!({}), roles: Vec::new(), current_role: None }
+        Seed {
+            mode: "chat",
+            config: json!({}),
+            roles: Vec::new(),
+            current_role: None,
+            visual_trace: None,
+        }
     }
 }
 
@@ -881,15 +888,27 @@ impl Rig {
         }
         drop(reservation);
         let console = spawn_console(&root, console_port);
-        let mut rig = Self { root, console_port, model, gateway, console, candidate: None, visual_trace: None, visual_drain: None, stop };
-        console_fixture::wait_for_console(
-            &mut rig.console,
-            &mut rig.console_port,
-            &rig.root,
-            CONSOLE_TOKEN,
-            Duration::from_secs(20),
-            |port| spawn_console(&rig.root, port),
-        );
+        let visual_trace = seed.visual_trace;
+        let mut rig = Self { root, console_port, model, gateway, console, candidate: None, visual_trace, visual_drain: None, stop };
+        if rig.visual_trace.is_some() {
+            console_fixture::wait_for_console_redacted(
+                &mut rig.console,
+                &mut rig.console_port,
+                &rig.root,
+                CONSOLE_TOKEN,
+                Duration::from_secs(20),
+                |port| spawn_console(&rig.root, port),
+            );
+        } else {
+            console_fixture::wait_for_console(
+                &mut rig.console,
+                &mut rig.console_port,
+                &rig.root,
+                CONSOLE_TOKEN,
+                Duration::from_secs(20),
+                |port| spawn_console(&rig.root, port),
+            );
+        }
         rig
     }
 

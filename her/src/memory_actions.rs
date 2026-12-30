@@ -2599,8 +2599,7 @@ mod tests {
             let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 require_selected_wake(&wake, &result, "reader-open");
             }))
-            .err()
-            .expect("accepted invalid selection");
+            .expect_err("accepted invalid selection");
             let expected = format!("preview arm=reader-open phase=selection confirmed=false block=no_response_yet check={failure}");
             assert!(
                 error.downcast_ref::<String>() == Some(&expected),

@@ -368,7 +368,11 @@ pub(crate) fn read_onebot_fixture_request(
     stream: &mut TcpStream,
     timeout: std::time::Duration,
 ) -> Option<Request> {
+    let deadline = std::time::Instant::now() + timeout;
     let request = read_request_with_timeouts(stream, timeout, timeout).ok()?;
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
     let length = request
         .headers
         .get("content-length")?

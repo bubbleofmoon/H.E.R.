@@ -21,7 +21,49 @@ pub fn wait_for_console(
     root: &Path,
     token: &str,
     timeout: Duration,
+    respawn: impl FnMut(u16) -> Child,
+) {
+    wait_for_console_inner(child, port, root, token, timeout, respawn, false);
+}
+
+#[allow(dead_code)]
+pub fn wait_for_console_redacted(
+    child: &mut Child,
+    port: &mut u16,
+    root: &Path,
+    token: &str,
+    timeout: Duration,
+    respawn: impl FnMut(u16) -> Child,
+) {
+    wait_for_console_inner(child, port, root, token, timeout, respawn, true);
+}
+
+#[allow(dead_code)]
+pub fn startup_exhausted_message(
+    redact: bool,
+    attempts: usize,
+    failures: &[String],
+    stderr: &str,
+) -> String {
+    if redact {
+        "console startup exhausted attempts (redacted)".to_string()
+    } else {
+        format!(
+            "console startup exhausted {attempts} attempts (port collision or missing owned PID/port health):\n{}\nconsole stderr:\n{}",
+            failures.join("\n"),
+            stderr
+        )
+    }
+}
+
+fn wait_for_console_inner(
+    child: &mut Child,
+    port: &mut u16,
+    root: &Path,
+    token: &str,
+    timeout: Duration,
     mut respawn: impl FnMut(u16) -> Child,
+    redact: bool,
 ) {
     const ATTEMPTS: usize = 3;
     let mut failures = Vec::new();
@@ -57,7 +99,9 @@ pub fn wait_for_console(
             child.id(),
             port
         );
-        eprintln!("console startup {failure}");
+        if !redact {
+            eprintln!("console startup {failure}");
+        }
         failures.push(failure);
         // Reap only our failed/unready child, including the last failed attempt.
         if exit.is_none() {
@@ -82,8 +126,12 @@ pub fn wait_for_console(
         drop(reservation);
         *child = respawn(*port);
     }
-    panic!("console startup exhausted {ATTEMPTS} attempts (port collision or missing owned PID/port health):\n{}\nconsole stderr:\n{}",
-        failures.join("\n"), fs::read_to_string(root.join("console-err.log")).unwrap_or_default());
+    let stderr = if redact {
+        String::new()
+    } else {
+        fs::read_to_string(root.join("console-err.log")).unwrap_or_default()
+    };
+    panic!("{}", startup_exhausted_message(redact, ATTEMPTS, &failures, &stderr));
 }
 
 fn probe_health(port: u16, token: &str, timeout: Duration) -> Option<(u16, Value)> {

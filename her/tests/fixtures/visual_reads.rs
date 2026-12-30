@@ -10,6 +10,15 @@ fn fixture(label: &str, quiet: i64) -> (Rig, Requests) {
 }
 
 fn configured(label: &str, quiet: i64, configure: impl FnOnce(&mut Value)) -> (Rig, Requests) {
+    configured_with_trace(label, quiet, None, configure)
+}
+
+fn configured_with_trace(
+    label: &str,
+    quiet: i64,
+    visual_trace: Option<std::sync::mpsc::Sender<String>>,
+    configure: impl FnOnce(&mut Value),
+) -> (Rig, Requests) {
     let mut config = json!({
         "allow":{"groups":[GROUP_ID,420043],"private":[OWNER,STRANGER]},
         "harness":{"model":"qwen4-max"},
@@ -28,6 +37,7 @@ fn configured(label: &str, quiet: i64, configure: impl FnOnce(&mut Value)) -> (R
         Seed {
             mode: "mimic",
             config,
+            visual_trace,
             ..Seed::default()
         },
     );
@@ -781,10 +791,22 @@ fn visual_submission_trace_rejects_untrusted_fields() {
     }
 }
 
+#[test]
+fn visual_console_startup_redaction_omits_raw_stderr() {
+    let message = console_fixture::startup_exhausted_message(
+        true,
+        3,
+        &["attempt 1: child 99 port 12345".into()],
+        "private-sentinel-stderr",
+    );
+    assert!(!message.contains("private-sentinel-stderr"));
+    assert!(!message.contains("12345"));
+    assert!(!message.contains("child 99"));
+}
+
 fn traced_opening(label: &str) -> (Rig, Requests, Receiver<String>, TcpStream) {
-    let (mut rig, rx) = fixture(label, 1);
     let (tx, trace) = channel();
-    rig.visual_trace = Some(tx);
+    let (mut rig, rx) = configured_with_trace(label, 1, Some(tx), |_| {});
     let stream = begin(&mut rig, &rx);
     require_allowed_read(&trace);
     (rig, rx, trace, stream)
