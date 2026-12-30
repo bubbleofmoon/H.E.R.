@@ -4146,7 +4146,7 @@ mod tests {
                 &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
                 &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
             );
-            let root = _fixture.path().to_path_buf();
+            let root = _fixture.0.to_path_buf();
             std::fs::create_dir_all(root.join("user/dsh")).unwrap();
             std::fs::write(
                 root.join("data/social-v2.json"),
@@ -4201,7 +4201,7 @@ mod tests {
             &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
             &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
         );
-        let root = _fixture.path().to_path_buf();
+        let root = _fixture.0.to_path_buf();
         std::fs::create_dir_all(root.join("user/dsh")).unwrap();
         std::fs::write(
             root.join("data/social-v2.json"),
@@ -4261,7 +4261,7 @@ mod tests {
                 &json!({"consoleToken":"synthetic-claim-token","ownerQQ":42,"allow":{"groups":[1]}}),
                 &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":format!("http://127.0.0.1:{port}")}),
             );
-            let root = _fixture.path().to_path_buf();
+            let root = _fixture.0.to_path_buf();
             std::fs::create_dir_all(root.join("user/dsh")).unwrap();
             std::fs::write(
                 root.join("data/social-v2.json"),
@@ -4337,7 +4337,7 @@ mod tests {
             &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
             &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
         );
-        let root = _fixture.path().to_path_buf();
+        let root = _fixture.0.to_path_buf();
         std::fs::create_dir_all(root.join("user/dsh")).unwrap();
         std::fs::write(
             root.join("data/social-v2.json"),

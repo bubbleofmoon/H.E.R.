@@ -3523,7 +3523,7 @@ mod tests {
                 &json!({"consoleToken":"synthetic-review-token-abcdefghij"}),
                 &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
             );
-            let context = RuntimeContext::from_root(_fixture.path()).unwrap();
+            let context = RuntimeContext::from_root(&_fixture.0).unwrap();
             let turn = Recorder::begin(&context, "group:136", "harness", "atMention", "epoch", &[], None).unwrap();
             turn.attempt("rpc-1", "sid").unwrap();
             turn.verified(verdict, detail).unwrap();
@@ -3558,7 +3558,7 @@ mod tests {
             &json!({"consoleToken":"synthetic-review-token-abcdefghij"}),
             &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
         );
-        let context = RuntimeContext::from_root(_fixture.path()).unwrap();
+        let context = RuntimeContext::from_root(&_fixture.0).unwrap();
         let turn = Recorder::begin(&context, "group:136", "harness", "atMention", "epoch", &[], None).unwrap();
         turn.attempt("rpc-1", "sid").unwrap();
         turn.unknown("send-unresolved", "outbox unreadable").unwrap();
