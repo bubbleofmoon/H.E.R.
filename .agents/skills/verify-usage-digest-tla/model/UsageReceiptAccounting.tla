@@ -131,9 +131,11 @@ OnePhysicalAttempt == \A i \in Ids : allCharges[i] <= Cardinality(allAttempts \c
 
 MissingIsUnknown == \A i \in allAttempts :
   (\A j \in DOMAIN allReceipts : allReceipts[j][1] = i => allReceipts[j][2] = 0)
-  => allReport[i] = 0
+  => (allReport[i] = 0 /\ (i \in rows => report[i] = 0))
 
-ContradictionsStayUnknown == {<<2,1>>,<<2,2>>} \subseteq {allReceipts[j] : j \in DOMAIN allReceipts} => allReport[2] = 3
+ContradictionsStayUnknown ==
+  {<<2,1>>,<<2,2>>} \subseteq {allReceipts[j] : j \in DOMAIN allReceipts}
+  => (allReport[2] = 3 /\ (2 \in rows => report[2] = 3))
 
 CompactionPreservesAccounting ==
   /\ folded + Cardinality(Paid) = Cardinality(Expected)
