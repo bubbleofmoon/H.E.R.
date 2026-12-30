@@ -1886,6 +1886,78 @@ fn historical_repair_ledger_outage_cancellation_stamps_fence_while_replacement_c
 }
 
 #[test]
+fn historical_repair_prior_inventory_cancellation_survives_upgrade_to_pending_ledger() {
+    use crate::social_state::{
+        finish_pending_revocations, generation, revoke_if_current_for_repair, AFTER_ACCESS_WRITE,
+    };
+    use crate::turn_ledger as ledger;
+
+    let (root, context) = admitted("priorInventory cancellation before upgrade");
+    let old = ledger::Recorder::begin(
+        &context,
+        GROUP,
+        "harness",
+        "mention",
+        &generation(OLD_TOKEN),
+        &[],
+        None,
+    )
+    .unwrap();
+    ledger::record_held(&context, GROUP, &["prior-held".into()]).unwrap();
+    let (db, saved) = obstruct_ledger(&root);
+    let config = context.config_file().to_owned();
+    let hook_ctx = context.clone();
+    let turn_id = old.id.clone();
+    let prior_hook = AFTER_ACCESS_WRITE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .replace(std::sync::Arc::new(move |path| {
+            if path == config {
+                let rotated =
+                    revoke_if_current_for_repair(&hook_ctx, GROUP, OLD_TOKEN, Some(&turn_id))
+                        .unwrap()
+                        .unwrap();
+                assert_ne!(rotated, OLD_TOKEN);
+            }
+        }));
+    let (status, _) = conversation_scope_change(&context, GROUP, "remove").unwrap_err();
+    *AFTER_ACCESS_WRITE.lock().unwrap_or_else(|p| p.into_inner()) = prior_hook;
+    assert_eq!(status, 500);
+    let upgraded = pending(&root);
+    assert!(upgraded[0].get("pendingLedgerV1").is_some(), "{upgraded:?}");
+    let entry_id = upgraded[0]["id"].as_str().unwrap().to_owned();
+    let rotated = conversation_token(&context, GROUP).unwrap().unwrap();
+    assert_ne!(rotated, OLD_TOKEN);
+    let social_before = crate::conversation_state::read_document(&context).unwrap();
+    assert_eq!(
+        social_before["conversations"][GROUP]["revocationFence"]["id"],
+        json!(entry_id)
+    );
+    assert_eq!(
+        social_before["conversations"][GROUP]["revocationFence"]["epoch"],
+        json!(generation(&rotated))
+    );
+
+    std::fs::remove_dir(&db).unwrap();
+    std::fs::rename(saved, db).unwrap();
+    let (_, errors) = finish_pending_revocations(&context).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        ledger::read_turn(&context, &old.id).unwrap().unwrap().state,
+        ledger::State::Cancelled
+    );
+    assert!(ledger::has_ended_hold(&context, GROUP, "prior-held").unwrap());
+    assert!(pending(&root).is_empty());
+    let social_after = crate::conversation_state::read_document(&context).unwrap();
+    assert!(
+        social_after["conversations"][GROUP]
+            .get("revocationFence")
+            .is_none(),
+        "revocationFence must clear after settlement: {social_after}"
+    );
+}
+
+#[test]
 fn historical_repair_ledger_outage_requires_durable_evidence_before_rotation() {
     let (root, context) = admitted("uncertain outage marker");
     obstruct_ledger(&root);

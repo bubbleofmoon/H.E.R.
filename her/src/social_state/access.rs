@@ -552,7 +552,10 @@ pub(crate) fn pending_revokes_epoch(
         if let Ok(Some(marker)) = PendingLedger::parse(entry) {
             if marker.original_epochs.get(&key).and_then(Option::as_deref) == Some(rotating_epoch) {
                 return Ok(PendingEpochMatch::Revoked {
-                    pending_ledger_id: entry["id"].as_str().map(str::to_owned),
+                    pending_ledger_id: restored
+                        .is_none()
+                        .then(|| entry["id"].as_str().map(str::to_owned))
+                        .flatten(),
                 });
             }
             continue;
@@ -560,7 +563,10 @@ pub(crate) fn pending_revokes_epoch(
         if let Ok(Some(prior)) = PriorInventory::parse(entry) {
             if prior.epochs.get(&key).map(String::as_str) == Some(rotating_epoch) {
                 return Ok(PendingEpochMatch::Revoked {
-                    pending_ledger_id: None,
+                    pending_ledger_id: restored
+                        .is_none()
+                        .then(|| entry["id"].as_str().map(str::to_owned))
+                        .flatten(),
                 });
             }
             continue;
