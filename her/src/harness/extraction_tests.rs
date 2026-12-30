@@ -2054,12 +2054,32 @@ async fn extraction_responses_joint_busy_resumes_the_pending_prefix() {
         .env(CHILD, "1")
         .output()
         .unwrap_or_else(|_| panic!("busy fixture launch"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let child_diag = stdout
+            .lines()
+            .chain(String::from_utf8_lossy(&output.stderr).lines())
+            .find_map(|line| {
+                let start = line.find("case=busy ")?;
+                let slice = &line[start..];
+                slice
+                    .split_whitespace()
+                    .all(|tok| {
+                        tok.split_once('=').is_some_and(|(k, v)| {
+                            matches!(k, "case" | "stage" | "policy" | "append" | "control")
+                                && !v.is_empty()
+                                && v.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        })
+                    })
+                    .then(|| slice.to_owned())
+            })
+            .unwrap_or_else(|| "case=busy stage=admission control=failed".to_owned());
         assert!(
             output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
+                && stdout
                     .lines()
                     .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;")),
-            "case=busy stage=admission control=failed"
+            "{child_diag}"
         );
         return;
     }

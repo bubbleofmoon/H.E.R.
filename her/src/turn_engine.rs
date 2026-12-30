@@ -5628,7 +5628,19 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let (socket, _) = listener.accept().unwrap();
+        let accept_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let (socket, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < accept_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("send-report accept failed: {e}"),
+            }
+        };
         for chunk in chunks {
             client.write_all(chunk).unwrap();
         }
@@ -5692,6 +5704,8 @@ mod tests {
             b"POST /send_group_msg HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
             b"POST /send_group_msg HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
             b"GET /send_group_msg HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+            b"POST /send_group_msg\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /send_group_msg HTTP/1.1\r\nBadHeader\r\nContent-Length: 2\r\n\r\n{}",
             format!(
                 "POST /send_group_msg HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
                 33 << 20

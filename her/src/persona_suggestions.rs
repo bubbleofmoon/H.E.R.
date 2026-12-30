@@ -2806,11 +2806,19 @@ mod tests {
                 .unwrap_or_else(|_| panic!("write fault cleanup failed"));
             for repeated in [false, true] {
                 let recovered = diagnostics::reopen(&fix);
-                let result = approve(&recovered, &item, open);
+                let (result, gate) = diagnostics::observe(|| approve(&recovered, &item, open));
+                let status = diagnostics::status(&result);
                 if repeated {
-                    assert!(matches!(result, Err((409, _))));
+                    assert!(
+                        matches!(result, Err((409, _))),
+                        "armed={phase} repeated=true status={status} {gate}"
+                    );
                 } else {
-                    assert!(result.is_ok_and(|value| value["activeVersion"] == 2));
+                    assert!(
+                        result.is_ok_and(|value| value["activeVersion"] == 2)
+                            && gate == "gate=passed",
+                        "armed={phase} repeated=false status={status} {gate}"
+                    );
                 }
                 let current = diagnostics::library(&recovered);
                 assert!(current["personas"]["p1"]["activeVersion"] == 2);

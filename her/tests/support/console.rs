@@ -131,7 +131,10 @@ fn wait_for_console_inner(
     } else {
         fs::read_to_string(root.join("console-err.log")).unwrap_or_default()
     };
-    panic!("{}", startup_exhausted_message(redact, ATTEMPTS, &failures, &stderr));
+    panic!(
+        "{}",
+        startup_exhausted_message(redact, ATTEMPTS, &failures, &stderr)
+    );
 }
 
 fn probe_health(port: u16, token: &str, timeout: Duration) -> Option<(u16, Value)> {
