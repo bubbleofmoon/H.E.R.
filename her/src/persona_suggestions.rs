@@ -2810,13 +2810,18 @@ mod tests {
                 let status = diagnostics::status(&result);
                 if repeated {
                     assert!(
-                        matches!(result, Err((409, _))),
+                        matches!(result, Err((409, _))) && gate == "gate=not-run",
                         "armed={phase} repeated=true status={status} {gate}"
                     );
                 } else {
+                    let expected_gate = if reserve {
+                        "gate=passed"
+                    } else {
+                        "gate=not-run"
+                    };
                     assert!(
                         result.is_ok_and(|value| value["activeVersion"] == 2)
-                            && gate == "gate=passed",
+                            && gate == expected_gate,
                         "armed={phase} repeated=false status={status} {gate}"
                     );
                 }

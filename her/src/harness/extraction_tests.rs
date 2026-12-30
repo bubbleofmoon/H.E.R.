@@ -2061,17 +2061,29 @@ async fn extraction_responses_joint_busy_resumes_the_pending_prefix() {
             .find_map(|line| {
                 let start = line.find("case=busy ")?;
                 let slice = &line[start..];
-                slice
-                    .split_whitespace()
-                    .all(|tok| {
-                        tok.split_once('=').is_some_and(|(k, v)| {
-                            matches!(k, "case" | "stage" | "policy" | "append" | "control")
-                                && !v.is_empty()
-                                && v.bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                        })
-                    })
-                    .then(|| slice.to_owned())
+                let mut seen_stage = false;
+                let mut seen_keys = std::collections::BTreeSet::new();
+                let valid = slice.split_whitespace().all(|tok| {
+                    let Some((k, v)) = tok.split_once('=') else {
+                        return false;
+                    };
+                    if !seen_keys.insert(k) {
+                        return false;
+                    }
+                    let ok_val = !v.is_empty()
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                    match k {
+                        "case" => v == "busy",
+                        "stage" => {
+                            seen_stage = true;
+                            matches!(v, "preparation" | "admission" | "resume")
+                        }
+                        "policy" | "append" | "control" | "outcome" | "reason" => ok_val,
+                        _ => false,
+                    }
+                });
+                (valid && seen_stage).then(|| slice.to_owned())
             })
             .unwrap_or_else(|| "case=busy stage=admission control=failed".to_owned());
         assert!(

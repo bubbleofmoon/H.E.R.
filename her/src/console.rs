@@ -378,6 +378,9 @@ pub(crate) fn read_onebot_fixture_request(
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if pos > 1 << 20 {
+                        return None;
+                    }
                     break pos;
                 }
                 if buf.len() > 1 << 20 {
@@ -406,6 +409,7 @@ pub(crate) fn read_onebot_fixture_request(
         || method != "POST"
         || target.is_empty()
         || !target.starts_with('/')
+        || !target.bytes().all(|b| (0x21..=0x7e).contains(&b))
         || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
     {
         return None;
@@ -431,12 +435,23 @@ pub(crate) fn read_onebot_fixture_request(
         {
             return None;
         }
-        headers.insert(key, raw_val.trim().to_string());
+        let trimmed_val = raw_val.trim_matches(|c| matches!(c, ' ' | '\t'));
+        if !trimmed_val
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
+        {
+            return None;
+        }
+        headers.insert(key, trimmed_val.to_string());
     }
     if headers.contains_key("transfer-encoding") {
         return None;
     }
-    let length = headers.get("content-length")?.parse::<usize>().ok()?;
+    let raw_length = headers.get("content-length")?;
+    if raw_length.is_empty() || !raw_length.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let length = raw_length.parse::<usize>().ok()?;
     if length > GLOBAL_MAX_BODY_BYTES {
         return None;
     }
@@ -462,7 +477,7 @@ pub(crate) fn read_onebot_fixture_request(
         }
     }
     let body = String::from_utf8(body_bytes).ok()?;
-    if body.contains(char::REPLACEMENT_CHARACTER) {
+    if body.contains(char::REPLACEMENT_CHARACTER) || std::time::Instant::now() >= deadline {
         return None;
     }
     Some(Request {

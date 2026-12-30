@@ -5706,6 +5706,8 @@ mod tests {
             b"GET /send_group_msg HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
             b"POST /send_group_msg\r\nContent-Length: 2\r\n\r\n{}",
             b"POST /send_group_msg HTTP/1.1\r\nBadHeader\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /send_group_msg HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
+            b"POST /send_group_msg HTTP/1.1\r\nX-Bad: a\x01b\r\nContent-Length: 2\r\n\r\n{}",
             format!(
                 "POST /send_group_msg HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
                 33 << 20
