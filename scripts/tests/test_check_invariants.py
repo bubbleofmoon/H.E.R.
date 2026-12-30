@@ -1098,6 +1098,79 @@ class InvariantCheckTests(unittest.TestCase):
         mod.scan_repository(self.tmp)
         self.assertLess(time.monotonic() - t1, 1.0)
 
+    def test_r10_position_bounded_closure_ext_pooling_and_no_op_segments(self):
+        import time
+
+        mod = load_module()
+        self.write_src(
+            "her/src/r10_cases.rs",
+            "\n".join([
+                "fn same_name_rebind(root: &Path) {",
+                '    let p = root.join("memory.db");',
+                "    let p = p.as_path();",
+                "    let _ = Connection::open(p);",
+                "}",
+                "fn clone_then_mutate_src(root: &Path) {",
+                '    let mut a = root.join("memory.db");',
+                "    let p = a.clone();",
+                '    a.set_extension("bak");',
+                "    let _ = Connection::open(p);",
+                "}",
+                "fn later_shadow_after_copy(root: &Path) {",
+                '    let s = root.join("memory.db");',
+                "    let p = s;",
+                '    let s = root.join("cache.db");',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn self_ref_set_ext(root: &Path) {",
+                '    let mut p = root.join("memory");',
+                '    p.set_extension(if p.is_absolute() { "db" } else { "db" });',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn noop_push_and_join(root: &Path, memory_db_path: &Path) {",
+                '    let base = root.join("memory");',
+                "    let mut p = base.clone();",
+                '    p.push("");',
+                '    p.set_extension("db");',
+                "    let _ = Connection::open(&p);",
+                '    let mut q = memory_db_path.join("");',
+                '    q.push("");',
+                "    let _ = Connection::open(&q);",
+                "}",
+                "fn var_with_ext_and_tuple_ext(root: &Path) {",
+                '    let ext = "db";',
+                '    let p = root.join("memory").with_extension(ext);',
+                "    let _ = Connection::open(&p);",
+                '    let mut q = root.join("memory");',
+                '    let (ext2, _) = ("db", "other");',
+                "    q.set_extension(ext2);",
+                "    let _ = Connection::open(&q);",
+                "}",
+            ]) + "\n",
+        )
+        findings = sorted(f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f)
+        expected = sorted([
+            "her/src/r10_cases.rs:4: memory-db-direct-open:",
+            "her/src/r10_cases.rs:10: memory-db-direct-open:",
+            "her/src/r10_cases.rs:16: memory-db-direct-open:",
+            "her/src/r10_cases.rs:21: memory-db-direct-open:",
+            "her/src/r10_cases.rs:28: memory-db-direct-open:",
+            "her/src/r10_cases.rs:31: memory-db-direct-open:",
+            "her/src/r10_cases.rs:36: memory-db-direct-open:",
+            "her/src/r10_cases.rs:40: memory-db-direct-open:",
+        ])
+        self.assertEqual(len(findings), len(expected), "\n".join(findings))
+        for actual, prefix in zip(findings, expected):
+            self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
+
+        # Verify long same-line dependency chain stays well below cubic timing.
+        chain_stmts = ['let a0 = "memory.db";'] + [f"let a{i} = a{i - 1};" for i in range(1, 200)]
+        self.write_src("her/src/r10_chain.rs", f"fn c() {{\n    {' '.join(chain_stmts)}\n    let _ = Connection::open(a199);\n}}\n")
+        t0 = time.monotonic()
+        chain_findings = [f for f in mod.scan_repository(self.tmp) if f.startswith("her/src/r10_chain.rs:")]
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(len(chain_findings), 1, chain_findings)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -125,7 +125,6 @@ _LET_BINDING_START_RE = re.compile(
 _LET_TUPLE_START_RE = re.compile(
     r"\blet\s+\(([^()]+)\)"
 )
-_COND_LET_PREFIX_RE = re.compile(r"\b(?:if|while)\s+$")
 _ASSIGN_RE = re.compile(
     r"(?<![=!<>])\b([A-Za-z_][A-Za-z0-9_]*)\s*=(?![=>])"
 )
@@ -299,8 +298,9 @@ def _is_single_string_arg(raw: str) -> str | None:
     return _decode_string_token(inner)
 
 
-def _brace_depths(masked: str) -> list[int]:
-    depths: list[int] = [0] * (len(masked) + 1)
+def _brace_depths(masked: str) -> tuple[list[int], list[int]]:
+    n = len(masked)
+    depths: list[int] = [0] * (n + 1)
     d = 0
     for idx, ch in enumerate(masked):
         depths[idx] = d
@@ -308,13 +308,33 @@ def _brace_depths(masked: str) -> list[int]:
             d += 1
         elif ch == "}":
             d = max(0, d - 1)
-    depths[len(masked)] = d
-    return depths
+    depths[n] = d
+    suffix_min: list[int] = [0] * (n + 1)
+    suffix_min[n] = d
+    for idx in range(n - 1, -1, -1):
+        suffix_min[idx] = depths[idx] if depths[idx] < suffix_min[idx + 1] else suffix_min[idx + 1]
+    return depths, suffix_min
 
 
-def _same_scope_to_call(pos: int, depths: list[int]) -> bool:
+def _same_scope_to_call(pos: int, depths: list[int], suffix_min: list[int]) -> bool:
     call_depth = depths[-1]
-    return depths[pos] == call_depth and min(depths[pos:]) >= call_depth
+    return depths[pos] == call_depth and suffix_min[pos] >= call_depth
+
+
+def _preceded_by_cond_kw(masked: str, pos: int) -> bool:
+    i = pos - 1
+    while i >= 0 and masked[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    end = i + 1
+    while i >= 0 and (masked[i].isalnum() or masked[i] == "_"):
+        i -= 1
+    return masked[i + 1 : end] in ("if", "while")
+
+
+def _changes_file_name(seg: str) -> bool:
+    return bool(seg) and seg != "."
 
 
 def _is_standalone_stmt(prefix_masked: str, ev: _VarEvent) -> bool:
@@ -334,8 +354,8 @@ def _eval_straight_line(fwd: list[_VarEvent]) -> set[str] | None:
         cur = PurePosixPath(init_lits[0])
         for seg in init_lits[1:]:
             cur = cur / seg
-        keep_init_raw = False
-        has_concrete_base = True
+        has_concrete_base = any(_changes_file_name(seg) for seg in init_lits)
+        keep_init_raw = not has_concrete_base
     else:
         cur = PurePosixPath("_")
         keep_init_raw = True
@@ -347,7 +367,8 @@ def _eval_straight_line(fwd: list[_VarEvent]) -> set[str] | None:
         try:
             if ev.method == "push":
                 cur = cur / arg
-                has_concrete_base = True
+                if _changes_file_name(arg):
+                    has_concrete_base = True
             elif ev.method == "set_file_name":
                 if not arg or arg in (".", ".."):
                     return None
@@ -389,10 +410,13 @@ def _pool_conservative_fallback(all_events: list[_VarEvent], args_raw: str, args
             seen_exts.add(lit)
             exts.append(lit)
 
+    ext_arg_idents: set[str] = set()
+
     def scan_with_ext(raw_s: str, mask_s: str) -> None:
         for wm in _WITH_EXT_RE.finditer(mask_s):
             open_idx = wm.end() - 1
             end_idx = _find_call_args_end(raw_s, open_idx)
+            ext_arg_idents.update(_IDENT_RE.findall(mask_s[open_idx:end_idx]))
             for lit in _extract_string_literals(raw_s[open_idx:end_idx]):
                 add_ext(lit)
 
@@ -400,23 +424,24 @@ def _pool_conservative_fallback(all_events: list[_VarEvent], args_raw: str, args
     for lit in _extract_string_literals(args_raw):
         add_stem(lit)
 
-    ext_arg_idents: set[str] = set()
     for ev in all_events:
         if ev.kind == "mut" and ev.method == "set_extension":
             ext_arg_idents.update(_IDENT_RE.findall(ev.masked))
+        else:
+            scan_with_ext(ev.raw, ev.masked)
 
     for ev in all_events:
         out.update(_extract_evidence_tokens(ev.raw, ev.masked))
         lits = _extract_string_literals(ev.raw)
-        if (ev.kind == "mut" and ev.method == "set_extension") or (
-            ev.kind in ("let", "assign") and ev.name in ext_arg_idents
-        ):
+        if ev.kind == "mut" and ev.method == "set_extension":
             for lit in lits:
                 add_ext(lit)
         else:
-            scan_with_ext(ev.raw, ev.masked)
             for lit in lits:
                 add_stem(lit)
+            if ev.kind in ("let", "assign", "let_tuple") and ev.name in ext_arg_idents:
+                for lit in lits:
+                    add_ext(lit)
 
     # If any empty extension (`set_extension("")`) was seen, also add iteratively stripped stems.
     if "" in seen_exts:
@@ -468,7 +493,7 @@ def _scoped_db_context(
     scope_start = line_start + trim
     prefix_raw = non_test_code[scope_start:call_start]
     prefix_masked = masked_code[scope_start:call_start]
-    depths = _brace_depths(prefix_masked)
+    depths, suffix_min = _brace_depths(prefix_masked)
 
     events: list[_VarEvent] = []
     let_eq_positions: set[int] = set()
@@ -481,7 +506,7 @@ def _scoped_db_context(
         rhs_end = _find_stmt_end(prefix_raw, rhs_start)
         if rhs_end >= len(prefix_raw):
             continue
-        is_cond = bool(_COND_LET_PREFIX_RE.search(prefix_masked[: lm.start()]))
+        is_cond = _preceded_by_cond_kw(prefix_masked, lm.start())
         events.append(
             _VarEvent(lm.start(), rhs_end, "let", lm.group(1), "", prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end], is_cond)
         )
@@ -494,7 +519,7 @@ def _scoped_db_context(
         rhs_end = _find_stmt_end(prefix_raw, rhs_start)
         if rhs_end >= len(prefix_raw):
             continue
-        is_cond = bool(_COND_LET_PREFIX_RE.search(prefix_masked[: tm.start()]))
+        is_cond = _preceded_by_cond_kw(prefix_masked, tm.start())
         raw_rhs = prefix_raw[rhs_start:rhs_end]
         mask_rhs = prefix_masked[rhs_start:rhs_end]
         for name in _IDENT_RE.findall(tm.group(1)):
@@ -518,29 +543,43 @@ def _scoped_db_context(
         )
     events.sort(key=lambda item: item.pos, reverse=True)
 
-    # Fixed-point reverse dependency closure so inner mutations inside block initializers are found.
-    needed = set(_IDENT_RE.findall(masked_args))
-    shadowed_same_scope: set[str] = set()
+    # Position-bounded fixed-point reverse dependency closure:
+    # prevents later shadows/mutations from overwriting earlier reads while still
+    # capturing inner mutations inside block initializers (`let q = { p.set_extension("db"); p };`).
+    max_pos: dict[str, int] = {name: len(prefix_raw) for name in _IDENT_RE.findall(masked_args)}
     selected: dict[int, _VarEvent] = {}
+    ev_idents = [frozenset(_IDENT_RE.findall(ev.masked)) for ev in events]
     changed = True
     while changed:
         changed = False
-        cur_needed = set(needed)
-        cur_shadowed: set[str] = set()
+        cur_max = dict(max_pos)
+        cur_shadowed: dict[str, int] = {}
         for idx, ev in enumerate(events):
-            if ev.name not in cur_needed:
+            limit = cur_max.get(ev.name)
+            if limit is None or ev.pos >= limit:
                 continue
-            if ev.name in cur_shadowed:
+            shadow_pos = cur_shadowed.get(ev.name)
+            if shadow_pos is not None and ev.pos < shadow_pos:
                 continue
             if idx not in selected:
                 selected[idx] = ev
-                before_len = len(needed)
-                needed.update(_IDENT_RE.findall(ev.masked))
-                if len(needed) > before_len:
-                    changed = True
-            if ev.kind == "let" and not ev.conditional_let and _same_scope_to_call(ev.pos, depths):
-                cur_shadowed.add(ev.name)
-                shadowed_same_scope.add(ev.name)
+                refs = ev_idents[idx]
+                for ref in refs:
+                    bound = ev.pos if ref == ev.name else ev.end_pos
+                    if bound > max_pos.get(ref, -1):
+                        max_pos[ref] = bound
+                        changed = True
+            else:
+                refs = ev_idents[idx]
+            if (
+                ev.kind == "let"
+                and not ev.conditional_let
+                and ev.name not in refs
+                and _same_scope_to_call(ev.pos, depths, suffix_min)
+            ):
+                prev_shadow = cur_shadowed.get(ev.name)
+                if prev_shadow is None or ev.pos > prev_shadow:
+                    cur_shadowed[ev.name] = ev.pos
 
     per_var_events: dict[str, list[_VarEvent]] = {}
     for ev in sorted(selected.values(), key=lambda item: item.pos):
@@ -557,7 +596,7 @@ def _scoped_db_context(
             and fwd[0].kind == "let"
             and not fwd[0].conditional_let
             and all(ev.kind == "mut" and _is_standalone_stmt(prefix_masked, ev) for ev in fwd[1:])
-            and _same_scope_to_call(fwd[0].pos, depths)
+            and _same_scope_to_call(fwd[0].pos, depths, suffix_min)
             and "{" not in prefix_masked[fwd[0].pos :]
             and "}" not in prefix_masked[fwd[0].pos :]
         ):
