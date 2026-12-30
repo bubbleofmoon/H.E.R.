@@ -341,11 +341,10 @@ def _loop_end_per_pos(masked: str) -> list[int]:
     """Return outermost enclosing loop close-brace index (or len(masked) if unclosed) per index, else -1."""
     n = len(masked)
     out = [-1] * (n + 1)
-    # Stack entries: (open_idx, is_loop_body, saved_pdepth, saved_pending_mode)
-    stack: list[tuple[int, bool, int, str | None]] = []
+    # Unified delimiter stack: (delim_ch, open_idx, is_loop_body, saved_pending_mode)
     # pending_mode: None | "for_wait_in" | "while_wait_eq" | "ready"
+    stack: list[tuple[str, int, bool, str | None]] = []
     pending_mode: str | None = None
-    pdepth = 0
     prev_sig = ""
     prev_word = ""
     i = 0
@@ -363,11 +362,11 @@ def _loop_end_per_pos(masked: str) -> list[int]:
             while k < n and masked[k].isspace():
                 k += 1
             next_ch = masked[k] if k < n else ""
-            if pending_mode == "for_wait_in" and pdepth == 0 and word == "in":
+            if pending_mode == "for_wait_in" and word == "in":
                 pending_mode = "ready"
             elif word in ("for", "while", "loop"):
                 at_stmt_start = (
-                    prev_sig in ("", ";", "{", "}", "=", "=>", "|", "(", ",", "!", ":")
+                    prev_sig in ("", ";", "{", "}", "=", "=>", "|", "(", "[", ",", "!", ":")
                     or prev_word in ("else", "return", "break", "async", "unsafe", "move")
                 )
                 is_hrtb = word == "for" and next_ch == "<"
@@ -392,32 +391,33 @@ def _loop_end_per_pos(masked: str) -> list[int]:
             i += 2
             continue
         if ch in ("(", "["):
-            pdepth += 1
-        elif ch in (")", "]"):
-            pdepth = max(0, pdepth - 1)
-        elif ch == ";" and pdepth == 0:
+            stack.append((ch, i, False, pending_mode))
             pending_mode = None
-        elif ch == "=" and pdepth == 0 and pending_mode == "while_wait_eq":
-            if i + 1 >= n or masked[i + 1] not in ("=", ">"):
+        elif ch in (")", "]"):
+            expected = "(" if ch == ")" else "["
+            if stack and stack[-1][0] == expected:
+                _, _, _, pending_mode = stack.pop()
+        elif ch == ";":
+            pending_mode = None
+        elif ch == "=" and pending_mode == "while_wait_eq":
+            if prev_sig not in ("=", "!", "<", ">") and (i + 1 >= n or masked[i + 1] not in ("=", ">")):
                 pending_mode = "ready"
         elif ch == "{":
-            is_loop_body = pending_mode == "ready" and pdepth == 0
-            stack.append((i, is_loop_body, pdepth, None if is_loop_body else pending_mode))
-            pdepth = 0
+            is_loop_body = pending_mode == "ready"
+            stack.append(("{", i, is_loop_body, None if is_loop_body else pending_mode))
             pending_mode = None
-        elif ch == "}" and stack:
-            open_idx, is_loop, saved_pdepth, saved_pending = stack.pop()
-            if is_loop:
-                for k in range(open_idx, i + 1):
-                    if out[k] == -1 or i + 1 > out[k]:
-                        out[k] = i + 1
-            pdepth = saved_pdepth
-            pending_mode = saved_pending
+        elif ch == "}":
+            if stack and stack[-1][0] == "{":
+                _, open_idx, is_loop, pending_mode = stack.pop()
+                if is_loop:
+                    for k in range(open_idx, i + 1):
+                        if out[k] == -1 or i + 1 > out[k]:
+                            out[k] = i + 1
         prev_sig = ch
         prev_word = ""
         i += 1
-    for open_idx, is_loop, _, _ in stack:
-        if is_loop:
+    for delim, open_idx, is_loop, _ in stack:
+        if delim == "{" and is_loop:
             for k in range(open_idx, n + 1):
                 out[k] = n
     return out
