@@ -8,8 +8,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 
 - Develop in `bubbleofmoon/H.E.R.`. GitHub Issues tracks tickets and blockers (`#N` = ticket N). See `docs/agents/issue-tracker.md` for claims and merging.
 - `bubbleofmoon/H.E.R.-vault`, checked out at `C:/her-vault` (Linux `/root/her-vault`), is the vault: specs, raw validation evidence, `.scratch/`, bot memory, chat and session samples, the patched copy of SnowLuma's non-commercial code and production incident detail stay there. No vault material moves into this repository or its history, except the owner-approved default persona text (ADR 0002). Coordinators commit to the vault with the repository-level git identity set in the vault checkout by the owner, on both hosts: user name `bubbleofmoon` and the owner's GitHub noreply address.
-- A public ticket, comment or commit names vault files by path only. Post every issue, comment or pull-request body through `scripts/gh-public.sh` / `.ps1`, never a bare `gh` write (`docs/agents/issue-tracker.md`); `.githooks/pre-push` scans everything a push publishes.
-- The scan refuses secrets, digit runs of 7 or more without a reviewed exception, account-home paths and lines that look like quoted chat or session records. It prints a finding's kind and position, never the matched text. Fix the text; do not widen a rule.
+- A public ticket, comment or commit names vault files by path only. Post every issue, comment or pull-request body through `scripts/gh-public.sh` / `.ps1`, never a bare `gh` write (`docs/agents/issue-tracker.md`). Fix any `.githooks/pre-push` / `scripts/scan-public.py` finding in the text; do not widen a rule.
 - Production is never a development target: never write `C:/qqbot` (plus archived pre-move folders until #127), and never contact real QQ, DSH, model or TTS services from development (`docs/agents/production-ops.md`).
 
 ## DOX
@@ -29,7 +28,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 - A case called "bounded" or "unlikely" is a finding: fix it or name a follow-up.
 - Stop only processes you started, by recorded PID and creation time, never by name or pattern. Replace scripts atomically via a temporary sibling move.
 - Keep ticket run artifacts under `C:/her-orch/<ticket>/`, never in the checkout.
-- Domain docs: single-context, `GLOSSARY.md` + `docs/adr/`, see `docs/agents/domain.md`.
+- Domain docs: single-context, `GLOSSARY.md` + `docs/adr/`.
 - Staged tracks (`implement-spec`): specs and task-graph indexes live in the vault at `C:/her-vault/.scratch/tracks/INDEX.md`; follow `docs/agents/coordinator.md` for integration branches and ticket readiness.
 
 ## Child DOX Index
@@ -60,7 +59,6 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 - `docs/agents/dependency-recovery.md`: Dependency recovery, relay health and alerts.
 - `docs/agents/lifecycle-tasks.md`: Supervisor lifecycle, health check, jobs and backups.
 - `docs/agents/release-pipeline.md`: Release build, offline signing, verification and publish flow.
-- `docs/agents/domain.md`: Glossary and ADR conventions.
 - `docs/release-smoke.md`: Release window and tray checks.
 - `CONTRIBUTING.md`: Setup, repository hooks, the public scan and license notices.
 

@@ -9,34 +9,11 @@ python -I scripts/check-repo.py
 python -I scripts/scan-public.py
 ```
 
-`scripts/scan-public.py` is the one public guard: it checks secrets, digit runs of 7
-or more, account-home paths (Windows, `/c/` and macOS spellings, any casing) and quoted
-chat or session records over the whole tree, over a text on stdin (`--stdin`) and over the
-tracked blobs of the revisions a push publishes (`--revs-from-stdin`), over only the blobs new commits add when a branch moves forward from a commit the remote has or a new branch descends from a trusted remote-tracking `main` (`--added-from-stdin`), and over the commit and tag
-messages of the objects it publishes (`--objects-from-stdin`). `.githooks/pre-push` runs the
-tree scan, then the blob scan and the message scan for every ref being pushed, so a clean
-checkout does not excuse a dirty branch, tag or ancestor, and a clean tree does not excuse a
-dirty commit or annotated-tag message. Every issue, comment or pull-request body
-goes through `scripts/gh-public.ps1` or `scripts/gh-public.sh` (thin launchers over `scripts/gh-public.py`), which scan the body file and
-any published title or label and call `gh` only when all of it is clean; they accept only
-`gh issue create|comment` and `gh pr create|comment|edit` on the public repository with one real body-file option, and
-refuse an inline body, a stdin body, a second body file, `-F`/`-f` fields, attachments,
-`--web`, `--editor`, `--fill` and any other command. The arguments are parsed once and an
-option keeps its own value, so a title that looks like a flag (`--title --body-file=notes.md`)
-is title text and never the required body source; `gh` then receives arguments rebuilt from
-what was parsed and scanned, so it publishes exactly that text and is never left prompting
-for a body. A title or label is scanned whole, including every line of a multiline value;
-the PowerShell wrapper refuses a multiline title or label instead, because Windows PowerShell
-5.1 cannot forward one intact. A refusal prints a fixed kind and the argument position,
-never a supplied value.
+`scripts/scan-public.py` enforces public-repo hygiene (secrets, digit runs of 7+, account-home paths, and quoted chat/session records) across tree, stdin, pushed blobs, and commit/tag messages; `.githooks/pre-push` runs it on every push. Post every issue, comment, or PR body through `scripts/gh-public.ps1` / `.sh` (never bare `gh` writes); the wrappers reject inline/stdin bodies, extra body files, `-F`/`-f`, attachments, and flags like `--web`/`--editor`/`--fill`, printing only finding kind and position.
 
-Install Python 3, Node.js 24 with its bundled npm and pinned gitleaks 8.30.0 for local tooling. Install Rust stable for native Cargo checks. See [Rust build and validation](docs/agents/rust-validation.md) for the hosted job matrix, native checks and isolated fixtures.
+Install Python 3, Node.js 24 with its bundled npm and pinned gitleaks 8.30.0 for local tooling. Install Rust stable for native Cargo checks. See [Rust build and validation](docs/agents/rust-validation.md) for the local validation gate, native checks and isolated fixtures.
 
-The guard tests itself: `python -I scripts/tests/test_scan_public.py`,
-`python -I scripts/tests/test_pre_push_hook.py`, `python -I scripts/tests/test_gh_public.py`, `python -I scripts/tests/test_gh_public_py.py` and `python -I scripts/tests/test_check_repo.py`
-run against synthetic samples and a stub `gh`, and need gitleaks on `PATH` or `HER_GITLEAKS`. `.githooks/pre-push` and `scripts/gh-public` need it too; without it they refuse with `scanner-missing` (exit 3), not with a finding. After a clean scan, `scripts/gh-public` exits 4 when `gh` itself fails (`gh-failed`). Install the pinned version with `python -I scripts/ci/install-gitleaks.py <dir>` and point `HER_GITLEAKS` at it (host paths: `docs/agents/rust-validation.md`).
-
-Agents and scripts share one GitHub API limit (5,000 REST calls an hour per account, plus secondary limits on bursts). `scripts/ci-wait.py` is the one CI waiter, run by coordinators. It keeps one cached run list per machine and workflow file (`~/.cache/her-ci-wait`, Windows `%LOCALAPPDATA%\her-ci-wait`) and refreshes it at most every 100 s with conditional requests. It slows down when the budget runs low and makes no call before the reset after a rate-limit 403 or a 429. Its exits 4 and 5 are never a result. Against a local test server it uses its own cache folder and never sends a real token. Rules: `docs/agents/coordinator.md` "GitHub API budget". `python -I scripts/tests/test_ci_wait.py` tests the waiter without contacting GitHub.
+Guard self-tests (`test_scan_public.py`, `test_pre_push_hook.py`, `test_gh_public.py`, `test_gh_public_py.py`, `test_check_repo.py` under `scripts/tests/`) require gitleaks on `PATH` or `HER_GITLEAKS` (exit 3 `scanner-missing` without it; exit 4 `gh-failed` on `gh` failure). Install pinned gitleaks via `python -I scripts/ci/install-gitleaks.py <dir>`.
 
 Fixtures use short synthetic account identifiers. Numeric scan exceptions must
 name a specific file/value and explain the non-account meaning. Secret scan

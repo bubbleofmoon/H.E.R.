@@ -2027,7 +2027,7 @@ impl Hub {
                 }
                 Err(error) => {
                     still_deferred.push_back((item, expected_token, record, label));
-                    still_deferred.extend(self.stt_deferred.drain(..));
+                    still_deferred.append(&mut self.stt_deferred);
                     self.stt_deferred = still_deferred;
                     return Err(error);
                 }

@@ -3091,6 +3091,14 @@ impl Recorder {
                 return Err((409, "尚未到自动放弃时间".to_string()));
             }
         }
+        if action == "retry" {
+            if let Some((claim, _)) = turn.finalization_claim() {
+                return Err((
+                    409,
+                    format!("该回合已有终态声明（{claim}），不能重试；请使用 abandon 关闭"),
+                ));
+            }
+        }
         if action == "retry" && turn.pause_reason == "send-unresolved" && !confirmed {
             return Err((409, "该回合有发送结果未知的消息，重试可能重复发送；确认可以接受后请带 confirm:true 再次提交".to_string()));
         }
@@ -3501,6 +3509,70 @@ mod tests {
         assert_eq!(final_turn.state, State::Completed);
         assert_eq!(final_turn.outcome_reason, "ok");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn try_resolve_paused_rejects_retry_with_finalization_claim_and_allows_abandon() {
+        for (verdict, detail) in [
+            ("cancel-requested", "turnTimeout"),
+            ("cancel-requested", "observationSleep"),
+            ("completion-observed", "turn completed"),
+        ] {
+            let _fixture = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(mint_id("finalization-claim-retry-")),
+                &json!({"consoleToken":"synthetic-review-token-abcdefghij"}),
+                &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+            );
+            let context = RuntimeContext::from_root(&_fixture.0).unwrap();
+            let turn = Recorder::begin(&context, "group:136", "harness", "atMention", "epoch", &[], None).unwrap();
+            turn.attempt("rpc-1", "sid").unwrap();
+            turn.verified(verdict, detail).unwrap();
+            turn.unknown("send-unresolved", "outbox unreadable").unwrap();
+            assert_eq!(
+                turn.try_resolve_paused("retry", "console", true, None::<fn(&Turn) -> bool>)
+                    .unwrap_err()
+                    .0,
+                409,
+                "confirmed retry must fail for finalization claim {verdict}/{detail}"
+            );
+            assert_eq!(
+                turn.try_resolve_paused("retry", "console", false, None::<fn(&Turn) -> bool>)
+                    .unwrap_err()
+                    .0,
+                409
+            );
+            assert_eq!(
+                read_turn(&context, &turn.id).unwrap().unwrap().state,
+                State::Paused
+            );
+            turn.try_resolve_paused("abandon", "console", false, None::<fn(&Turn) -> bool>)
+                .unwrap();
+            let resolved = read_turn(&context, &turn.id).unwrap().unwrap();
+            assert_eq!(resolved.state, State::Resolved);
+            assert_eq!(resolved.resolution.as_deref(), Some("abandon"));
+        }
+
+        // Control: paused send-unresolved turn without a finalization claim still requires confirm:true then allows retry.
+        let _fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(mint_id("finalization-claim-retry-control-")),
+            &json!({"consoleToken":"synthetic-review-token-abcdefghij"}),
+            &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&_fixture.0).unwrap();
+        let turn = Recorder::begin(&context, "group:136", "harness", "atMention", "epoch", &[], None).unwrap();
+        turn.attempt("rpc-1", "sid").unwrap();
+        turn.unknown("send-unresolved", "outbox unreadable").unwrap();
+        assert_eq!(
+            turn.try_resolve_paused("retry", "console", false, None::<fn(&Turn) -> bool>)
+                .unwrap_err()
+                .0,
+            409
+        );
+        turn.try_resolve_paused("retry", "console", true, None::<fn(&Turn) -> bool>)
+            .unwrap();
+        let resolved = read_turn(&context, &turn.id).unwrap().unwrap();
+        assert_eq!(resolved.state, State::Resolved);
+        assert_eq!(resolved.resolution.as_deref(), Some("retry"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-Index of accepted and superseded Architecture Decision Records for H.E.R. See `docs/agents/domain.md` for ADR authoring and status conventions.
+Index of accepted and superseded Architecture Decision Records for H.E.R. Use glossary names from `GLOSSARY.md` and name the ADR plus reason to reopen when a proposal conflicts with one.
 
 | ADR | Title | Status |
 | --- | --- | --- |
