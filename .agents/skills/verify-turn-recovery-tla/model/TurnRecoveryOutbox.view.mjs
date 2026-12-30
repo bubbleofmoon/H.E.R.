@@ -12,7 +12,7 @@ export function group(v) {
   if (v.phase === "live") return "Live";
   if (v.phase === "crashed") return "Crashed";
   if (v.phase === "paused") return "Paused";
-  if (v.phase === "resolving") return "Resolving";
+  if (v.phase === "resolving" || v.phase === "handoff") return "Resolving";
   return "Done";
 }
 
@@ -43,6 +43,9 @@ export function state(v) {
   }
   if (v.phase === "resolving") {
     return v.resolution === "retry" ? "Resolving: retry committed" : "Resolving: abandon committed";
+  }
+  if (v.phase === "handoff") {
+    return "Resolving: applied, inbound hand-back pending";
   }
   if (v.ledgerState === "resumed") return "Closed: resumed or stuck interrupted";
   if (v.ledgerState === "abandoned" || v.ledgerState === "cancelled") return "Closed: stopped without replay";
@@ -75,7 +78,9 @@ export function step(action) {
   if (action === "OperatorConfirmRetry") return "operator confirms retry risk";
   if (action === "OperatorResolveRetry") return "operator records retry decision";
   if (action === "OperatorResolveAbandon") return "operator records abandon decision";
-  if (action === "ApplyResolutionReplay") return "recovery replays approved retry";
+  if (action === "ApplyResolutionReplay") return "recovery marks retry applied";
+  if (action === "HandBackInbound") return "recovery hands retry input back";
+  if (action === "CrashBetweenApplyAndHandBack") return "crash leaves applied retry without replay";
   if (action === "ApplyResolutionHandled") return "recovery settles without replay";
   return null;
 }

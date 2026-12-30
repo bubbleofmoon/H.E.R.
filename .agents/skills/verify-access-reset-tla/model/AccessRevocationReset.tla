@@ -460,6 +460,8 @@ BoundaryDropsHeld ==
 \* epoch-bound repair exists.
 ResetCutoff ==
   /\ (boundary # "none" => turn # "swept")
+  /\ (boundary \in {"session", "clear"} /\ phase = "idle" /\ marker = "none" =>
+       turn \notin {"open", "paused"})
   /\ (boundary = "global" =>
        /\ turn \notin {"open", "paused", "swept"}
        /\ (marker = "none" => (epochSet /\ settled)))

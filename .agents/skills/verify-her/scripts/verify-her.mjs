@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { developmentRoot } from '../../../../scripts/fixture-paths.mjs';
 
 const CONSOLE_TOKEN = 'verify-her-console-token';
 const GROUP_ID = 4201;
@@ -13,6 +16,7 @@ const GROUP_KEY = `group:${GROUP_ID}`;
 const OWNER_ID = 8808;
 const OWNER_MARKER = '.verify-her-owned.json';
 const OWNER_MARKER_TAG = 'verify-her-owned';
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
@@ -45,6 +49,24 @@ function normPath(p) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function resolveWithExistingAncestor(targetPath) {
+  let current = path.resolve(targetPath);
+  const missing = [];
+  while (true) {
+    try {
+      const real = fsSync.realpathSync.native(current);
+      return missing.length ? path.join(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return path.resolve(targetPath);
+      }
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 function pathsOverlap(a, b) {
   const na = normPath(a);
   const nb = normPath(b);
@@ -55,7 +77,9 @@ function pathsOverlap(a, b) {
 function protectedRoots() {
   const roots = [];
   if (process.platform === 'win32') {
-    roots.push('C:\\qqbot');
+    roots.push('C:\\qqbot', 'C:\\qqbot-rust', 'C:\\her-vault');
+  } else {
+    roots.push('/opt/qqbot', '/root/her-vault');
   }
   for (const key of ['HER_INSTALL_ROOT', 'HER_RUNTIME_ROOT']) {
     const val = process.env[key];
@@ -63,22 +87,47 @@ function protectedRoots() {
       roots.push(path.resolve(val.trim()));
     }
   }
-  return roots;
+  return roots.map((root) => resolveWithExistingAncestor(root));
 }
 
-function assertSafeRunDir(runDir, evidenceDir) {
-  const resolvedRun = path.resolve(runDir);
-  if (resolvedRun === path.parse(resolvedRun).root) {
-    throw new Error(`Refusing filesystem root as --run-dir: ${resolvedRun}`);
+function assertNotProtected(targetPath, label) {
+  const resolved = path.resolve(targetPath);
+  const realTarget = resolveWithExistingAncestor(resolved);
+  if (realTarget === path.parse(realTarget).root) {
+    throw new Error(`Refusing filesystem root as ${label}: ${realTarget}`);
   }
   for (const root of protectedRoots()) {
-    if (pathsOverlap(resolvedRun, root)) {
-      throw new Error(`Refusing protected path overlap for --run-dir (${resolvedRun} vs ${root})`);
+    if (pathsOverlap(resolved, root) || pathsOverlap(realTarget, root)) {
+      throw new Error(`Refusing protected path overlap for ${label} (${realTarget} vs ${root})`);
     }
   }
-  if (evidenceDir && pathsOverlap(resolvedRun, evidenceDir)) {
-    throw new Error(`Refusing overlapping --run-dir (${resolvedRun}) and --evidence-dir (${path.resolve(evidenceDir)})`);
+  return realTarget;
+}
+
+function assertSafePaths(runDir, evidenceDir, statePath, cliPath) {
+  const safeRun = assertNotProtected(runDir, '--run-dir');
+  const safeEvidence = assertNotProtected(evidenceDir, '--evidence-dir');
+  if (pathsOverlap(safeRun, safeEvidence)) {
+    throw new Error(`Refusing overlapping --run-dir (${safeRun}) and --evidence-dir (${safeEvidence})`);
   }
+  const safeState = assertNotProtected(statePath, '--state');
+  const insideRun = pathsOverlap(safeState, safeRun) && normPath(safeState) !== normPath(safeRun);
+  const insideEvidence = pathsOverlap(safeState, safeEvidence) && normPath(safeState) !== normPath(safeEvidence);
+  if (!insideRun && !insideEvidence) {
+    throw new Error(`Refusing --state outside owned --run-dir or --evidence-dir: ${safeState}`);
+  }
+  // Enforce the repository Rust development-root boundary before any write or removal.
+  developmentRoot(safeRun, cliPath);
+  developmentRoot(safeEvidence, cliPath);
+  return { safeRun, safeEvidence, safeState };
+}
+
+function assertLoopbackOrigin(origin) {
+  const url = new URL(origin);
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port) {
+    throw new Error(`Refusing non-loopback origin: ${origin}`);
+  }
+  return url;
 }
 
 async function ensureFreshRunDir(runDir) {
@@ -129,20 +178,24 @@ function processStartId(pid) {
   return null;
 }
 
-function freePort() {
+function reservePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
     srv.once('error', reject);
     srv.listen(0, '127.0.0.1', () => {
       const addr = srv.address();
       const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
+      resolve({
+        port,
+        release: () => new Promise((res) => srv.close(() => res())),
+      });
     });
   });
 }
 
 function httpJson(origin, route, { method = 'GET', token = null, body = null } = {}) {
-  const url = new URL(route, origin);
+  const base = assertLoopbackOrigin(origin);
+  const url = new URL(route, base);
   const payload = body === null ? null : Buffer.from(JSON.stringify(body), 'utf8');
   const headers = {};
   if (token) headers['x-console-token'] = token;
@@ -183,6 +236,7 @@ function httpJson(origin, route, { method = 'GET', token = null, body = null } =
 }
 
 function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -191,14 +245,25 @@ function isAlive(pid) {
   }
 }
 
-function killPidBestEffort(pid) {
-  if (!pid || !isAlive(pid)) return false;
-  try {
-    process.kill(pid, 'SIGKILL');
-    return true;
-  } catch {
-    return false;
+async function waitForExit(pid, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && isAlive(pid)) {
+    await delay(50);
   }
+  return !isAlive(pid);
+}
+
+function killVerifiedPid(pid, expectedStart) {
+  if (!pid || !isAlive(pid)) return { killed: false, reason: 'not-alive' };
+  if (!expectedStart) {
+    throw new Error(`Refusing to terminate PID ${pid}: missing recorded creation time`);
+  }
+  const actualStart = processStartId(pid);
+  if (!actualStart || actualStart !== expectedStart) {
+    throw new Error(`Refusing to terminate PID ${pid}: creation time mismatch`);
+  }
+  process.kill(pid, 'SIGKILL');
+  return { killed: true, reason: 'verified-start' };
 }
 
 function parseLastJsonLine(stdout) {
@@ -293,7 +358,6 @@ async function seedRuntime(root, port, backupDir) {
       },
     },
   });
-  // Matches her/src/lifecycle.rs::DESIRED_FILE ("desired-state.json") and DesiredRecord schema.
   await writeJson('data/lifecycle/desired-state.json', {
     v: 1,
     state: 'running',
@@ -315,14 +379,39 @@ function isolatedEnv(installRoot) {
   };
 }
 
+async function stopOwnedChildAndRollbackRunDir(child, recordedStart, runDir, ownedCreated) {
+  if (child && child.exitCode === null && child.pid) {
+    try {
+      if (recordedStart) {
+        killVerifiedPid(child.pid, recordedStart);
+      } else {
+        // Never kill an unverified PID without creation-time identity; use the retained ChildProcess handle only.
+        child.kill('SIGKILL');
+      }
+      await waitForExit(child.pid, 5000);
+    } catch {
+      // Preserve rollback error reporting below if process stays alive.
+    }
+  }
+  const stillAlive = child?.pid ? isAlive(child.pid) : false;
+  if (ownedCreated && !stillAlive) {
+    await fs.rm(runDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function cmdLaunch(opts) {
   const cliPath = path.resolve(required(opts, 'cli'));
-  const runDir = path.resolve(required(opts, 'run-dir'));
-  const evidenceDir = path.resolve(required(opts, 'evidence-dir'));
-  const statePath = path.resolve(required(opts, 'state'));
+  const rawRunDir = path.resolve(required(opts, 'run-dir'));
+  const rawEvidenceDir = path.resolve(required(opts, 'evidence-dir'));
+  const defaultState = path.join(rawRunDir, 'verify-her-state.json');
+  const rawStatePath = opts.state && opts.state !== true ? path.resolve(String(opts.state)) : defaultState;
 
-  // Refuse protected or non-empty run directories BEFORE writing any file.
-  assertSafeRunDir(runDir, evidenceDir);
+  const { safeRun: runDir, safeEvidence: evidenceDir, safeState: statePath } = assertSafePaths(
+    rawRunDir,
+    rawEvidenceDir,
+    rawStatePath,
+    cliPath,
+  );
   await ensureFreshRunDir(runDir);
 
   const runtimeRoot = path.join(runDir, 'runtime');
@@ -331,84 +420,116 @@ async function cmdLaunch(opts) {
   const stderrPath = path.join(evidenceDir, 'console.stderr.log');
   const markerPath = path.join(runDir, OWNER_MARKER);
   const runToken = crypto.randomUUID();
+  const ownedCreated = true;
 
-  await fs.mkdir(evidenceDir, { recursive: true });
-  await fs.mkdir(installRoot, { recursive: true });
-  await fs.writeFile(
-    markerPath,
-    `${JSON.stringify({ marker: OWNER_MARKER_TAG, runToken, runDir, evidenceDir, createdAt: new Date().toISOString() }, null, 2)}\n`,
-    'utf8',
-  );
-
-  const port = await freePort();
-  const origin = `http://127.0.0.1:${port}`;
-  await seedRuntime(runtimeRoot, port, backupDir);
-
-  const stderrHandle = await fs.open(stderrPath, 'a');
-  let child;
+  let activeChild = null;
+  let activeStart = null;
   try {
-    child = spawn(
-      cliPath,
-      ['--runtime-root', runtimeRoot, '--console-serve', '--console-port', String(port)],
-      {
-        cwd: runtimeRoot,
-        env: isolatedEnv(installRoot),
-        windowsHide: true,
-        detached: true,
-        stdio: ['ignore', 'ignore', stderrHandle.fd],
-      },
-    );
-  } finally {
-    await stderrHandle.close();
-  }
-
-  try {
-    const deadline = Date.now() + 10000;
-    let health = null;
-    while (Date.now() < deadline && child.exitCode === null) {
-      try {
-        const res = await httpJson(origin, '/api/health');
-        if (res.status === 200 && res.json?.ok && res.json.pid === child.pid && res.json.port === port) {
-          health = res.json;
-          break;
-        }
-      } catch {
-        // retry until ready
-      }
-      await delay(100);
-    }
-    if (!health) {
-      const stderr = await fs.readFile(stderrPath, 'utf8').catch(() => '');
-      throw new Error(`Console failed health check on ${origin}. stderr:\n${stderr.slice(-2000)}`);
-    }
-
-    const statusRes = await httpJson(origin, '/api/status', { token: CONSOLE_TOKEN });
-    if (statusRes.status !== 200) {
-      throw new Error(`Console /api/status returned ${statusRes.status}: ${statusRes.text}`);
-    }
-
-    const processStart = processStartId(child.pid);
-    const state = {
-      pid: child.pid,
-      port,
-      origin,
-      cliPath,
-      runDir,
-      runtimeRoot,
-      installRoot,
-      backupDir,
-      evidenceDir,
-      runToken,
+    await fs.mkdir(evidenceDir, { recursive: true });
+    await fs.mkdir(installRoot, { recursive: true });
+    await fs.writeFile(
       markerPath,
-      processStart,
-      startedAt: new Date().toISOString(),
-    };
-    await fs.mkdir(path.dirname(statePath), { recursive: true });
-    await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    child.unref();
-    console.log(JSON.stringify({ ok: true, pid: state.pid, port: state.port, origin, statePath }));
+      `${JSON.stringify({ marker: OWNER_MARKER_TAG, runToken, runDir, evidenceDir, createdAt: new Date().toISOString() }, null, 2)}\n`,
+      'utf8',
+    );
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const reservation = await reservePort();
+      const port = reservation.port;
+      const origin = `http://127.0.0.1:${port}`;
+      let spawnError = null;
+      let child = null;
+      let recordedStart = null;
+      try {
+        await seedRuntime(runtimeRoot, port, backupDir);
+        const stderrHandle = await fs.open(stderrPath, 'a');
+        try {
+          await reservation.release();
+          child = spawn(
+            cliPath,
+            ['--runtime-root', runtimeRoot, '--console-serve', '--console-port', String(port)],
+            {
+              cwd: runtimeRoot,
+              env: isolatedEnv(installRoot),
+              windowsHide: true,
+              detached: true,
+              stdio: ['ignore', 'ignore', stderrHandle.fd],
+            },
+          );
+          child.once('error', (err) => { spawnError = err; });
+        } finally {
+          await stderrHandle.close();
+        }
+        activeChild = child;
+        if (child.pid) {
+          recordedStart = processStartId(child.pid);
+          activeStart = recordedStart;
+        }
+        const deadline = Date.now() + 10000;
+        let health = null;
+        while (Date.now() < deadline && child.exitCode === null && !spawnError) {
+          try {
+            const res = await httpJson(origin, '/api/health');
+            if (res.status === 200 && res.json?.ok && res.json.pid === child.pid && res.json.port === port) {
+              health = res.json;
+              break;
+            }
+          } catch {
+            // retry until ready
+          }
+          await delay(100);
+        }
+        if (spawnError) {
+          throw new Error(`Console failed to spawn: ${spawnError.message}`);
+        }
+        if (!health) {
+          const stderr = await fs.readFile(stderrPath, 'utf8').catch(() => '');
+          throw new Error(`Console failed health check on ${origin} (attempt ${attempt}/3). stderr:\n${stderr.slice(-2000)}`);
+        }
+        const statusRes = await httpJson(origin, '/api/status', { token: CONSOLE_TOKEN });
+        if (statusRes.status !== 200) {
+          throw new Error(`Console /api/status returned ${statusRes.status}: ${statusRes.text}`);
+        }
+        if (!recordedStart) {
+          recordedStart = processStartId(child.pid);
+          activeStart = recordedStart;
+        }
+        if (!recordedStart) {
+          throw new Error(`Could not record process creation time for PID ${child.pid}`);
+        }
+
+        const state = {
+          pid: child.pid,
+          port,
+          origin,
+          cliPath,
+          runDir,
+          runtimeRoot,
+          installRoot,
+          backupDir,
+          evidenceDir,
+          runToken,
+          markerPath,
+          processStart: recordedStart,
+          startedAt: new Date().toISOString(),
+        };
+        await fs.mkdir(path.dirname(statePath), { recursive: true });
+        await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+        child.unref();
+        console.log(JSON.stringify({ ok: true, pid: state.pid, port: state.port, origin, statePath }));
+        return;
+      } catch (err) {
+        lastErr = err;
+        await reservation.release().catch(() => {});
+        await stopOwnedChildAndRollbackRunDir(child, recordedStart, runDir, false);
+        activeChild = null;
+        activeStart = null;
+      }
+    }
+    throw lastErr ?? new Error('Console failed to launch after 3 attempts');
   } catch (err) {
-    killPidBestEffort(child?.pid);
+    await stopOwnedChildAndRollbackRunDir(activeChild, activeStart, runDir, ownedCreated);
     throw err;
   }
 }
@@ -419,30 +540,82 @@ async function readState(opts) {
   return JSON.parse(raw);
 }
 
+async function verifyOwnedRuntime(state, { requireAlive = true } = {}) {
+  if (!state?.runDir || !state?.evidenceDir || !state?.runToken || !state?.origin || !state?.cliPath) {
+    throw new Error('Invalid state file: missing required ownership metadata');
+  }
+  const safeRun = assertNotProtected(state.runDir, 'state.runDir');
+  const safeEvidence = assertNotProtected(state.evidenceDir, 'state.evidenceDir');
+  if (pathsOverlap(safeRun, safeEvidence)) {
+    throw new Error('Refusing overlapping state.runDir and state.evidenceDir');
+  }
+  developmentRoot(safeRun, state.cliPath);
+  assertLoopbackOrigin(state.origin);
+
+  const expectedRuntimeRoot = path.join(safeRun, 'runtime');
+  const expectedInstallRoot = path.join(safeRun, 'install');
+  const expectedBackupDir = path.join(safeRun, 'backups');
+  if (
+    normPath(state.runtimeRoot ?? '') !== normPath(expectedRuntimeRoot) ||
+    normPath(state.installRoot ?? '') !== normPath(expectedInstallRoot) ||
+    normPath(state.backupDir ?? '') !== normPath(expectedBackupDir)
+  ) {
+    throw new Error('Refusing runtime: derived paths do not match state.runDir');
+  }
+
+  const markerPath = path.join(safeRun, OWNER_MARKER);
+  let marker;
+  try {
+    marker = JSON.parse(await fs.readFile(markerPath, 'utf8'));
+  } catch {
+    throw new Error(`Refusing runtime: missing or invalid ownership marker at ${markerPath}`);
+  }
+  if (
+    marker?.marker !== OWNER_MARKER_TAG ||
+    marker?.runToken !== state.runToken ||
+    normPath(marker?.runDir ?? '') !== normPath(safeRun)
+  ) {
+    throw new Error(`Refusing runtime: ownership marker mismatch at ${markerPath}`);
+  }
+
+  const alive = isAlive(state.pid);
+  if (requireAlive && !alive) {
+    throw new Error(`Refusing runtime: PID ${state.pid} is not alive`);
+  }
+  if (alive) {
+    if (!state.processStart) {
+      throw new Error(`Refusing runtime: missing recorded processStart for live PID ${state.pid}`);
+    }
+    const currentStart = processStartId(state.pid);
+    if (!currentStart || currentStart !== state.processStart) {
+      throw new Error(`Refusing runtime: live PID ${state.pid} creation time mismatch`);
+    }
+    const health = await httpJson(state.origin, '/api/health').catch(() => null);
+    const healthOk = Boolean(
+      health?.status === 200 &&
+      health.json?.ok === true &&
+      health.json.pid === state.pid &&
+      health.json.port === state.port,
+    );
+    if (!healthOk) {
+      throw new Error(`Refusing runtime: /api/health identity mismatch on ${state.origin}`);
+    }
+  }
+  return { alive, safeRun, safeEvidence };
+}
+
 async function cmdDoctor(opts) {
   const state = await readState(opts);
-  const alive = isAlive(state.pid);
-  const health = alive ? await httpJson(state.origin, '/api/health').catch((e) => ({ status: 0, error: String(e) })) : null;
-  const status = alive ? await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN }).catch((e) => ({ status: 0, error: String(e) })) : null;
+  const { alive } = await verifyOwnedRuntime(state, { requireAlive: true });
+  const status = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
   const rootExists = await fs.stat(state.runtimeRoot).then((s) => s.isDirectory(), () => false);
-  const ok = Boolean(
-    alive &&
-    rootExists &&
-    health?.status === 200 &&
-    health.json?.ok === true &&
-    health.json.pid === state.pid &&
-    health.json.port === state.port &&
-    status?.status === 200,
-  );
+  const ok = Boolean(alive && rootExists && status.status === 200);
   const report = {
     ok,
     pid: state.pid,
     alive,
     rootExists,
-    healthStatus: health?.status ?? 0,
-    healthPid: health?.json?.pid ?? null,
-    healthPort: health?.json?.port ?? null,
-    statusHttp: status?.status ?? 0,
+    statusHttp: status.status,
     origin: state.origin,
   };
   console.log(JSON.stringify(report, null, 2));
@@ -452,7 +625,6 @@ async function cmdDoctor(opts) {
 async function driveConsoleStatusAndMode(state) {
   const modePath = path.join(state.runtimeRoot, 'data/mode.json');
   const readModeFile = () => fs.readFile(modePath, 'utf8').then((t) => JSON.parse(t), () => null);
-
   const before = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
   const fileBefore = await readModeFile();
   const result = {
@@ -468,6 +640,7 @@ async function driveConsoleStatusAndMode(state) {
     afterRestoreHttp: null,
     afterRestoreModeFile: null,
     afterRestoreModeStatus: null,
+    restoreError: null,
     error: null,
   };
   if (before.status !== 200) {
@@ -475,66 +648,133 @@ async function driveConsoleStatusAndMode(state) {
     return result;
   }
 
-  const switchToChat = await httpJson(state.origin, '/api/mode', {
-    method: 'POST',
-    token: CONSOLE_TOKEN,
-    body: { mode: 'chatonly' },
-  });
-  result.switchToChatStatus = switchToChat.status;
-  if (switchToChat.status !== 200) {
-    result.error = `POST /api/mode chatonly failed: ${switchToChat.status}`;
-    return result;
+  let switched = false;
+  try {
+    const switchToChat = await httpJson(state.origin, '/api/mode', {
+      method: 'POST',
+      token: CONSOLE_TOKEN,
+      body: { mode: 'chatonly' },
+    });
+    result.switchToChatStatus = switchToChat.status;
+    if (switchToChat.status !== 200) {
+      result.error = `POST /api/mode chatonly failed: ${switchToChat.status}`;
+      return result;
+    }
+    switched = true;
+    const afterChat = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
+    const fileAfterChat = await readModeFile();
+    result.afterChatHttp = afterChat.status;
+    result.afterChatModeFile = fileAfterChat;
+    result.afterChatModeStatus = afterChat.json?.mode ?? null;
+  } catch (err) {
+    result.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (switched) {
+      try {
+        const restoreMimic = await httpJson(state.origin, '/api/mode', {
+          method: 'POST',
+          token: CONSOLE_TOKEN,
+          body: { mode: 'mimic' },
+        });
+        result.restoreMimicStatus = restoreMimic.status;
+        const afterRestore = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
+        const fileAfterRestore = await readModeFile();
+        result.afterRestoreHttp = afterRestore.status;
+        result.afterRestoreModeFile = fileAfterRestore;
+        result.afterRestoreModeStatus = afterRestore.json?.mode ?? null;
+        if (restoreMimic.status !== 200 || afterRestore.json?.mode !== 'mimic' || fileAfterRestore?.mode !== 'mimic') {
+          result.restoreError = `failed to restore mimic (http=${restoreMimic.status})`;
+        }
+      } catch (restoreErr) {
+        result.restoreError = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+      }
+    }
   }
-  const afterChat = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
-  const fileAfterChat = await readModeFile();
-  result.afterChatHttp = afterChat.status;
-  result.afterChatModeFile = fileAfterChat;
-  result.afterChatModeStatus = afterChat.json?.mode ?? null;
-
-  const restoreMimic = await httpJson(state.origin, '/api/mode', {
-    method: 'POST',
-    token: CONSOLE_TOKEN,
-    body: { mode: 'mimic' },
-  });
-  result.restoreMimicStatus = restoreMimic.status;
-  if (restoreMimic.status !== 200) {
-    result.error = `POST /api/mode mimic failed: ${restoreMimic.status}`;
-    return result;
-  }
-  const afterRestore = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
-  const fileAfterRestore = await readModeFile();
-  result.afterRestoreHttp = afterRestore.status;
-  result.afterRestoreModeFile = fileAfterRestore;
-  result.afterRestoreModeStatus = afterRestore.json?.mode ?? null;
 
   result.ok = Boolean(
-    afterChat.status === 200 &&
-    afterChat.json?.mode === 'chatonly' &&
-    fileAfterChat?.mode === 'chatonly' &&
-    afterRestore.status === 200 &&
-    afterRestore.json?.mode === 'mimic' &&
-    fileAfterRestore?.mode === 'mimic',
+    !result.error &&
+    !result.restoreError &&
+    result.afterChatHttp === 200 &&
+    result.afterChatModeStatus === 'chatonly' &&
+    result.afterChatModeFile?.mode === 'chatonly' &&
+    result.afterRestoreHttp === 200 &&
+    result.afterRestoreModeStatus === 'mimic' &&
+    result.afterRestoreModeFile?.mode === 'mimic',
   );
-  if (!result.ok) {
-    result.error = 'Mode transition mismatch between /api/status and data/mode.json';
+  if (!result.ok && !result.error) {
+    result.error = result.restoreError ?? 'Mode transition mismatch between /api/status and data/mode.json';
   }
   return result;
+}
+
+function readSettingsLists(settingsJson) {
+  const values = settingsJson?.values ?? settingsJson?.settings ?? settingsJson;
+  const allowGroups = values?.['allow.groups'] ?? values?.allow?.groups ?? null;
+  const rustGroups = values?.['rollout.rustGroups'] ?? values?.rollout?.rustGroups ?? null;
+  return {
+    allowGroups: Array.isArray(allowGroups) ? allowGroups.map(String) : null,
+    rustGroups: Array.isArray(rustGroups) ? rustGroups.map(String) : null,
+  };
 }
 
 async function driveConversationAdmission(state) {
   const env = isolatedEnv(state.installRoot);
   const target = 'group:4202';
-  const admit = await runCli(state.cliPath, ['conversation', 'admit', target, '--runtime-root', state.runtimeRoot, '--confirm'], env);
-  const admitParsed = parseLastJsonLine(admit.stdout);
-  const afterAdmit = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
-  const remove = await runCli(state.cliPath, ['conversation', 'remove', target, '--runtime-root', state.runtimeRoot, '--confirm'], env);
-  const removeParsed = parseLastJsonLine(remove.stdout);
-  const afterRemove = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
+  const targetId = '4202';
+  const getSettings = () => httpJson(state.origin, '/api/settings', { token: CONSOLE_TOKEN });
+
+  const beforeSettings = await getSettings();
+  const beforeLists = readSettingsLists(beforeSettings.json);
+  let admitted = false;
+  let admit = null;
+  let admitParsed = { parsed: null, parseError: null };
+  let afterAdmit = null;
+  let afterAdmitSettings = null;
+  let afterAdmitLists = null;
+  let remove = null;
+  let removeParsed = { parsed: null, parseError: null };
+  let afterRemove = null;
+  let afterRemoveSettings = null;
+  let afterRemoveLists = null;
+  let error = null;
+  let restoreError = null;
+
+  try {
+    admit = await runCli(state.cliPath, ['conversation', 'admit', target, '--runtime-root', state.runtimeRoot, '--confirm'], env);
+    admitParsed = parseLastJsonLine(admit.stdout);
+    admitted = admit.code === 0 && admitParsed.parsed?.ok === true;
+    afterAdmit = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
+    afterAdmitSettings = await getSettings();
+    afterAdmitLists = readSettingsLists(afterAdmitSettings.json);
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (admitted) {
+      try {
+        remove = await runCli(state.cliPath, ['conversation', 'remove', target, '--runtime-root', state.runtimeRoot, '--confirm'], env);
+        removeParsed = parseLastJsonLine(remove.stdout);
+        afterRemove = await httpJson(state.origin, '/api/status', { token: CONSOLE_TOKEN });
+        afterRemoveSettings = await getSettings();
+        afterRemoveLists = readSettingsLists(afterRemoveSettings.json);
+        if (remove.code !== 0 || removeParsed.parsed?.ok !== true) {
+          restoreError = `conversation remove failed (exit=${remove.code})`;
+        }
+      } catch (rmErr) {
+        restoreError = rmErr instanceof Error ? rmErr.message : String(rmErr);
+      }
+    }
+  }
+
   const admitJson = admitParsed.parsed;
   const removeJson = removeParsed.parsed;
   const ok = Boolean(
-    admit.code === 0 &&
-    remove.code === 0 &&
+    !error &&
+    !restoreError &&
+    beforeSettings.status === 200 &&
+    afterAdmitSettings?.status === 200 &&
+    afterRemoveSettings?.status === 200 &&
+    admit?.code === 0 &&
+    remove?.code === 0 &&
     !admitParsed.parseError &&
     !removeParsed.parseError &&
     admitJson?.ok === true &&
@@ -543,23 +783,40 @@ async function driveConversationAdmission(state) {
     admitJson.changed.includes('rollout.rustGroups') &&
     Array.isArray(removeJson?.revoked) &&
     removeJson.revoked.includes(target) &&
-    afterAdmit.status === 200 &&
-    afterRemove.status === 200,
+    afterAdmit?.status === 200 &&
+    afterRemove?.status === 200 &&
+    Array.isArray(beforeLists.allowGroups) &&
+    !beforeLists.allowGroups.includes(targetId) &&
+    Array.isArray(beforeLists.rustGroups) &&
+    !beforeLists.rustGroups.includes(target) &&
+    Array.isArray(afterAdmitLists?.allowGroups) &&
+    afterAdmitLists.allowGroups.includes(targetId) &&
+    Array.isArray(afterAdmitLists?.rustGroups) &&
+    afterAdmitLists.rustGroups.includes(target) &&
+    Array.isArray(afterRemoveLists?.allowGroups) &&
+    !afterRemoveLists.allowGroups.includes(targetId) &&
+    Array.isArray(afterRemoveLists?.rustGroups) &&
+    !afterRemoveLists.rustGroups.includes(target),
   );
   return {
     feature: 'conversation-admission',
     ok,
     target,
-    admitExit: admit.code,
+    beforeLists,
+    afterAdmitLists,
+    afterRemoveLists,
+    admitExit: admit?.code ?? null,
     admit: admitJson,
     admitParseError: admitParsed.parseError,
-    admitStderr: admit.stderr.trim(),
-    afterAdmitStatusHttp: afterAdmit.status,
-    removeExit: remove.code,
+    admitStderr: admit?.stderr.trim() ?? '',
+    afterAdmitStatusHttp: afterAdmit?.status ?? null,
+    removeExit: remove?.code ?? null,
     remove: removeJson,
     removeParseError: removeParsed.parseError,
-    removeStderr: remove.stderr.trim(),
-    afterRemoveStatusHttp: afterRemove.status,
+    removeStderr: remove?.stderr.trim() ?? '',
+    afterRemoveStatusHttp: afterRemove?.status ?? null,
+    error,
+    restoreError,
   };
 }
 
@@ -589,12 +846,9 @@ async function driveBackupAndSettings(state) {
   const tasks = await runCli(state.cliPath, ['tasks', 'list', '--runtime-root', state.runtimeRoot], env);
   const lifecycleStdout = lifecycle.stdout.trim();
   const tasksStdout = tasks.stdout.trim();
-  const ok = Boolean(
-    lifecycle.code === 0 &&
-    tasks.code === 0 &&
-    lifecycleStdout.length > 0 &&
-    tasksStdout.length > 0,
-  );
+  const lifecycleOk = lifecycle.code === 0 && /desired|running|state/i.test(lifecycleStdout);
+  const tasksOk = tasks.code === 0 && /task|backup|digest|none|no\s+tasks|\[\]/i.test(tasksStdout);
+  const ok = Boolean(lifecycleOk && tasksOk);
   return {
     feature: 'backup-and-settings',
     ok,
@@ -602,12 +856,13 @@ async function driveBackupAndSettings(state) {
     lifecycleStdout,
     tasksExit: tasks.code,
     tasksStdout,
-    error: ok ? null : 'lifecycle status or tasks list failed or returned empty stdout',
+    error: ok ? null : 'lifecycle status or tasks list failed or lacked expected structured state',
   };
 }
 
 async function cmdDrive(opts) {
   const state = await readState(opts);
+  await verifyOwnedRuntime(state, { requireAlive: true });
   const feature = required(opts, 'feature');
   const drivers = {
     'console-status-and-mode': driveConsoleStatusAndMode,
@@ -643,60 +898,28 @@ async function cmdDrive(opts) {
 
 async function cmdCleanup(opts) {
   const state = await readState(opts);
-  if (!state.runDir || !state.evidenceDir || !state.runToken) {
-    throw new Error('Refusing cleanup: state file missing runDir, evidenceDir, or runToken');
-  }
-  assertSafeRunDir(state.runDir, state.evidenceDir);
-
-  const markerPath = path.join(state.runDir, OWNER_MARKER);
-  let marker;
-  try {
-    marker = JSON.parse(await fs.readFile(markerPath, 'utf8'));
-  } catch {
-    throw new Error(`Refusing cleanup: missing or invalid ownership marker at ${markerPath}`);
-  }
-  if (
-    marker?.marker !== OWNER_MARKER_TAG ||
-    marker?.runToken !== state.runToken ||
-    normPath(marker?.runDir ?? '') !== normPath(state.runDir)
-  ) {
-    throw new Error(`Refusing cleanup: ownership marker mismatch at ${markerPath}`);
-  }
+  const { alive, safeRun, safeEvidence } = await verifyOwnedRuntime(state, { requireAlive: false });
 
   let killed = false;
-  if (state.pid && isAlive(state.pid)) {
-    const health = await httpJson(state.origin, '/api/health').catch(() => null);
-    const healthMatches = Boolean(
-      health?.status === 200 &&
-      health.json?.ok === true &&
-      health.json.pid === state.pid &&
-      health.json.port === state.port,
-    );
-    const currentStart = state.processStart ? processStartId(state.pid) : null;
-    const startMatches = Boolean(state.processStart && currentStart && currentStart === state.processStart);
-    if (!healthMatches && !startMatches) {
-      throw new Error(`Refusing cleanup: live PID ${state.pid} failed identity verification (stale or foreign process)`);
-    }
-    killed = killPidBestEffort(state.pid);
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && isAlive(state.pid)) {
-      await delay(50);
-    }
+  if (alive) {
+    const res = killVerifiedPid(state.pid, state.processStart);
+    killed = res.killed;
+    await waitForExit(state.pid, 5000);
   }
   const stillAlive = state.pid ? isAlive(state.pid) : false;
   if (stillAlive) {
-    throw new Error(`Refusing to remove ${state.runDir}: PID ${state.pid} is still alive`);
+    throw new Error(`Refusing to remove ${safeRun}: PID ${state.pid} is still alive`);
   }
-  await fs.rm(state.runDir, { recursive: true, force: true });
-  const evidenceExists = await fs.stat(state.evidenceDir).then((s) => s.isDirectory(), () => false);
+  await fs.rm(safeRun, { recursive: true, force: true });
+  const evidenceExists = await fs.stat(safeEvidence).then((s) => s.isDirectory(), () => false);
   const report = {
     ok: !stillAlive && evidenceExists,
     pid: state.pid,
     killed,
     stillAlive,
-    runDirRemoved: !(await fs.stat(state.runDir).then(() => true, () => false)),
+    runDirRemoved: !(await fs.stat(safeRun).then(() => true, () => false)),
     evidenceDirPreserved: evidenceExists,
-    evidenceDir: state.evidenceDir,
+    evidenceDir: safeEvidence,
   };
   console.log(JSON.stringify(report, null, 2));
   if (!report.ok) process.exit(1);

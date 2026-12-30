@@ -198,14 +198,18 @@ fn notify_turn(
                 format!("{}（{}）自动放弃", deadline, crate::local_time::label(&time))
             })
             .unwrap_or_else(|| "自动放弃已禁用".to_string());
+        let actions = if turn.finalization_claim().is_some() {
+            format!("私聊命令：放弃 {}（该回合已有终态声明，不可重试）", turn.code())
+        } else {
+            format!("私聊命令：放弃 {} / 重试 {}", turn.code(), turn.code())
+        };
         format!(
-            "[{}] 回合暂停：{}；回合码 {}；{}。私聊命令：放弃 {} / 重试 {}",
+            "[{}] 回合暂停：{}；回合码 {}；{}。{}",
             turn.key,
             turn.last_pause_reason,
             turn.code(),
             expiry,
-            turn.code(),
-            turn.code()
+            actions
         )
     };
     match private_notice(context, cfg, body, || {
@@ -4134,24 +4138,16 @@ mod tests {
     fn resolve_rejects_retry_for_paused_turn_with_finalization_claim_counterexample() {
         for (verdict, detail) in [
             ("cancel-requested", "turnTimeout"),
+            ("cancel-requested", "observationSleep"),
             ("completion-observed", "turn completed"),
         ] {
-            let root = crate::install_root::development_root(
+            let _fixture = crate::runtime::tests::runtime_fixture(
                 std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-resolve-")),
+                &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
+                &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
             );
-            for dir in ["config", "data", "resources", "user/dsh"] {
-                std::fs::create_dir_all(root.join(dir)).unwrap();
-            }
-            std::fs::write(
-                root.join("config/config.json"),
-                r#"{"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}"#,
-            )
-            .unwrap();
-            std::fs::write(
-                root.join("dependencies.json"),
-                r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
-            )
-            .unwrap();
+            let root = _fixture.path().to_path_buf();
+            std::fs::create_dir_all(root.join("user/dsh")).unwrap();
             std::fs::write(
                 root.join("data/social-v2.json"),
                 r#"{"conversations":{"group:1":{"agentToken":"old-token"}}}"#,
@@ -4197,26 +4193,16 @@ mod tests {
             let ended = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
             assert_eq!(ended.state, State::Resolved);
             assert_eq!(ended.resolution.as_deref(), Some("abandon"));
-            std::fs::remove_dir_all(root).unwrap();
         }
 
         // Control: paused send-unresolved turn without a finalization claim accepts confirmed retry.
-        let root = crate::install_root::development_root(
+        let _fixture = crate::runtime::tests::runtime_fixture(
             std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-resolve-ctrl-")),
+            &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
+            &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
         );
-        for dir in ["config", "data", "resources", "user/dsh"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        std::fs::write(
-            root.join("config/config.json"),
-            r#"{"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("dependencies.json"),
-            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
-        )
-        .unwrap();
+        let root = _fixture.path().to_path_buf();
+        std::fs::create_dir_all(root.join("user/dsh")).unwrap();
         std::fs::write(
             root.join("data/social-v2.json"),
             r#"{"conversations":{"group:1":{"agentToken":"old-token"}}}"#,
@@ -4240,7 +4226,158 @@ mod tests {
         let ended = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
         assert_eq!(ended.state, State::Resolved);
         assert_eq!(ended.resolution.as_deref(), Some("retry"));
-        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_command_rejects_retry_for_paused_turn_with_finalization_claim() {
+        use std::io::{Read, Write};
+        for (verdict, detail) in [
+            ("cancel-requested", "observationSleep"),
+            ("completion-observed", "turn completed"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let captured_bg = std::sync::Arc::clone(&captured);
+            let server = std::thread::spawn(move || {
+                listener.set_nonblocking(false).unwrap();
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = listener.accept() else { break };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    captured_bg.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let _fixture = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-owner-cmd-")),
+                &json!({"consoleToken":"synthetic-claim-token","ownerQQ":42,"allow":{"groups":[1]}}),
+                &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":format!("http://127.0.0.1:{port}")}),
+            );
+            let root = _fixture.path().to_path_buf();
+            std::fs::create_dir_all(root.join("user/dsh")).unwrap();
+            std::fs::write(
+                root.join("data/social-v2.json"),
+                r#"{"conversations":{"group:1":{"agentToken":"old-token"}}}"#,
+            )
+            .unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            let journal = crate::inbound::SharedJournal::new(Journal::open(&context).unwrap());
+            let rec = Recorder::begin(
+                &context,
+                "group:1",
+                "harness",
+                "atMention",
+                &crate::send_outbox::token_epoch("old-token"),
+                &[],
+                None,
+            )
+            .unwrap();
+            rec.attempt("rpc-1", "sid").unwrap();
+            rec.verified(verdict, detail).unwrap();
+            rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+            let code = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap().code().to_string();
+
+            for (idx, cmd) in [format!("重试 {code}"), format!("重试 {code} 确认")].into_iter().enumerate() {
+                let ev = crate::Event {
+                    post_type: "message".to_string(),
+                    message_type: "private".to_string(),
+                    user_id: Some(42),
+                    message_id: Some(json!(idx + 1)),
+                    raw_message: cmd.clone(),
+                    message: json!(cmd),
+                    ..Default::default()
+                };
+                assert!(owner_command(&context, &journal, &ev, &cmd, false).await.unwrap());
+                assert_eq!(
+                    crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap().state,
+                    State::Paused
+                );
+            }
+            let _ = server.join();
+            let replies = captured.lock().unwrap();
+            assert_eq!(replies.len(), 2, "expected 2 owner rejection replies for {verdict}/{detail}");
+            for raw_req in replies.iter() {
+                assert!(
+                    raw_req.contains("不能重试") && raw_req.contains(&format!("放弃 {code}")),
+                    "unexpected owner reply: {raw_req}"
+                );
+            }
+            drop(replies);
+
+            let abandon_cmd = format!("放弃 {code}");
+            let abandon_ev = crate::Event {
+                post_type: "message".to_string(),
+                message_type: "private".to_string(),
+                user_id: Some(42),
+                message_id: Some(json!(3)),
+                raw_message: abandon_cmd.clone(),
+                message: json!(abandon_cmd),
+                ..Default::default()
+            };
+            assert!(owner_command(&context, &journal, &abandon_ev, &abandon_cmd, false).await.unwrap());
+            let ended = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
+            assert_eq!(ended.state, State::Resolved);
+            assert_eq!(ended.resolution.as_deref(), Some("abandon"));
+            journal.drain().await;
+        }
+    }
+
+    #[test]
+    fn resolutions_settles_legacy_retry_with_finalization_claim_without_replay() {
+        let _fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-legacy-res-")),
+            &json!({"consoleToken":"synthetic-claim-token","allow":{"groups":[1]}}),
+            &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let root = _fixture.path().to_path_buf();
+        std::fs::create_dir_all(root.join("user/dsh")).unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            r#"{"conversations":{"group:1":{"agentToken":"epoch"}}}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = Journal::open(&context).unwrap();
+        let event = "group:1|message:19".to_string();
+        journal.record_received(&event, "group:1", "{}", 1).unwrap();
+        journal.mark_handled(std::slice::from_ref(&event), 2).unwrap();
+        let rec = Recorder::begin(
+            &context,
+            "group:1",
+            "harness",
+            "atMention",
+            &crate::send_outbox::token_epoch("epoch"),
+            std::slice::from_ref(&event),
+            None,
+        )
+        .unwrap();
+        rec.attempt("rpc-1", "sid").unwrap();
+        rec.verified("cancel-requested", "turnTimeout").unwrap();
+        rec.unknown("send-unresolved", "synthetic").unwrap();
+        rec.resolved("retry").unwrap();
+        let cfg = context.load_config().unwrap();
+        let pass = Pass { context: &context, cfg: &cfg };
+        let turns = crate::turn_ledger::read_turns(&context).unwrap();
+        pass.resolutions(&journal, &turns);
+        let stage = journal.stage_of(&event).unwrap();
+        let queued: Vec<String> = resume_queue()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.event_key.clone())
+            .filter(|k| k == &event)
+            .collect();
+        drop(journal);
+        assert_eq!(stage.as_deref(), Some("handled"));
+        assert!(queued.is_empty(), "claimed legacy retry must never enter replay queue: {queued:?}");
     }
 
     #[test]

@@ -25,6 +25,6 @@ Maintained source for verifying user-facing HER console and CLI behavior through
 ## Features
 
 - [Console status and mode](./console-status-and-mode.md) covers `/api/status`, `/api/mode`, and `data/mode.json` verification.
-- [Conversation admission](./conversation-admission.md) covers `her-cli conversation admit` and `remove` with `config/config.json` verification.
+- [Conversation admission](./conversation-admission.md) covers `her-cli conversation admit` and `remove` with checked settings store (`/api/settings`) verification.
 - [Turn recovery and pause](./turn-recovery-and-pause.md) covers `/api/turns` read-only inspection and paused-turn counts.
 - [Backup and settings](./backup-and-settings.md) covers `her-cli lifecycle status` and `her-cli tasks list` against a disposable runtime.

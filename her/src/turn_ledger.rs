@@ -3518,7 +3518,12 @@ mod tests {
             ("cancel-requested", "observationSleep"),
             ("completion-observed", "turn completed"),
         ] {
-            let (root, context) = ledger_root("finalization-claim-retry-");
+            let _fixture = crate::runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(mint_id("finalization-claim-retry-")),
+                &json!({"consoleToken":"synthetic-review-token-abcdefghij"}),
+                &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+            );
+            let context = RuntimeContext::from_root(_fixture.path()).unwrap();
             let turn = Recorder::begin(&context, "group:136", "harness", "atMention", "epoch", &[], None).unwrap();
             turn.attempt("rpc-1", "sid").unwrap();
             turn.verified(verdict, detail).unwrap();
@@ -3545,11 +3550,15 @@ mod tests {
             let resolved = read_turn(&context, &turn.id).unwrap().unwrap();
             assert_eq!(resolved.state, State::Resolved);
             assert_eq!(resolved.resolution.as_deref(), Some("abandon"));
-            std::fs::remove_dir_all(root).unwrap();
         }
 
         // Control: paused send-unresolved turn without a finalization claim still requires confirm:true then allows retry.
-        let (root, context) = ledger_root("finalization-claim-retry-control-");
+        let _fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(mint_id("finalization-claim-retry-control-")),
+            &json!({"consoleToken":"synthetic-review-token-abcdefghij"}),
+            &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(_fixture.path()).unwrap();
         let turn = Recorder::begin(&context, "group:136", "harness", "atMention", "epoch", &[], None).unwrap();
         turn.attempt("rpc-1", "sid").unwrap();
         turn.unknown("send-unresolved", "outbox unreadable").unwrap();
@@ -3564,7 +3573,6 @@ mod tests {
         let resolved = read_turn(&context, &turn.id).unwrap().unwrap();
         assert_eq!(resolved.state, State::Resolved);
         assert_eq!(resolved.resolution.as_deref(), Some("retry"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

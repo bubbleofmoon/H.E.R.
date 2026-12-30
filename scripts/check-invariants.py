@@ -99,11 +99,21 @@ CONN_OPEN_RE = re.compile(r"\b(?:Connection\s*::\s*open\w*|open_sqlite_read_only
 MEMORY_DB_CTX_RE = re.compile(r"memory\.db|RuntimeArea::Memory|\bmemory_db_path\b")
 EVOLUTION_DB_CTX_RE = re.compile(r"evolution\.db|\bevolution_db_path\b")
 INBOUND_DB_CTX_RE = re.compile(r"inbound\.db")
-CONVERSATIONS_DB_CTX_RE = re.compile(r"conversations\.db|crate::harness::store::DB\b")
+CONVERSATIONS_DB_CTX_RE = re.compile(r"conversations\.db|\b(?:crate::harness::)?store::DB\b")
 SEND_OUTBOX_LITERAL_RE = re.compile(r'send-outbox\.jsonl"')
 DB_CONST_RE = re.compile(
     r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*[^=]+=\s*"[^"]*(memory\.db|evolution\.db|inbound\.db|conversations\.db)"'
 )
+STORE_DB_USE_RE = re.compile(
+    r"\buse\s+crate::harness::store::(?:\{([^}]*)\}|(DB(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?))\s*;"
+)
+_ITEM_FN_HEADER_RE = re.compile(
+    r"(?:^|\n)(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+[A-Za-z_][A-Za-z0-9_]*"
+)
+_LET_BINDING_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=;]+)?\s*=\s*"
+)
+_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
 def _find_call_args_end(text: str, open_paren_idx: int) -> int:
@@ -125,28 +135,74 @@ def _find_call_args_end(text: str, open_paren_idx: int) -> int:
     return min(n, open_paren_idx + 240)
 
 
-def _scoped_db_context(text: str, call_start: int, open_paren_idx: int) -> str:
-    """Return the enclosing function body snippet up to the call plus its full argument list."""
-    args_end = _find_call_args_end(text, open_paren_idx)
-    # Limit lookback to at most 20 lines and never cross a previous top-level function closing brace.
+def _collect_store_db_aliases(text: str) -> set[str]:
+    aliases: set[str] = set()
+    for m in STORE_DB_USE_RE.finditer(text):
+        spec = m.group(1) if m.group(1) is not None else m.group(2)
+        for item in spec.split(","):
+            entry = item.strip()
+            am = re.fullmatch(r"DB(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?", entry)
+            if am:
+                aliases.add(am.group(1) or "DB")
+    return aliases
+
+
+def _find_stmt_end(text: str, start: int) -> int:
+    i = start
+    n = len(text)
+    while i < n:
+        lit_end = _match_any_literal(text, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        if text[i] == ";":
+            return i
+        i += 1
+    return n
+
+
+def _scoped_db_context(
+    non_test_code: str, masked_code: str, call_start: int, open_paren_idx: int
+) -> str:
+    """Return the call arguments plus any transitively referenced local let-binding RHS expressions."""
+    args_end = _find_call_args_end(non_test_code, open_paren_idx)
+    args_text = non_test_code[open_paren_idx:args_end]
+    masked_args = masked_code[open_paren_idx:args_end]
+
     line_start = call_start
     newlines = 0
-    while line_start > 0 and newlines < 20:
+    while line_start > 0 and newlines < 40:
         line_start -= 1
-        if text[line_start] == "\n":
+        if masked_code[line_start] == "\n":
             newlines += 1
-    prefix = text[line_start:call_start]
-    # Trim anything before the last top-level closing brace or fn header boundary.
+    masked_prefix = masked_code[line_start:call_start]
+    trim = 0
     last_fn = -1
-    for fm in re.finditer(r"\bfn\s+\w+", prefix):
+    for fm in _ITEM_FN_HEADER_RE.finditer(masked_prefix):
         last_fn = fm.start()
     if last_fn != -1:
-        prefix = prefix[last_fn:]
+        trim = last_fn
     else:
-        last_close = prefix.rfind("\n}")
+        last_close = masked_prefix.rfind("\n}")
         if last_close != -1:
-            prefix = prefix[last_close + 2 :]
-    return prefix + text[call_start:args_end]
+            trim = last_close + 2
+    scope_start = line_start + trim
+    prefix_raw = non_test_code[scope_start:call_start]
+    prefix_masked = masked_code[scope_start:call_start]
+
+    bindings: list[tuple[str, str, str]] = []
+    for lm in _LET_BINDING_RE.finditer(prefix_masked):
+        rhs_start = lm.end()
+        rhs_end = _find_stmt_end(prefix_raw, rhs_start)
+        bindings.append((lm.group(1), prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end]))
+
+    needed = set(_IDENT_RE.findall(masked_args))
+    chunks = [args_text]
+    for name, rhs_raw, rhs_masked in reversed(bindings):
+        if name in needed:
+            chunks.append(rhs_raw)
+            needed.update(_IDENT_RE.findall(rhs_masked))
+    return "\n".join(chunks)
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
 UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")
 REGRESSION_GATE_CYCLE_RE = re.compile(r"\b(?:persona_suggestions|playbook|hand_skills)\b")
@@ -603,6 +659,8 @@ def scan_repository(root: Path = ROOT) -> list[str]:
             db_consts: dict[str, str] = {}
             for cm in DB_CONST_RE.finditer(non_test_code):
                 db_consts[cm.group(1)] = cm.group(2)
+            for alias in _collect_store_db_aliases(non_test_code):
+                db_consts[alias] = "conversations.db"
             for idx, (lineno, line) in enumerate(lines):
                 if rel not in MODE_ALLOWLIST and MODE_EQ_RE.search(line):
                     findings.append(
@@ -620,7 +678,7 @@ def scan_repository(root: Path = ROOT) -> list[str]:
             for m in CONN_OPEN_RE.finditer(non_test_code):
                 lineno = non_test_code.count("\n", 0, m.start()) + 1
                 open_paren = m.end() - 1
-                ctx = _scoped_db_context(non_test_code, m.start(), open_paren)
+                ctx = _scoped_db_context(non_test_code, masked_code, m.start(), open_paren)
                 const_hits = {
                     db_name for ident, db_name in db_consts.items()
                     if re.search(rf"\b{re.escape(ident)}\b", ctx)

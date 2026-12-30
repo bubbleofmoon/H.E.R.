@@ -11,6 +11,7 @@ VARIABLES
   page,             \* Mounted editor at the start of the trace
   phase,            \* Event handler or outstanding continuation
   auth, returned,   \* Login status and replacement session
+  session, reqSession, \* Active browser session revision and in-flight r1 request revision
   epoch, pending,   \* liveSeqRef projected onto the first and latest polls
   misses,           \* consecutiveLiveFailuresRef saturated at the banner threshold
   entries,          \* Local drafts overlaid with the pending or settled write
@@ -22,7 +23,7 @@ VARIABLES
   beforeExpiry,     \* Unsaved input observed just before the login redirect
   leftDirty         \* Input still present when an ordinary route change runs
 
-vars == << page, phase, auth, returned, epoch, pending, misses, entries,
+vars == << page, phase, auth, returned, session, reqSession, epoch, pending, misses, entries,
            batch, saved, modal, outcome, notice, modeDraft, seen, staleRows,
            beforeExpiry, leftDirty >>
 
@@ -38,6 +39,8 @@ Init ==
   /\ phase = "ready"
   /\ auth = "authed"
   /\ returned = FALSE
+  /\ session = "s1"
+  /\ reqSession = "s1"
   /\ epoch = "r1"
   /\ pending = {"r1"}
   /\ misses = 0
@@ -62,7 +65,7 @@ Refresh ==
   /\ "r2" \notin pending
   /\ epoch' = "r2"
   /\ pending' = pending \cup {"r2"}
-  /\ UNCHANGED << page, phase, auth, returned, misses, entries, batch, saved,
+  /\ UNCHANGED << page, phase, auth, returned, session, reqSession, misses, entries, batch, saved,
                   modal, outcome, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 PublishPoll ==
@@ -73,7 +76,7 @@ PublishPoll ==
     /\ misses' = 0
     /\ staleRows' = (request # epoch)
     /\ seen' \in IF page = "overview" /\ modeDraft THEN {"expected", "changed"} ELSE {"expected"}
-    /\ UNCHANGED << page, phase, auth, returned, epoch, entries, batch, saved,
+    /\ UNCHANGED << page, phase, auth, returned, session, reqSession, epoch, entries, batch, saved,
                     modal, outcome, notice, modeDraft, beforeExpiry, leftDirty >>
 
 MissPoll ==
@@ -82,26 +85,24 @@ MissPoll ==
   /\ pending' = pending \ {epoch}
   /\ misses' = IF misses < 2 THEN misses + 1 ELSE 2
   /\ seen' = IF page = "overview" THEN "stale" ELSE seen
-  /\ UNCHANGED << page, phase, auth, returned, epoch, entries, batch, saved,
+  /\ UNCHANGED << page, phase, auth, returned, session, reqSession, epoch, entries, batch, saved,
                   modal, outcome, notice, modeDraft, staleRows, beforeExpiry, leftDirty >>
 
 IgnorePoll ==
   /\ "r1" \in pending
   /\ epoch = "r2"
   /\ pending' = pending \ {"r1"}
-  /\ UNCHANGED << page, phase, auth, returned, epoch, misses, entries, batch, saved,
-                  modal, outcome, notice, modeDraft, seen, beforeExpiry, leftDirty >>
-  /\ staleRows' = (entries' # entries)
+  /\ UNCHANGED << page, phase, auth, returned, session, reqSession, epoch, misses, entries, batch, saved,
+                  modal, outcome, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 \* --- apiRequest 401 callback, ConsoleRouter unmount and browser login ---
-\* A late 401 still redirects within the same session, even for an old liveSeq.
-\* Keep at most the old timer request across login. An earlier session can
-\* reject its own request but must not call the replacement session's handler.
+\* client.ts compares the request's session revision against the active session.
+\* A late 401 from an earlier session fails its own request without redirecting.
 Unauthorized ==
   /\ auth = "authed"
-  /\ ~returned
   /\ phase \notin {"away", "finished"}
   /\ pending # {} \/ phase \in {"checking", "writing", "reading"}
+  /\ reqSession = session
   /\ auth' = "expired_401"
   /\ phase' = "ready"
   /\ epoch' = "r2"
@@ -116,19 +117,20 @@ Unauthorized ==
   /\ saved' = {}
   /\ outcome' = "auth_401"
   /\ notice' = "failure"
-  /\ UNCHANGED << page, returned, seen, staleRows, leftDirty >>
+  /\ UNCHANGED << page, returned, session, reqSession, seen, staleRows, leftDirty >>
 
 Reconnect ==
   /\ auth = "expired_401"
   /\ auth' = "reconnecting"
-  /\ UNCHANGED << page, phase, returned, epoch, pending, misses, entries, batch, saved,
+  /\ UNCHANGED << page, phase, returned, session, reqSession, epoch, pending, misses, entries, batch, saved,
                   modal, outcome, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 EnterWorkbench ==
   /\ auth = "reconnecting"
   /\ returned' = TRUE
+  /\ session' = "s2"
   /\ auth' = "authed"
-  /\ UNCHANGED << page, phase, epoch, pending, misses, entries, batch, saved,
+  /\ UNCHANGED << page, phase, reqSession, epoch, pending, misses, entries, batch, saved,
                   modal, outcome, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 \* --- setDraft, saveDirtyPage and saveAll ---
@@ -139,7 +141,7 @@ Edit ==
     /\ misses = 0
     /\ entries[k] = "clean"
     /\ entries' = [entries EXCEPT ![k] = "dirty_draft"]
-    /\ UNCHANGED << page, phase, auth, returned, epoch, pending, misses, batch, saved,
+    /\ UNCHANGED << page, phase, auth, returned, session, reqSession, epoch, pending, misses, batch, saved,
                     modal, outcome, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 \* The registry sample has two protected rows. The model page has ordinary rows.
@@ -154,7 +156,7 @@ RequestSave ==
   /\ modal' = IF Protected THEN "open_unconfirmed" ELSE "closed"
   /\ outcome' = "none"
   /\ notice' = "none"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries,
                   modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 \* SecurityPage.toggleSecuritySwitch is independent of the settings batch.
@@ -163,7 +165,7 @@ RequestSwitch ==
   /\ page = "security"
   /\ phase' = "prompt"
   /\ modal' = "open_unconfirmed"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries, batch, saved,
                   outcome, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 ConfirmSave ==
@@ -173,7 +175,7 @@ ConfirmSave ==
   /\ modal' = "confirmed_submit"
   /\ phase' = IF page = "security" THEN "writing" ELSE "checking"
   /\ notice' = "none"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries, batch, saved,
                   outcome, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 \* executeSaveBatch checks every captured baseline. Settling a key deletes
@@ -185,7 +187,7 @@ RejectCheck ==
   /\ phase' = IF Protected THEN "prompt" ELSE "ready"
   /\ modal' = IF Protected THEN "open_unconfirmed" ELSE "closed"
   /\ notice' = "failure"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries, batch, saved,
                   outcome, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 PostBatch ==
@@ -195,7 +197,7 @@ PostBatch ==
   /\ phase' = "writing"
   /\ entries' = [k \in Keys |-> IF k \in batch THEN "saving" ELSE entries[k]]
   /\ outcome' = "none"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, batch, saved,
                   modal, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 \* Promise.all joins independent saveOne outcomes. A nonempty settled list
@@ -210,7 +212,7 @@ BatchReply ==
   /\ phase' = "reading"
   /\ epoch' = "r2"
   /\ pending' = pending \cap {"r1"}
-  /\ UNCHANGED << page, auth, returned, misses, entries, batch, modal,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, misses, entries, batch, modal,
                   notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 AllConflict ==
@@ -222,7 +224,7 @@ AllConflict ==
   /\ entries' = [k \in Keys |-> IF k \in batch THEN "failed_dirty" ELSE entries[k]]
   /\ phase' = IF Protected THEN "prompt" ELSE "ready"
   /\ modal' = IF Protected THEN "open_unconfirmed" ELSE "closed"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, batch, saved,
                   modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 SettleBatch ==
@@ -235,7 +237,7 @@ SettleBatch ==
   /\ notice' = IF saved = batch THEN "success" ELSE "failure"
   /\ phase' = IF Protected /\ saved # batch THEN "prompt" ELSE "ready"
   /\ modal' = IF Protected /\ saved # batch THEN "open_unconfirmed" ELSE "closed"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, batch, saved,
                   outcome, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 SwitchReply ==
@@ -246,7 +248,7 @@ SwitchReply ==
   /\ notice' = IF outcome' = "ok" THEN "success" ELSE "failure"
   /\ modal' = "closed"
   /\ phase' = "finished"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries, batch, saved,
                   modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 \* --- OverviewPage, useModeEditor and commitMode ---
@@ -256,7 +258,7 @@ EditMode ==
   /\ ~modeDraft
   /\ seen = "expected"
   /\ modeDraft' = TRUE
-  /\ UNCHANGED << page, phase, auth, returned, epoch, pending, misses, entries, batch,
+  /\ UNCHANGED << page, phase, auth, returned, session, reqSession, epoch, pending, misses, entries, batch,
                   saved, modal, outcome, notice, seen, staleRows, beforeExpiry, leftDirty >>
 
 PostMode ==
@@ -264,7 +266,7 @@ PostMode ==
   /\ modeDraft
   /\ seen = "expected"
   /\ phase' = "writing"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries, batch,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries, batch,
                   saved, modal, outcome, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 ModeReply ==
@@ -275,7 +277,7 @@ ModeReply ==
   /\ epoch' = "r2"
   /\ pending' = pending \cap {"r1"}
   /\ phase' = "reading"
-  /\ UNCHANGED << page, auth, returned, misses, entries, batch, saved, modal,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, misses, entries, batch, saved, modal,
                   notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 \* readLiveData follows the latest observation. A hard rejection wins even
@@ -288,7 +290,7 @@ ReadMode ==
   /\ notice' = IF outcome # "conflict_409" /\ seen' = "match" THEN "success" ELSE "failure"
   /\ modeDraft' = (notice' # "success")
   /\ phase' = "finished"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries, batch,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries, batch,
                   saved, modal, outcome, staleRows, beforeExpiry, leftDirty >>
 
 \* --- navigateWithGuard / useGuardedTab and ConfirmModal ---
@@ -297,7 +299,7 @@ TryLeave ==
   /\ phase' = IF Input # {} THEN "leave" ELSE "away"
   /\ modal' = IF phase' = "leave" THEN "open_unconfirmed" ELSE "closed"
   /\ leftDirty' = (phase' = "away" /\ Input # {})
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries, batch, saved,
                   outcome, notice, modeDraft, seen, staleRows, beforeExpiry >>
 
 DiscardAndLeave ==
@@ -308,7 +310,7 @@ DiscardAndLeave ==
   /\ modal' = "closed"
   /\ entries' = Empty
   /\ modeDraft' = FALSE
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, batch, saved,
                   outcome, notice, seen, staleRows, beforeExpiry, leftDirty >>
 
 Cancel ==
@@ -317,7 +319,7 @@ Cancel ==
   /\ modal = "open_unconfirmed"
   /\ phase' = "ready"
   /\ modal' = "closed"
-  /\ UNCHANGED << page, auth, returned, epoch, pending, misses, entries, batch, saved,
+  /\ UNCHANGED << page, auth, returned, session, reqSession, epoch, pending, misses, entries, batch, saved,
                   outcome, notice, modeDraft, seen, staleRows, beforeExpiry, leftDirty >>
 
 Done ==
@@ -359,6 +361,8 @@ TypeOK ==
   /\ phase \in {"ready", "prompt", "leave", "checking", "writing", "reading", "away", "finished"}
   /\ auth \in {"authed", "expired_401", "reconnecting"}
   /\ returned \in BOOLEAN
+  /\ session \in {"s1", "s2"}
+  /\ reqSession \in {"s1", "s2"}
   /\ epoch \in {"r1", "r2"}
   /\ pending \subseteq {"r1", "r2"}
   /\ misses \in 0..2

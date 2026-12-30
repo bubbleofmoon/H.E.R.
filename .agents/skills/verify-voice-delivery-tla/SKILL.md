@@ -27,11 +27,11 @@ Use **TLA+ / TLC** via `/statechart` to explore the order of guard checks, indep
 ## Coverage record
 
 - **Sync commit:** `34a298c8` (`her/verify-skills`)
-- **Baseline and deadlock freedom** — Full `TypeOK` exploration: 23,972 generated, 14,408 distinct, depth 22, `NoDeadlock: PASS`, `TypeOK: PASS`. Via `/statechart`: the generated bug-path chart draws 21 states and 18 arrows (over the chart budget). `LostReplyNeedsProof` and `AdmissionAndBudget` pass; 4 strict invariants fail on `34a298c8` code:
+- **Baseline and deadlock freedom** — Full `TypeOK` exploration: 44,756 generated, 26,344 distinct, depth 23, `NoDeadlock: PASS`, `TypeOK: PASS`. Via `/statechart`: the generated bug-path chart draws 21 states and 18 arrows (over the chart budget). `LostReplyNeedsProof` and `AdmissionAndBudget` pass; 4 strict invariants fail on `34a298c8` code:
   - `GuardRefusalPreserved` (4 steps): Chat `RecordMute` → `Admit` → `BeginItem` → `Finish` requests a failure notice after a local mute block.
   - `FallbackRequiresDefiniteFailure` (5 steps): Voice `Admit` → `Synthesize` → `LosePermission` → `VoiceGuard` → `DecideFallback` enters text fallback after permission withdrawal.
   - `NoMutedDispatch` (6 steps): Mimic forward `Admit` → `BeginItem` → `PassGuard` → `RecordMute` → `WriteAttempt` → `Dispatch` submits after mute onset.
-  - `AuthorityAtDispatch` (6 steps): Mimic forward `Admit` → `BeginItem` → `PassGuard` → `LosePermission` → `WriteAttempt` → `Dispatch` submits after permission withdrawal.
+  - `AuthorityAtDispatch` (6 steps): Mimic forward `Admit` → `BeginItem` → `PassGuard` → `LosePermission` → `WriteAttempt` → `Dispatch` submits after permission withdrawal (and disabling `sendVoice` between `VoiceGuard` and `Dispatch` is also reachable in 7 steps).
 - **Enum and reason reachability** — 85/85 declared enum, boolean and item-state probes reachable (59 via transitions, 26 satisfied in `Init`, 0 unreachable).
 - **Mutation results** — Both passing invariants caught: `LostReplyNeedsProof` (7 steps) and `AdmissionAndBudget` (1 step). Already-failing invariants are non-vacuous by their baseline traces; scratch mutations also produced distinct witnesses for `NoMutedDispatch` (6 steps, `RecordMute` before `PassGuard`) and `AuthorityAtDispatch` (6 steps, `LosePermission` before `PassGuard`), while `FallbackRequiresDefiniteFailure` (5 steps) and `GuardRefusalPreserved` (4 steps) hit the shorter baseline trace first.
 

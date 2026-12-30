@@ -6,7 +6,7 @@ Binding for subagents working on a ticket. Core rules live in `AGENTS.md`, `CODI
 
 - Read `AGENTS.md`, the nearest crate `AGENTS.md`, `docs/agents/rust-validation.md`, the matching vault spec (`C:/her-vault/.scratch/<feature>/spec.md`), the GitHub issue, `GLOSSARY.md`, and relevant ADRs.
 - Work only in the assigned worktree (`C:/her-wt/<ticket>`) on branch `her/<n>-<slug>` (`origin/main` or the coordinator's integration branch). Keep temporary files and validation output under `C:/her-orch/<ticket>/`.
-- Only the coordinator posts to GitHub, opens/merges PRs, or runs `scripts/ci-wait.py`. Workers never poll GitHub or wait for hosted CI; wait for background `cargo-slot.ps1` runs without polling.
+- Only the coordinator posts to GitHub or opens/merges PRs. Neither coordinators nor workers poll GitHub or wait for hosted CI; wait for background `cargo-slot.ps1` runs without polling.
 
 ## Execution and pre-review checks
 

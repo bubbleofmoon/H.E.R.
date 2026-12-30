@@ -607,18 +607,47 @@ class InvariantCheckTests(unittest.TestCase):
             "\n".join([
                 'fn list() { let _ = ["inbound.db", "conversations.db"]; }',
                 'fn cache() { let _ = rusqlite::Connection::open("cache.db"); }',
+                "fn adjacent_calls(root: &Path) {",
+                '    let first = Connection::open(root.join("inbound.db"));',
+                '    let second = Connection::open(root.join("cache.db"));',
+                "}",
             ]) + "\n",
         )
-        findings = mod.scan_repository(self.tmp)
-        joined = "\n".join(findings)
-        self.assertIn("her/src/prefixed_outbox.rs:1: send-outbox-direct-path:", joined)
-        self.assertIn("her/src/multiline_open.rs:2: inbound-db-direct-open:", joined)
-        self.assertIn("her/src/multiline_open.rs:4: conversations-db-direct-open:", joined)
-        self.assertIn("her/src/const_open.rs:5: inbound-db-direct-open:", joined)
-        self.assertIn("her/src/const_open.rs:9: conversations-db-direct-open:", joined)
-        self.assertIn("her/src/helper_open.rs:2: inbound-db-direct-open:", joined)
-        self.assertIn("her/src/helper_open.rs:3: conversations-db-direct-open:", joined)
-        self.assertNotIn("unrelated_adj.rs", joined)
+        self.write_src(
+            "her/src/store_import.rs",
+            "\n".join([
+                "use crate::harness::store::DB;",
+                "use crate::harness::store;",
+                "fn open_imported(root: &Path) {",
+                "    let p1 = root.join(DB);",
+                "    let _ = Connection::open(&p1);",
+                "    let p2 = root.join(store::DB);",
+                "    let _ = Connection::open(&p2);",
+                "}",
+                "fn fn_literal_between(root: &Path) {",
+                '    let p = root.join("inbound.db");',
+                '    let _note = "fn helper";',
+                "    let _ = Connection::open(&p);",
+                "}",
+            ]) + "\n",
+        )
+        findings = sorted(f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f)
+        expected_prefixes = sorted([
+            "her/src/const_open.rs:5: inbound-db-direct-open:",
+            "her/src/const_open.rs:9: conversations-db-direct-open:",
+            "her/src/helper_open.rs:2: inbound-db-direct-open:",
+            "her/src/helper_open.rs:3: conversations-db-direct-open:",
+            "her/src/multiline_open.rs:2: inbound-db-direct-open:",
+            "her/src/multiline_open.rs:4: conversations-db-direct-open:",
+            "her/src/prefixed_outbox.rs:1: send-outbox-direct-path:",
+            "her/src/store_import.rs:5: conversations-db-direct-open:",
+            "her/src/store_import.rs:7: conversations-db-direct-open:",
+            "her/src/store_import.rs:12: inbound-db-direct-open:",
+            "her/src/unrelated_adj.rs:4: inbound-db-direct-open:",
+        ])
+        self.assertEqual(len(findings), len(expected_prefixes), "\n".join(findings))
+        for actual, prefix in zip(findings, expected_prefixes):
+            self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
 
 
 if __name__ == "__main__":

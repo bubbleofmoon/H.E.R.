@@ -28,10 +28,11 @@ Always direct `/statechart` output to a scratch directory outside this repositor
 
 - **Sync commit:** `her/verify-skills` (post-`2536fcec` interrogate fixes)
 - **Baseline model-check result at sync commit:**
-  - `TypeOK`, `NoBlindReplayOnEffects`, `ConfirmedDeliveryNeverLost`, `FinalizationClaimPreserved`, `UnresolvedRetryRequiresConfirm`, `AttemptCrashNeverResumesWithoutConfirm`, and deadlock freedom hold across all 3,989 distinct reachable states (6,174 generated, depth 11).
-  - Reachability check on the TLC state graph confirms all four `pauseReason` values are reachable: `none`, `send-unresolved`, `harness-interrupted`, and `dsh-retired`.
-  - Pre-fix `FinalizationClaimPreserved` counterexample (6 states: `StartAttempt` -> `RecordCancelClaim` -> `Crash` with `outboxWritable = FALSE` -> `ReconcilePauseUnresolved` -> `OperatorRetryConfirmed`) is fixed by rejecting `retry` when `finalization_claim()` is present in `turn_recovery::resolve`, `turn_recovery::owner_command`, and `turn_ledger::try_resolve_paused`, plus guarding `resolutions()` replay.
-  - Mutation checks catch all three deliberate faults:
+  - `TypeOK`, `NoBlindReplayOnEffects`, `ConfirmedDeliveryNeverLost`, `FinalizationClaimPreserved`, `UnresolvedRetryRequiresConfirm`, `AttemptCrashNeverResumesWithoutConfirm`, and deadlock freedom hold across all 4,301 distinct reachable states (6,642 generated, depth 11) via `/statechart`.
+  - Reachability check confirms all four `pauseReason` values, the pre-fix claimed retry settling via `ApplyResolutionHandled` (`legacyClaimed = TRUE`), and the crash gap between `Recorder::applied()` and `hand_back()` (`ApplyResolutionReplay` -> `CrashBetweenApplyAndHandBack`, leaving an approved retry settled as `handled`).
+  - Pre-fix `FinalizationClaimPreserved` counterexample (6 states: `StartAttempt` -> `RecordCancelClaim` -> `Crash` with `outboxWritable = FALSE` -> `ReconcilePauseUnresolved` -> `OperatorResolveRetry`) is fixed by rejecting `retry` when `finalization_claim()` is present in `turn_recovery::resolve`, `turn_recovery::owner_command`, and `turn_ledger::try_resolve_paused`, plus guarding `resolutions()` replay for pre-fix claimed retries (`legacyClaimed = TRUE`).
+  - Mutation checks catch deliberate faults:
+    - Dropping `claim = "none"` from `ApplyResolutionReplay` violates `FinalizationClaimPreserved` on the `legacyClaimed` path (2 steps).
     - Dropping `claim = "none"` from `OperatorResolveRetry` violates `FinalizationClaimPreserved`.
     - Dropping `SendState = "none"` from `ReconcileResume` violates `NoBlindReplayOnEffects`.
     - Dropping `(pauseReason = "send-unresolved" => retryConfirmed)` from `OperatorResolveRetry` violates `UnresolvedRetryRequiresConfirm`.
@@ -42,8 +43,8 @@ Always direct `/statechart` output to a scratch directory outside this repositor
 
 ## Scope, bounds, and assumptions
 
-- **In scope:** one conversation turn across `turnKind` (`mimic_harness` | `chat_harness` | `historic_dsh`), one outbox batch item (`none` -> `attempted` -> `confirmed` | `not_committed` | `unknown`), one harness tool state (`none` | settled | unsettled), readable vs unreadable outbox at restart, finalization claim (`none` | `cancel_requested` | `cancel_observation_sleep` | `completion_observed`, including `completion_observed` preserving `failed` after settled tool or send effects), validity bit, `voided` flag, crash before ledger commit, crash at `HER_FAULT_EXIT_AFTER_RESUMED`, and split operator resolution (`OperatorConfirmRetry`, `OperatorResolveRetry` / `OperatorResolveAbandon` into `phase = "resolving"`, then `ApplyResolutionReplay` / `ApplyResolutionHandled`).
-- **Out of scope:** multi-turn/multi-batch attribution (`retained_send`), `observationSleep` wake-timer rearming, SQLite lock/WAL contention, OS crash mid-`fsync`, and concurrent mode switches.
+- **In scope:** one conversation turn across `turnKind` (`mimic_harness` | `chat_harness` | `historic_dsh`), one outbox batch item (`none` -> `attempted` -> `confirmed` | `not_committed` | `unknown`), one harness tool state (`none` | settled | unsettled), readable vs unreadable outbox at restart, finalization claim (`none` | `cancel_requested` | `cancel_observation_sleep` | `completion_observed`, including `completion_observed` preserving `failed` after settled tool or send effects), validity bit, `voided` flag, crash before ledger commit, crash at `HER_FAULT_EXIT_AFTER_RESUMED`, pre-fix persisted claimed retry (`legacyClaimed = TRUE`), and split operator resolution (`OperatorConfirmRetry`, `OperatorResolveRetry` / `OperatorResolveAbandon` into `phase = "resolving"`, `ApplyResolutionReplay` into `phase = "handoff"`, then `HandBackInbound` or `CrashBetweenApplyAndHandBack`, or `ApplyResolutionHandled`).
+- **Out of scope:** multi-turn/multi-batch attribution (`retained_send`), missing conversation-store rows or persisted terminal Harness store rows inside `reconcile_harness`, `observationSleep` wake-timer rearming, SQLite lock/WAL contention, OS crash mid-`fsync`, and concurrent mode switches.
 - **One indivisible step** in the model corresponds to one durable append/commit (`append_record`, `end_reconciled`, `unknown`, `try_resolve_paused`, or `settle_events`).
 
 ## Reading results and distinguishing bugs from model drift
@@ -57,4 +58,4 @@ Use `/statechart` to run the model and inspect the generated report and Mermaid 
 
 ## Keeping the sync commit honest
 
-Before advancing the **Sync commit** above, confirm every covered Rust function matches the TLA+ actions and guards, and verify the model catches a deliberate scratch mutation (for example, removing the `SendState \in {"unresolved", "unreadable"}` guard in `ReconcilePauseUnresolved` or removing `retryConfirmed` gating in `OperatorRetryConfirmed`).
+Before advancing the **Sync commit** above, confirm every covered Rust function matches the TLA+ actions and guards, and verify the model catches a deliberate scratch mutation (for example, removing the `SendState \in {"unresolved", "unreadable"}` guard in `ReconcilePauseUnresolved` or removing `retryConfirmed` gating in `OperatorResolveRetry`).

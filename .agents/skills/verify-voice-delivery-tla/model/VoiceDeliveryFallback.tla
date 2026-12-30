@@ -88,7 +88,7 @@ LosePermission ==
                  synth, textRoom, charged, onText, refusal>>
 
 DisableVoice ==
-  /\ phase = "voiceGuard"
+  /\ phase \in {"voiceGuard", "begin", "log", "dispatch"}
   /\ voiceTool
   /\ voiceTool' = FALSE
   /\ UNCHANGED <<inputs, authority, mute, items, reply, outputs, phase,
@@ -358,7 +358,7 @@ NoMutedDispatch ==
 AuthorityAtDispatch ==
   phase = "wire" =>
     /\ authority = "allowed"
-    /\ (Voice => voiceTool)
+    /\ ((Voice /\ ~onText) => voiceTool)
 
 LostReplyNeedsProof ==
   evidence # "none" =>

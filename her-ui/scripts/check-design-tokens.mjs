@@ -55,13 +55,13 @@ const SOURCE_RULES = [
 
 const INLINE_JSX_STYLE_RULE = {
   rule: 'inline-style',
-  pattern: /\bstyle\s*=\s*\{/,
+  pattern: /(?<![A-Za-z0-9_.-])(?<!\b(?:const|let|var)\s+)style\s*=\s*\{/,
   message: () => 'Inline style={{...}} attribute is forbidden under strict CSP.',
 };
 
 const INLINE_HTML_STYLE_RULE = {
   rule: 'inline-style',
-  pattern: /\bstyle\s*=/,
+  pattern: /(?<![A-Za-z0-9_-])style\s*=/,
   message: () => 'Inline style= attribute is forbidden under strict CSP.',
 };
 
@@ -128,6 +128,34 @@ function stripCssCommentsPreservingLines(content) {
   );
 }
 
+function stripJsCommentsPreservingLines(content) {
+  return content.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, (comment) =>
+    comment.replace(/[^\r\n]/g, ' '),
+  );
+}
+
+function stripHtmlCommentsPreservingLines(content) {
+  return content.replace(/<!--[\s\S]*?-->/g, (comment) =>
+    comment.replace(/[^\r\n]/g, ' '),
+  );
+}
+
+function collectMultilineRuleMatches(content, ruleDef, filePath) {
+  const violations = [];
+  const globalRegex = new RegExp(ruleDef.pattern.source, 'g');
+  for (const hit of content.matchAll(globalRegex)) {
+    const line = content.slice(0, hit.index ?? 0).split('\n').length;
+    violations.push({
+      file: filePath,
+      line,
+      rule: ruleDef.rule,
+      match: hit[0],
+      message: ruleDef.message(hit[0]),
+    });
+  }
+  return violations;
+}
+
 function normalizeDisplayPath(filePath) {
   return filePath.replaceAll('\\', '/');
 }
@@ -136,16 +164,8 @@ export function checkSourceContent(content, filePath) {
   const normalizedPath = normalizeDisplayPath(filePath);
   const lines = content.split(/\r?\n/);
   const violations = collectLineRuleMatches(lines, SOURCE_RULES, normalizedPath);
-  for (const hit of content.matchAll(/\bstyle\s*=\s*\{/g)) {
-    const line = content.slice(0, hit.index ?? 0).split('\n').length;
-    violations.push({
-      file: normalizedPath,
-      line,
-      rule: INLINE_JSX_STYLE_RULE.rule,
-      match: hit[0],
-      message: INLINE_JSX_STYLE_RULE.message(),
-    });
-  }
+  const stripped = stripJsCommentsPreservingLines(content);
+  violations.push(...collectMultilineRuleMatches(stripped, INLINE_JSX_STYLE_RULE, normalizedPath));
   return violations;
 }
 
@@ -153,16 +173,8 @@ export function checkHtmlContent(content, filePath) {
   const normalizedPath = normalizeDisplayPath(filePath);
   const lines = content.split(/\r?\n/);
   const violations = collectLineRuleMatches(lines, SOURCE_RULES, normalizedPath);
-  for (const hit of content.matchAll(/\bstyle\s*=/g)) {
-    const line = content.slice(0, hit.index ?? 0).split('\n').length;
-    violations.push({
-      file: normalizedPath,
-      line,
-      rule: INLINE_HTML_STYLE_RULE.rule,
-      match: hit[0],
-      message: INLINE_HTML_STYLE_RULE.message(),
-    });
-  }
+  const stripped = stripHtmlCommentsPreservingLines(content);
+  violations.push(...collectMultilineRuleMatches(stripped, INLINE_HTML_STYLE_RULE, normalizedPath));
   return violations;
 }
 

@@ -11,11 +11,9 @@ python -I scripts/scan-public.py
 
 `scripts/scan-public.py` enforces public-repo hygiene (secrets, digit runs of 7+, account-home paths, and quoted chat/session records) across tree, stdin, pushed blobs, and commit/tag messages; `.githooks/pre-push` runs it on every push. Post every issue, comment, or PR body through `scripts/gh-public.ps1` / `.sh` (never bare `gh` writes); the wrappers reject inline/stdin bodies, extra body files, `-F`/`-f`, attachments, and flags like `--web`/`--editor`/`--fill`, printing only finding kind and position.
 
-Install Python 3, Node.js 24 with its bundled npm and pinned gitleaks 8.30.0 for local tooling. Install Rust stable for native Cargo checks. See [Rust build and validation](docs/agents/rust-validation.md) for the hosted job matrix, native checks and isolated fixtures.
+Install Python 3, Node.js 24 with its bundled npm and pinned gitleaks 8.30.0 for local tooling. Install Rust stable for native Cargo checks. See [Rust build and validation](docs/agents/rust-validation.md) for the local validation gate, native checks and isolated fixtures.
 
 Guard self-tests (`test_scan_public.py`, `test_pre_push_hook.py`, `test_gh_public.py`, `test_gh_public_py.py`, `test_check_repo.py` under `scripts/tests/`) require gitleaks on `PATH` or `HER_GITLEAKS` (exit 3 `scanner-missing` without it; exit 4 `gh-failed` on `gh` failure). Install pinned gitleaks via `python -I scripts/ci/install-gitleaks.py <dir>`.
-
-Coordinators run `scripts/ci-wait.py` for rate-limited GitHub API waits (budget rules: `docs/agents/coordinator.md`; test: `python -I scripts/tests/test_ci_wait.py`).
 
 Fixtures use short synthetic account identifiers. Numeric scan exceptions must
 name a specific file/value and explain the non-account meaning. Secret scan
