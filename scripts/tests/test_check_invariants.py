@@ -974,6 +974,130 @@ class InvariantCheckTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("her/src/deep_parens.rs:3: memory-db-direct-open:", findings[0])
 
+    def test_r9_cross_binding_helper_guard_and_complexity_regressions(self):
+        import time
+
+        mod = load_module()
+        self.write_src(
+            "her/src/r9_cases.rs",
+            "\n".join([
+                'const DB: &str = "inbound.db";',
+                "fn var_ext_arg(root: &Path) {",
+                '    let mut p = root.join("memory");',
+                '    let ext = "db";',
+                "    p.set_extension(ext);",
+                "    let _ = Connection::open(p);",
+                "}",
+                "fn var_move_ext(root: &Path) {",
+                '    let p = root.join("memory");',
+                "    let mut q = p;",
+                '    q.set_extension("db");',
+                "    let _ = Connection::open(q);",
+                "}",
+                "fn expect_msg_and_mut(root: &Path) {",
+                '    let mut p = root.join("memory").canonicalize().expect("path");',
+                '    p.set_extension("db");',
+                "    let _ = Connection::open(p);",
+                "}",
+                "fn const_and_mut(root: &Path) {",
+                '    let mut p = root.join("data").join(DB);',
+                '    p.push("");',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn runtime_area_and_mut(ctx: &RuntimeContext) {",
+                '    let mut p = ctx.resolve_path(RuntimeArea::Memory, "sqlite", PathIntent::WriteFile).unwrap();',
+                '    p.set_extension("db");',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn tuple_and_mut(root: &Path) {",
+                '    let (mut p, _tag) = (root.join("memory"), "cache");',
+                '    p.set_extension("db");',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn match_guard_and_short_circuit(root: &Path, flag: bool) {",
+                '    let mut p = root.join("memory.db");',
+                '    let _ = matches!(false, true if p.set_extension("bak"));',
+                "    let _ = Connection::open(p);",
+                '    let mut q = root.join("memory.db");',
+                '    let _ = flag && q.set_extension("bak");',
+                "    let _ = Connection::open(&q);",
+                '    let mut r = root.join("memory.db");',
+                '    let _c = || r.set_file_name("cache");',
+                "    let _ = Connection::open(r);",
+                "}",
+                "fn if_let_tuple_shadow(flag: bool) {",
+                '    let p = "memory.db";',
+                '    if let (p, true) = ("cache", flag) {};',
+                "    let _ = Connection::open(p);",
+                "}",
+                "fn seq_ext_strip(root: &Path, flag: bool) {",
+                '    let mut p = root.join("memory.tar.gz");',
+                '    p.set_extension("");',
+                "    if flag {",
+                '        p.set_extension("db");',
+                "    }",
+                "    let _ = Connection::open(p);",
+                "}",
+                "fn block_rhs_mut(root: &Path) {",
+                '    let mut p = root.join("memory");',
+                '    let q = { p.set_extension("db"); p };',
+                "    let _ = Connection::open(q);",
+                "    let r = {",
+                '        let mut s = root.join("memory");',
+                '        s.set_extension("db");',
+                "        s",
+                "    };",
+                "    let _ = Connection::open(&r);",
+                "}",
+                "fn immutable_with_ext(root: &Path) {",
+                '    let p = root.join("memory").with_extension("db");',
+                "    let _ = Connection::open(&p);",
+                "}",
+            ]) + "\n",
+        )
+        findings = sorted(f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f)
+        expected = sorted([
+            "her/src/r9_cases.rs:6: memory-db-direct-open:",
+            "her/src/r9_cases.rs:12: memory-db-direct-open:",
+            "her/src/r9_cases.rs:17: memory-db-direct-open:",
+            "her/src/r9_cases.rs:22: inbound-db-direct-open:",
+            "her/src/r9_cases.rs:27: memory-db-direct-open:",
+            "her/src/r9_cases.rs:32: memory-db-direct-open:",
+            "her/src/r9_cases.rs:37: memory-db-direct-open:",
+            "her/src/r9_cases.rs:40: memory-db-direct-open:",
+            "her/src/r9_cases.rs:43: memory-db-direct-open:",
+            "her/src/r9_cases.rs:48: memory-db-direct-open:",
+            "her/src/r9_cases.rs:56: memory-db-direct-open:",
+            "her/src/r9_cases.rs:61: memory-db-direct-open:",
+            "her/src/r9_cases.rs:67: memory-db-direct-open:",
+            "her/src/r9_cases.rs:71: memory-db-direct-open:",
+        ])
+        self.assertEqual(len(findings), len(expected), "\n".join(findings))
+        for actual, prefix in zip(findings, expected):
+            self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
+
+        # Verify linear time on long uninitialized typed let comment (no ReDoS).
+        redos = f'fn r() {{\n    let p: /* {"x" * 2000} */ PathBuf;\n    p = PathBuf::from("cache.db");\n    let _ = Connection::open(&p);\n}}\n'
+        self.write_src("her/src/r9_redos.rs", redos)
+        t0 = time.monotonic()
+        mod.scan_repository(self.tmp)
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        # Verify nested block bindings do not grow context quadratically.
+        nested = "fn n() {\n    " + ("let p = { " * 100) + '"memory.db"' + (" ; p }" * 100) + ";\n    let _ = Connection::open(p);\n}\n"
+        masked = mod.mask_literals_preserving_lines(nested)
+        m = mod.CONN_OPEN_RE.search(masked)
+        assert m is not None
+        ctx = mod._scoped_db_context(nested, masked, m.start(), m.end() - 1)
+        self.assertLess(len(ctx), 1000, len(ctx))
+
+        # Verify dense same-line lets/opens remain fast.
+        dense = "fn d() {\n" + ("let a = 1; " * 200) + ('Connection::open("cache"); ' * 200) + "\n}\n"
+        self.write_src("her/src/r9_dense.rs", dense)
+        t1 = time.monotonic()
+        mod.scan_repository(self.tmp)
+        self.assertLess(time.monotonic() - t1, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

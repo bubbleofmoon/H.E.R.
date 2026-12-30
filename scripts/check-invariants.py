@@ -119,21 +119,33 @@ STORE_DB_USE_RE = re.compile(
 _ITEM_FN_HEADER_RE = re.compile(
     r"(?:^|\n)[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+[A-Za-z_][A-Za-z0-9_]*"
 )
-_LET_BINDING_RE = re.compile(
-    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=;]+)?\s*="
+_LET_BINDING_START_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)"
 )
-_LET_TUPLE_RE = re.compile(
-    r"\blet\s+\(([^()]+)\)(?:\s*:\s*[^=;]+)?\s*="
+_LET_TUPLE_START_RE = re.compile(
+    r"\blet\s+\(([^()]+)\)"
 )
+_COND_LET_PREFIX_RE = re.compile(r"\b(?:if|while)\s+$")
 _ASSIGN_RE = re.compile(
     r"(?<![=!<>])\b([A-Za-z_][A-Za-z0-9_]*)\s*=(?![=>])"
 )
 _PATH_MUT_RE = re.compile(
     r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(push|set_file_name|set_extension)\s*\("
 )
+_WITH_EXT_RE = re.compile(r"\.\s*with_extension\s*\(")
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_RAW_EVIDENCE_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+_SIMPLE_INIT_RE = re.compile(
+    r"^\s*(?:&\s*)?"
+    r"(?:(?:std::path::)?(?:PathBuf::from|Path::new)\s*\(\s*(?:(?:b?r#*\"[^\"]*\"#*|b?\"(?:\\.|[^\"\\])*\")\s*)?\)"
+    r"|[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*to_path_buf\s*\(\s*\))?)"
+    r"(?:\s*\.\s*(?:join\s*\(\s*(?:b?r#*\"[^\"]*\"#*|b?\"(?:\\.|[^\"\\])*\")\s*\)"
+    r"|to_path_buf\s*\(\s*\)|clone\s*\(\s*\)|as_path\s*\(\s*\)|to_owned\s*\(\s*\)))*"
+    r"\s*$"
+)
 _MAX_FALLBACK_STEMS = 64
 _MAX_FALLBACK_EXTS = 16
+_MAX_EXT_STRIP_STEPS = 3
 
 
 def _find_call_args_end(text: str, open_paren_idx: int) -> int:
@@ -189,14 +201,44 @@ def _find_stmt_end(text: str, start: int, *, stop_at_arm: bool = False) -> int:
     return n
 
 
+def _find_let_eq(masked: str, start: int) -> int | None:
+    """Linear-time scan past optional `: Type` annotation to top-level `=`; None if absent."""
+    n = len(masked)
+    i = start
+    while i < n and masked[i].isspace():
+        i += 1
+    if i >= n:
+        return None
+    if masked[i] == ":":
+        i += 1
+        depth = 0
+        while i < n:
+            ch = masked[i]
+            if ch in "([{<":
+                depth += 1
+            elif ch in ")]}>":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if ch == "=":
+                    return i if (i + 1 >= n or masked[i + 1] not in ("=", ">")) else None
+                if ch == ";":
+                    return None
+            i += 1
+        return None
+    if masked[i] == "=" and (i + 1 >= n or masked[i + 1] not in ("=", ">")):
+        return i
+    return None
+
+
 class _VarEvent(NamedTuple):
     pos: int
     end_pos: int
-    kind: str  # "let" | "assign" | "mut"
+    kind: str  # "let" | "let_tuple" | "assign" | "mut"
     name: str
     method: str
     raw: str
     masked: str
+    conditional_let: bool = False
 
 
 def _rust_set_extension(path: PurePosixPath, ext: str) -> PurePosixPath | None:
@@ -238,6 +280,13 @@ def _extract_string_literals(raw: str) -> list[str]:
     return lits
 
 
+def _extract_evidence_tokens(raw: str, masked: str) -> set[str]:
+    """Extract deduplicated string literals and identifier/qualified-path tokens (avoids nested-slice bloat)."""
+    out: set[str] = {f'"{lit}"' for lit in _extract_string_literals(raw)}
+    out.update(_RAW_EVIDENCE_TOKEN_RE.findall(masked))
+    return out
+
+
 def _is_single_string_arg(raw: str) -> str | None:
     if len(raw) < 2 or raw[0] != "(" or raw[-1] != ")":
         return None
@@ -268,17 +317,29 @@ def _same_scope_to_call(pos: int, depths: list[int]) -> bool:
     return depths[pos] == call_depth and min(depths[pos:]) >= call_depth
 
 
+def _is_standalone_stmt(prefix_masked: str, ev: _VarEvent) -> bool:
+    before = prefix_masked[: ev.pos].rstrip()
+    if before and before[-1] not in (";", "{", "}"):
+        return False
+    after = prefix_masked[ev.end_pos :].lstrip()
+    return after.startswith(";")
+
+
 def _eval_straight_line(fwd: list[_VarEvent]) -> set[str] | None:
     """Fold a straight-line same-scope `let` + literal mutations; return None to fall back."""
+    if not _SIMPLE_INIT_RE.match(fwd[0].raw):
+        return None
     init_lits = _extract_string_literals(fwd[0].raw)
     if init_lits:
         cur = PurePosixPath(init_lits[0])
         for seg in init_lits[1:]:
             cur = cur / seg
         keep_init_raw = False
+        has_concrete_base = True
     else:
         cur = PurePosixPath("_")
         keep_init_raw = True
+        has_concrete_base = False
     for ev in fwd[1:]:
         arg = _is_single_string_arg(ev.raw)
         if arg is None:
@@ -286,12 +347,16 @@ def _eval_straight_line(fwd: list[_VarEvent]) -> set[str] | None:
         try:
             if ev.method == "push":
                 cur = cur / arg
+                has_concrete_base = True
             elif ev.method == "set_file_name":
                 if not arg or arg in (".", ".."):
                     return None
                 cur = cur.parent / arg
                 keep_init_raw = False
+                has_concrete_base = True
             elif ev.method == "set_extension":
+                if not has_concrete_base:
+                    return None
                 updated = _rust_set_extension(cur, arg)
                 if updated is None:
                     return None
@@ -302,30 +367,70 @@ def _eval_straight_line(fwd: list[_VarEvent]) -> set[str] | None:
             return None
     result = {f'"{cur.as_posix()}"'}
     if keep_init_raw:
-        result.add(fwd[0].raw)
+        result.update(_extract_evidence_tokens(fwd[0].raw, fwd[0].masked))
     return result
 
 
-def _eval_conservative_fallback(fwd: list[_VarEvent]) -> set[str]:
-    """Emit deduplicated raw evidence plus bounded stem x extension combinations."""
-    out: set[str] = set()
+def _pool_conservative_fallback(all_events: list[_VarEvent], args_raw: str, args_masked: str) -> set[str]:
+    """Emit deduplicated token evidence plus bounded pooled stem x extension combinations."""
+    out: set[str] = set(_extract_evidence_tokens(args_raw, args_masked))
     stems: list[str] = []
     seen_stems: set[str] = set()
     exts: list[str] = []
     seen_exts: set[str] = set()
-    for ev in fwd:
-        out.add(ev.raw)
-        lits = _extract_string_literals(ev.raw)
+
+    def add_stem(lit: str) -> None:
+        if lit not in seen_stems and len(stems) < _MAX_FALLBACK_STEMS:
+            seen_stems.add(lit)
+            stems.append(lit)
+
+    def add_ext(lit: str) -> None:
+        if lit not in seen_exts and len(exts) < _MAX_FALLBACK_EXTS:
+            seen_exts.add(lit)
+            exts.append(lit)
+
+    def scan_with_ext(raw_s: str, mask_s: str) -> None:
+        for wm in _WITH_EXT_RE.finditer(mask_s):
+            open_idx = wm.end() - 1
+            end_idx = _find_call_args_end(raw_s, open_idx)
+            for lit in _extract_string_literals(raw_s[open_idx:end_idx]):
+                add_ext(lit)
+
+    scan_with_ext(args_raw, args_masked)
+    for lit in _extract_string_literals(args_raw):
+        add_stem(lit)
+
+    ext_arg_idents: set[str] = set()
+    for ev in all_events:
         if ev.kind == "mut" and ev.method == "set_extension":
+            ext_arg_idents.update(_IDENT_RE.findall(ev.masked))
+
+    for ev in all_events:
+        out.update(_extract_evidence_tokens(ev.raw, ev.masked))
+        lits = _extract_string_literals(ev.raw)
+        if (ev.kind == "mut" and ev.method == "set_extension") or (
+            ev.kind in ("let", "assign") and ev.name in ext_arg_idents
+        ):
             for lit in lits:
-                if lit not in seen_exts and len(exts) < _MAX_FALLBACK_EXTS:
-                    seen_exts.add(lit)
-                    exts.append(lit)
+                add_ext(lit)
         else:
+            scan_with_ext(ev.raw, ev.masked)
             for lit in lits:
-                if lit not in seen_stems and len(stems) < _MAX_FALLBACK_STEMS:
-                    seen_stems.add(lit)
-                    stems.append(lit)
+                add_stem(lit)
+
+    # If any empty extension (`set_extension("")`) was seen, also add iteratively stripped stems.
+    if "" in seen_exts:
+        for stem in list(stems):
+            cur = PurePosixPath(stem)
+            for _ in range(_MAX_EXT_STRIP_STEPS):
+                stripped = _rust_set_extension(cur, "")
+                if stripped is None or stripped == cur:
+                    break
+                cur = stripped
+                text = cur.as_posix()
+                out.add(f'"{text}"')
+                add_stem(text)
+
     for stem in stems:
         base = PurePosixPath(stem)
         for ext in exts:
@@ -366,29 +471,37 @@ def _scoped_db_context(
     depths = _brace_depths(prefix_masked)
 
     events: list[_VarEvent] = []
-    let_spans: list[tuple[int, int]] = []
-    for lm in _LET_BINDING_RE.finditer(prefix_masked):
-        let_spans.append((lm.start(), lm.end()))
-        rhs_start = lm.end()
+    let_eq_positions: set[int] = set()
+    for lm in _LET_BINDING_START_RE.finditer(prefix_masked):
+        eq_pos = _find_let_eq(prefix_masked, lm.end())
+        if eq_pos is None:
+            continue
+        let_eq_positions.add(eq_pos)
+        rhs_start = eq_pos + 1
         rhs_end = _find_stmt_end(prefix_raw, rhs_start)
         if rhs_end >= len(prefix_raw):
             continue
+        is_cond = bool(_COND_LET_PREFIX_RE.search(prefix_masked[: lm.start()]))
         events.append(
-            _VarEvent(lm.start(), rhs_end, "let", lm.group(1), "", prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end])
+            _VarEvent(lm.start(), rhs_end, "let", lm.group(1), "", prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end], is_cond)
         )
-    for tm in _LET_TUPLE_RE.finditer(prefix_masked):
-        let_spans.append((tm.start(), tm.end()))
-        rhs_start = tm.end()
+    for tm in _LET_TUPLE_START_RE.finditer(prefix_masked):
+        eq_pos = _find_let_eq(prefix_masked, tm.end())
+        if eq_pos is None:
+            continue
+        let_eq_positions.add(eq_pos)
+        rhs_start = eq_pos + 1
         rhs_end = _find_stmt_end(prefix_raw, rhs_start)
         if rhs_end >= len(prefix_raw):
             continue
+        is_cond = bool(_COND_LET_PREFIX_RE.search(prefix_masked[: tm.start()]))
         raw_rhs = prefix_raw[rhs_start:rhs_end]
         mask_rhs = prefix_masked[rhs_start:rhs_end]
         for name in _IDENT_RE.findall(tm.group(1)):
             if name != "_":
-                events.append(_VarEvent(tm.start(), rhs_end, "let", name, "", raw_rhs, mask_rhs))
+                events.append(_VarEvent(tm.start(), rhs_end, "let_tuple", name, "", raw_rhs, mask_rhs, is_cond))
     for am in _ASSIGN_RE.finditer(prefix_masked):
-        if any(s <= am.start() < e for s, e in let_spans):
+        if (am.end() - 1) in let_eq_positions:
             continue
         rhs_start = am.end()
         rhs_end = _find_stmt_end(prefix_raw, rhs_start, stop_at_arm=True)
@@ -405,25 +518,45 @@ def _scoped_db_context(
         )
     events.sort(key=lambda item: item.pos, reverse=True)
 
+    # Fixed-point reverse dependency closure so inner mutations inside block initializers are found.
     needed = set(_IDENT_RE.findall(masked_args))
+    shadowed_same_scope: set[str] = set()
+    selected: dict[int, _VarEvent] = {}
+    changed = True
+    while changed:
+        changed = False
+        cur_needed = set(needed)
+        cur_shadowed: set[str] = set()
+        for idx, ev in enumerate(events):
+            if ev.name not in cur_needed:
+                continue
+            if ev.name in cur_shadowed:
+                continue
+            if idx not in selected:
+                selected[idx] = ev
+                before_len = len(needed)
+                needed.update(_IDENT_RE.findall(ev.masked))
+                if len(needed) > before_len:
+                    changed = True
+            if ev.kind == "let" and not ev.conditional_let and _same_scope_to_call(ev.pos, depths):
+                cur_shadowed.add(ev.name)
+                shadowed_same_scope.add(ev.name)
+
     per_var_events: dict[str, list[_VarEvent]] = {}
-    for ev in events:
-        if ev.name in needed:
-            per_var_events.setdefault(ev.name, []).append(ev)
-            if ev.kind == "let" and _same_scope_to_call(ev.pos, depths):
-                needed.discard(ev.name)
-            needed.update(_IDENT_RE.findall(ev.masked))
+    for ev in sorted(selected.values(), key=lambda item: item.pos):
+        per_var_events.setdefault(ev.name, []).append(ev)
 
     out: set[str] = set()
-    for rev_list in per_var_events.values():
-        fwd = list(reversed(rev_list))
+    fallback_events: list[_VarEvent] = []
+    for fwd in per_var_events.values():
         if not any(ev.kind == "mut" for ev in fwd):
-            out.update(ev.raw for ev in fwd)
+            fallback_events.extend(fwd)
             continue
         if (
             len(fwd) >= 2
             and fwd[0].kind == "let"
-            and all(ev.kind == "mut" for ev in fwd[1:])
+            and not fwd[0].conditional_let
+            and all(ev.kind == "mut" and _is_standalone_stmt(prefix_masked, ev) for ev in fwd[1:])
             and _same_scope_to_call(fwd[0].pos, depths)
             and "{" not in prefix_masked[fwd[0].pos :]
             and "}" not in prefix_masked[fwd[0].pos :]
@@ -432,8 +565,9 @@ def _scoped_db_context(
             if folded is not None:
                 out.update(folded)
                 continue
-        out.update(_eval_conservative_fallback(fwd))
+        fallback_events.extend(fwd)
 
+    out.update(_pool_conservative_fallback(fallback_events, args_text, masked_args))
     return "\n".join([args_text, *sorted(out)])
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
 UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")
