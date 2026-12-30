@@ -1757,10 +1757,14 @@ pub(crate) fn resolve_owner_approval_command(
     };
     let current = match crate::social_state::mode_stamp_now(context) {
         Ok(current) => current,
-        Err(
-            crate::social_state::SocialError::Storage(_)
-            | crate::social_state::SocialError::Unavailable(_),
-        ) => return OwnerApprovalOutcome::Pending("owner mode is unavailable".to_string()),
+        Err(crate::social_state::SocialError::Unavailable(_)) => {
+            return OwnerApprovalOutcome::Pending("owner mode is unavailable".to_string());
+        }
+        Err(crate::social_state::SocialError::Storage(ref msg))
+            if msg.contains("unavailable") =>
+        {
+            return OwnerApprovalOutcome::Pending("owner mode is unavailable".to_string());
+        }
         Err(_) => return OwnerApprovalOutcome::NotCommand,
     };
     if &current != admitted {

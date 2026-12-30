@@ -2125,7 +2125,11 @@ fn snapshot_live_from_conn(conn: &Connection) -> Result<LiveSnapshot, String> {
 }
 
 pub(crate) fn snapshot_live(context: &RuntimeContext) -> Result<LiveSnapshot, String> {
-    let live = snapshot_live_with(context, open_read_only_migrated, false)?;
+    snapshot_live_with(context, open_read_only_migrated, false)
+}
+
+pub(crate) fn snapshot_live_validated(context: &RuntimeContext) -> Result<LiveSnapshot, String> {
+    let live = snapshot_live(context)?;
     access::validate_metadata_snapshot(&live)?;
     Ok(live)
 }

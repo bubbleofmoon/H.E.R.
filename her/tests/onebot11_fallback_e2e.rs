@@ -526,7 +526,7 @@ fn onebot11_fallback_adapter_e2e() {
         },
         "tasks": disabled_tasks(),
         "backends": {"mcpRustBridge": false},
-        "rollout": {"rustGroups": []}
+        "rollout": {}
     });
 
     let (console_child, console_port) = start_console(Duration::from_secs(15), |port| {
@@ -738,7 +738,7 @@ fn t570_onebot11_readiness_fails_on_disconnect_and_recovers_on_reconnect() {
         },
         "tasks": disabled_tasks(),
         "backends": {"mcpRustBridge": false},
-        "rollout": {"rustGroups": []}
+        "rollout": {}
     });
 
     let (console_child, console_port) = start_console(Duration::from_secs(15), |port| {

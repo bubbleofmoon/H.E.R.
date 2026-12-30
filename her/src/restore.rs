@@ -1128,7 +1128,7 @@ fn stop_and_replace(
             Some(crate::turn_ledger::snapshot_retaining_access(context).map_err(Step::Refused)?)
         }
         ReplaceMode::Forward { memory_only, .. } if !*memory_only => {
-            Some(crate::turn_ledger::snapshot_live(context).map_err(Step::Refused)?)
+            Some(crate::turn_ledger::snapshot_live_validated(context).map_err(Step::Refused)?)
         }
         ReplaceMode::Rollback { pair: Some((_, persisted)) } => Some((*persisted).clone()),
         _ => None,

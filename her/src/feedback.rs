@@ -51,7 +51,7 @@ fn acquire(context: &RuntimeContext) -> Result<Gate, Failure> {
 }
 
 enum AttemptError {
-    Retry,
+    Retry(Failure),
     Fail(Failure),
 }
 
@@ -61,10 +61,10 @@ fn retry_feedback<T>(mut op: impl FnMut() -> Result<T, AttemptError>) -> Result<
         match op() {
             Ok(value) => return Ok(value),
             Err(AttemptError::Fail(error)) => return Err(error),
-            Err(AttemptError::Retry) if std::time::Instant::now() < deadline => {
+            Err(AttemptError::Retry(_)) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(AttemptError::Retry) => return Err(unavailable()),
+            Err(AttemptError::Retry(error)) => return Err(error),
         }
     }
 }
@@ -72,6 +72,12 @@ fn retry_feedback<T>(mut op: impl FnMut() -> Result<T, AttemptError>) -> Result<
 /// Moves a damaged store aside (same directory, atomic rename) without sleeping under gates.
 fn quarantine_once(context: &RuntimeContext) -> Result<(), AttemptError> {
     let stamp = crate::local_time::utc_stamp();
+    let failed = || {
+        (
+            503,
+            "feedback store is damaged and could not be backed up; it was left unchanged".to_string(),
+        )
+    };
     for attempt in 0..100 {
         let name = if attempt == 0 {
             format!("{FILE}.corrupt-{stamp}")
@@ -81,14 +87,13 @@ fn quarantine_once(context: &RuntimeContext) -> Result<(), AttemptError> {
         match context.rename_file_once(RuntimeArea::Data, FILE, &name) {
             Ok(()) => return Ok(()),
             Err(crate::runtime::OnceRenameError::AlreadyExists) => continue,
-            Err(crate::runtime::OnceRenameError::Retry) => return Err(AttemptError::Retry),
+            Err(crate::runtime::OnceRenameError::Retry) => {
+                return Err(AttemptError::Retry(failed()));
+            }
             Err(crate::runtime::OnceRenameError::Fatal) => break,
         }
     }
-    Err(AttemptError::Fail((
-        503,
-        "feedback store is damaged and could not be backed up; it was left unchanged".to_string(),
-    )))
+    Err(AttemptError::Fail(failed()))
 }
 
 /// Entries of the store, JS `readFeedbackEntries`: a missing file is an empty list; a file that is
@@ -98,7 +103,7 @@ fn read_locked_once(context: &RuntimeContext) -> Result<Vec<Value>, AttemptError
         Ok(Some(text)) => Some(text),
         Ok(None) => return Ok(Vec::new()),
         Err(crate::runtime::OptionalTextNoWaitError::Retry(_)) => {
-            return Err(AttemptError::Retry);
+            return Err(AttemptError::Retry(unavailable()));
         }
         // Unreadable as text: damaged (not UTF-8) only if the bytes themselves can be read.
         Err(crate::runtime::OptionalTextNoWaitError::Fatal("runtime file is invalid")) => {
@@ -125,14 +130,12 @@ fn write_locked_once(context: &RuntimeContext, list: &[Value]) -> Result<(), Att
     let mut text = serde_json::to_string_pretty(&Value::Array(list.to_vec()))
         .map_err(|e| AttemptError::Fail((500, format!("serialize feedback: {e}"))))?;
     text.push('\n');
+    let failed = || (500, "feedback store write failed; the entry was not saved".to_string());
     context
         .write_feedback_once(text.as_bytes())
         .map_err(|error| match error {
-            crate::runtime::OnceWriteError::Retry => AttemptError::Retry,
-            crate::runtime::OnceWriteError::Fatal => AttemptError::Fail((
-                500,
-                "feedback store write failed; the entry was not saved".to_string(),
-            )),
+            crate::runtime::OnceWriteError::Retry => AttemptError::Retry(failed()),
+            crate::runtime::OnceWriteError::Fatal => AttemptError::Fail(failed()),
         })
 }
 
