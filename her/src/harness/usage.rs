@@ -2026,6 +2026,44 @@ mod tests {
         assert_eq!(daily_tokens_for_day(&reopened, &fixture.cfg, yesterday_ms), 900);
     }
 
+    #[cfg(windows)]
+    const SHARING_VIOLATION: i32 = windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32;
+
+    #[cfg(windows)]
+    fn exclusive_ledger(path: &std::path::Path, mut on_contention: impl FnMut()) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let error = match std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(path) {
+                Ok(file) => return Ok(file),
+                Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => error,
+                Err(error) => return Err(error),
+            };
+            on_contention();
+            std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_usage_ledger_guard_reports_persistent_and_unrelated_errors() {
+        let fixture = Fixture::new("ledger-guard", json!({}), 1);
+        let path = fixture.root.join("data/guard");
+        let missing = exclusive_ledger(&path, || panic!("retried missing file")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        std::fs::write(&path, b"").unwrap();
+        let _reader = std::fs::File::open(&path).unwrap();
+        let mut attempts = 0;
+        let error = exclusive_ledger(&path, || attempts += 1).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(SHARING_VIOLATION));
+        assert!(attempts > 0, "expected a retry before reporting persistent contention");
+    }
+
     #[test]
     fn unreadable_usage_ledger_returns_err_while_missing_or_empty_returns_ok_zero() {
         let fixture = Fixture::new("unreadable", json!({}), 1);
@@ -2061,13 +2099,13 @@ mod tests {
 
         #[cfg(windows)]
         {
-            use std::os::windows::fs::OpenOptionsExt;
-            let exclusive = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(0)
-                .open(&ledger_path)
-                .unwrap();
+            let mut reader = Some(std::fs::File::open(&ledger_path).unwrap());
+            let exclusive = exclusive_ledger(&ledger_path, || drop(reader.take())).unwrap();
+            assert!(reader.is_none(), "shared reader must block the first exclusive open");
+            assert_eq!(
+                std::fs::File::open(&ledger_path).unwrap_err().raw_os_error(),
+                Some(SHARING_VIOLATION),
+            );
             let meta_while_locked = std::fs::symlink_metadata(&ledger_path).unwrap();
             assert_eq!(meta_while_locked.len(), meta_before.len());
             assert_eq!(meta_while_locked.modified().ok(), meta_before.modified().ok());

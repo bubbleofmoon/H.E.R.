@@ -28,14 +28,39 @@ static ORDINARY_CHECKS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphor
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_POLICY_CHECKS)));
 const VALID_FOR_MS: i64 = 24 * 60 * 60 * 1000;
 
-pub(crate) fn try_acquire_policy_check(context: &RuntimeContext) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+#[cfg(test)]
+pub(crate) fn try_acquire_policy_check(
+    context: &RuntimeContext,
+) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+    acquire_policy_check(context, "")
+}
+
+fn acquire_policy_check(
+    context: &RuntimeContext,
+    #[cfg(test)] turn: &str,
+) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
     let checks = match &context.scenario {
-        Some(binding) => binding.upgrade().ok_or("unavailable")?.policy_checks.clone(),
+        Some(binding) => {
+            let Some(scenario) = binding.upgrade() else {
+                #[cfg(test)]
+                observe(context, turn, "binding-expired");
+                return Err("unavailable");
+            };
+            scenario.policy_checks.clone()
+        }
         None => ORDINARY_CHECKS.clone(),
     };
     checks.try_acquire_owned().map_err(|err| match err {
-        tokio::sync::TryAcquireError::Closed => "unavailable",
-        tokio::sync::TryAcquireError::NoPermits => "busy",
+        tokio::sync::TryAcquireError::Closed => {
+            #[cfg(test)]
+            observe(context, turn, "permit-closed");
+            "unavailable"
+        }
+        tokio::sync::TryAcquireError::NoPermits => {
+            #[cfg(test)]
+            observe(context, turn, "busy");
+            "busy"
+        }
     })
 }
 
@@ -626,6 +651,79 @@ pub(crate) fn before_commit() {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum PreflightControl {
+    Clean,
+    Slow,
+    Read,
+    Withdrawn,
+    Stale,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CheckpointTrace {
+    control: Option<PreflightControl>,
+    turn: Option<&'static str>,
+    // Leaf lock, always last after any store or fixture locks. Never held across calls.
+    pub(crate) events: std::sync::Mutex<Vec<&'static str>>,
+}
+
+#[cfg(test)]
+impl CheckpointTrace {
+    pub(crate) fn for_preflight(control: PreflightControl) -> Self {
+        Self {
+            control: Some(control),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_turn(turn: &'static str) -> Self {
+        Self {
+            turn: Some(turn),
+            ..Self::default()
+        }
+    }
+
+    fn preflight(
+        &self,
+        control: PreflightControl,
+        wait: std::sync::mpsc::Receiver<()>,
+        mut binding: Binding,
+        context: &RuntimeContext,
+        key: &str,
+    ) -> Result<Option<Policy>, PolicyError> {
+        self.record("", "entered");
+        match control {
+            PreflightControl::Slow => {
+                // No settings handle or conversation gate has been acquired.
+                // Disconnection is sticky, including for a late worker.
+                let _ = wait.recv();
+                self.record("", "released");
+            }
+            PreflightControl::Read => return Err(PolicyError::Read),
+            PreflightControl::Withdrawn => return Err(PolicyError::Withdrawn),
+            PreflightControl::Stale => binding.policy.clear(),
+            PreflightControl::Clean => {}
+        }
+        binding.preflight(context, key)
+    }
+
+    pub(crate) fn record(&self, turn: &str, event: &'static str) {
+        if self.turn.is_none_or(|target| target == turn) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+}
+
+#[cfg(test)]
+fn observe(context: &RuntimeContext, turn: &str, event: &'static str) {
+    if let Some(trace) = context.checkpoint_trace.upgrade() {
+        trace.record(turn, event);
+    }
+}
+
 pub(super) enum Admission {
     Skip(&'static str),
     Discard(String, &'static str),
@@ -636,10 +734,28 @@ impl Store {
     pub(super) fn candidate(&self, request: &TurnRequest) -> Result<Admission, String> {
         use Admission::{Discard, Ready, Skip};
         let key = &request.conversation;
+        let early = |status| {
+            #[cfg(test)]
+            observe(
+                &self.context,
+                &request.id,
+                match status {
+                    "absent" => "skip-absent",
+                    "invalid" => "skip-invalid",
+                    "pending" => "skip-pending",
+                    "stale" => "skip-stale",
+                    "interrupted" => "skip-interrupted",
+                    "cancelled" => "skip-cancelled",
+                    "failed" => "skip-failed",
+                    _ => "skip-unknown",
+                },
+            );
+            Skip(status)
+        };
         let raw = {
             let db = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
             if !installed(&db).map_err(|_| STORAGE_ERROR)? {
-                return Ok(Skip("absent"));
+                return Ok(early("absent"));
             }
             let row: Option<(Option<String>, bool, bool)> = db
                 .query_row(
@@ -653,10 +769,10 @@ impl Store {
                 .map_err(|_| STORAGE_ERROR)?;
             match row {
                 Some((Some(raw), _, _)) => raw,
-                Some((_, true, _)) => return Ok(Skip("invalid")),
-                Some((_, _, true)) => return Ok(Skip("pending")),
+                Some((_, true, _)) => return Ok(early("invalid")),
+                Some((_, _, true)) => return Ok(early("pending")),
                 _ => {
-                    return Ok(Skip(
+                    return Ok(early(
                         match preparation::last(&db, key)?.map(|p| p.outcome).as_deref() {
                             Some("ready") => "stale",
                             Some("unknown") => "interrupted",
@@ -669,15 +785,23 @@ impl Store {
             }
         };
         let Ok(packet) = serde_json::from_str::<Candidate>(&raw) else {
+            #[cfg(test)]
+            observe(&self.context, &request.id, "discard-invalid");
             return Ok(Discard(raw, "invalid"));
         };
         if packet.expires <= now_ms() {
+            #[cfg(test)]
+            observe(&self.context, &request.id, "discard-expired");
             return Ok(Discard(raw, "expired"));
         }
         if packet.checksum()? != packet.checksum {
+            #[cfg(test)]
+            observe(&self.context, &request.id, "discard-invalid");
             return Ok(Discard(raw, "invalid"));
         }
         if packet.binding.generation.as_ref() != Some(&request.generation) {
+            #[cfg(test)]
+            observe(&self.context, &request.id, "generation-stale");
             return Ok(Skip("stale"));
         }
         // Optional policy reads can retry a settings WAL transition for many
@@ -695,7 +819,11 @@ impl Store {
             }
             Skip(status)
         };
-        let permit = match try_acquire_policy_check(&self.context) {
+        let permit = match acquire_policy_check(
+            &self.context,
+            #[cfg(test)]
+            &request.id,
+        ) {
             Ok(permit) => permit,
             Err("busy") => return Ok(missed("busy")),
             Err(status) => return Ok(Skip(status)),
@@ -704,17 +832,56 @@ impl Store {
         let key = key.clone();
         let binding = packet.binding.clone();
         let (send, receive) = std::sync::mpsc::sync_channel(1);
+        // Only the admission worker can consume the control. Dropping the sole
+        // sender on any exit releases a blocked read before EvalServers drains
+        // the worker's permit, including during unwinding.
+        #[cfg(test)]
+        let (_release, probe) = context.checkpoint_trace.upgrade()
+            .and_then(|trace| trace.control.map(|control| {
+                let (release, wait) = std::sync::mpsc::channel();
+                (release, (trace, control, wait))
+            }))
+            .unzip();
         if std::thread::Builder::new()
             .name("checkpoint-policy".into())
             .spawn(move || {
                 let _permit = permit;
+                #[cfg(test)]
+                if let Some((trace, control, wait)) = probe {
+                    let result = trace.preflight(control, wait, binding, &context, &key);
+                    trace.record("", match &result {
+                        Ok(Some(_)) => "worker-ready",
+                        Ok(None) => "worker-stale",
+                        Err(PolicyError::Read) => "worker-read",
+                        Err(_) => "worker-policy",
+                    });
+                    let _ = send.send(result);
+                    return;
+                }
                 let _ = send.send(binding.preflight(&context, &key));
             })
             .is_err()
         {
+            #[cfg(test)]
+            observe(&self.context, &request.id, "launch");
             return Ok(missed("unavailable"));
         }
-        Ok(match receive.recv_timeout(Duration::from_millis(75)) {
+        let received = receive.recv_timeout(Duration::from_millis(75));
+        #[cfg(test)]
+        if let Some(trace) = self.context.checkpoint_trace.upgrade() {
+            let event = match &received {
+                Ok(Ok(Some(_))) => "ready",
+                Ok(Ok(None)) => "stale",
+                Ok(Err(PolicyError::Read)) => "read",
+                Ok(Err(PolicyError::PolicyChanged)) => "changed",
+                Ok(Err(PolicyError::StoreReplaced)) => "replaced",
+                Ok(Err(PolicyError::Withdrawn)) => "withdrawn",
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => "timeout",
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => "disconnected",
+            };
+            trace.record(&request.id, event);
+        }
+        Ok(match received {
             Ok(Ok(Some(policy))) => Ready(raw, Box::new(packet), Box::new(policy)),
             Ok(Ok(None)) => Discard(raw, "stale"),
             Ok(Err(PolicyError::Read)) => missed("unavailable"),
@@ -765,7 +932,7 @@ pub(super) fn adopt(
         .map_err(|_|STORAGE_ERROR)? != 1 {
         return Ok(("stale", None));
     }
-    append(
+    let appended = append(
         known,
         tx,
         session,
@@ -773,6 +940,17 @@ pub(super) fn adopt(
         None,
         "checkpoint",
         candidate.checkpoint,
-    )?;
+    );
+    #[cfg(test)]
+    observe(
+        context,
+        turn,
+        if appended.is_ok() {
+            "append-ok"
+        } else {
+            "append-error"
+        },
+    );
+    appended?;
     Ok((outcome, approval))
 }

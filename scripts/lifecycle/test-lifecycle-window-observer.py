@@ -57,7 +57,7 @@ function Get-CimInstance {
 }
 & $Observer -FixtureRoot $Root -Ready (Join-Path $Root 'ready') -Done (Join-Path $Root 'done') -Output (Join-Path $Root 'result.json') -MaxSeconds 5
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-''')
+''', encoding='utf-8')
     native = root/'libuser32.dll.so'
     if os.name != 'nt': subprocess.run(['cc','-shared','-fPIC','-x','c','-o',str(native),'-'],input='''
 int EnumWindows(void *callback, void *data) { return 0; }
@@ -77,8 +77,8 @@ void *GetForegroundWindow(void) { return 0; }
             env['TICKET27_NATIVE_FAILURE']='1'
             env['LD_LIBRARY_PATH']=str(root)+os.pathsep+env.get('LD_LIBRARY_PATH','')
         result = subprocess.run(['powershell.exe' if os.name == 'nt' else 'pwsh', '-NoProfile', '-File', str(harness), str(observer), str(root)],
-                                text=True, capture_output=True, env=env, timeout=15, **hidden())
-        report = (root/'result.json').read_text() if (root/'result.json').exists() else '<no report>'
+                                text=True, encoding='utf-8', errors='replace', capture_output=True, env=env, timeout=15, **hidden())
+        report = (root/'result.json').read_text(encoding='utf-8', errors='replace') if (root/'result.json').exists() else '<no report>'
         assert (result.returncode == 0) == (expected == 0), (case, result.returncode, result.stdout, result.stderr, report)
         if case == 'native-failure': assert 'EnumWindows' in result.stderr and 'DllNotFoundException' not in result.stderr, result.stderr
         print(case+': observer result verified')
@@ -121,7 +121,7 @@ $results.denied=$message
 $results | ConvertTo-Json | Write-Output
 ''', encoding='utf-8')
     run = subprocess.run(['powershell.exe' if os.name == 'nt' else 'pwsh', '-NoProfile', '-File', str(root/'identity.ps1'), str(root/'identity.cs')],
-                         text=True, capture_output=True, timeout=60, **hidden())
+                         text=True, encoding='utf-8', errors='replace', capture_output=True, timeout=60, **hidden())
     assert run.returncode == 0, (run.returncode, run.stdout, run.stderr)
     import json
     got = json.loads(run.stdout)
@@ -160,7 +160,7 @@ function Get-CimInstance {
 exit $LASTEXITCODE
 ''', encoding='utf-8')
     result = subprocess.run(['powershell.exe' if os.name == 'nt' else 'pwsh', '-NoProfile', '-File', str(harness), str(observer), str(root)],
-                            text=True, capture_output=True, timeout=30, **hidden())
+                            text=True, encoding='utf-8', errors='replace', capture_output=True, timeout=30, **hidden())
     assert result.returncode == 1 and 'win32=5' in result.stderr, (result.returncode, result.stdout, result.stderr)
     report = json.loads((root/'result.json').read_text(encoding='utf-8'))
     assert 'identity unavailable: pid=101' in report['error'] and report['done'] is False and 'samples' in report, report

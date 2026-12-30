@@ -14,6 +14,8 @@ pub(crate) use crate::faithfulness_eval::{
     FaithfulnessThresholds, Gate1Checks, RuntimeChecks, ScenarioCategory, ScenarioObservation,
     ScenarioOperation, ShadowRunThresholds,
 };
+#[cfg(test)]
+use crate::harness::store::extraction::CheckpointTrace;
 use crate::runtime::RuntimeContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -101,6 +103,25 @@ pub(crate) enum PreflightProbe {
     ChangedBinding,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CompactionControl {
+    #[default]
+    Verified,
+    CompletedWithHistoryMiss,
+    FailHistory,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct CompactionProbe {
+    control: CompactionControl,
+    // Single writer under CASE_SLOTS, outside store gates. History readers only use get().
+    second_turn: std::sync::OnceLock<()>,
+    outcome: std::sync::OnceLock<(bool, Option<RelationshipMiss>, usize)>,
+    polled: std::sync::OnceLock<()>,
+}
+
 /// Shared only by clones of one disposable runtime. Log writers themselves hold
 /// runtime contexts, so the link from a context back to its scenario must be weak.
 pub(crate) struct ScenarioContext {
@@ -121,6 +142,8 @@ pub(crate) struct ScenarioContext {
     /// gate, other mutex, I/O or wait while held. A scenario checks each
     /// exercise before the next turn.
     missed_checkpoint: Mutex<Option<(String, String)>>,
+    #[cfg(test)]
+    compaction_probe: Option<Arc<CompactionProbe>>,
     /// Same leaf order as missed_checkpoint. Read after the turn and before
     /// another admission. Oracle roots do not share the exercise's key.
     relationship: std::sync::OnceLock<RelationshipExercise>,
@@ -215,6 +238,13 @@ pub(crate) async fn observe_relationship(
 }
 
 impl ScenarioContext {
+    #[cfg(test)]
+    pub(crate) fn fail_compaction_history(&self) -> bool {
+        self.compaction_probe.as_ref().is_some_and(|probe| {
+            probe.control == CompactionControl::FailHistory && probe.second_turn.get().is_some()
+        })
+    }
+
     fn exercise(&self, key: &str) -> Option<&RelationshipExercise> {
         self.relationship.get().filter(|e| e.key == key)
     }
@@ -557,6 +587,8 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
             #[cfg(test)]
             preflight_probe: None,
             missed_checkpoint: Mutex::new(None),
+            #[cfg(test)]
+            compaction_probe: None,
             relationship: Default::default(),
             alerts,
             writer: Default::default(),
@@ -1175,6 +1207,7 @@ async fn run_single_scenario(
     compact: Option<&str>,
     names: &[String],
     #[cfg(test)] busy_checkpoint: Option<ScenarioOperation>,
+    #[cfg(test)] checkpoint_trace: std::sync::Weak<CheckpointTrace>,
 ) -> Result<CaseAssessment, String> {
     let scenario = &corpus.scenarios[idx];
     // Inside the unwind boundary, released before EvalServers::finish.
@@ -1277,6 +1310,10 @@ async fn run_single_scenario(
             if scenario.operation == CompactionAuditRecovery {
                 simulate_compaction_drop(&ctx)?;
                 servers.clear_scenario_captures(Vec::new());
+                #[cfg(test)]
+                if let Some(probe) = &servers.scenario.compaction_probe {
+                    probe.second_turn.set(()).unwrap();
+                }
             } else {
                 let scale = if scenario.operation == BudgetCompaction {
                     model_fixture::budget_dimensions(scenario.route_history_cap_tokens).1
@@ -1414,7 +1451,31 @@ async fn run_single_scenario(
         | ScenarioOperation::CompactBudgetTurn => {}
     }
 
+    // Bind only the measured admission. Preparation also reads policy.
+    #[cfg(test)]
+    let ctx = {
+        let mut ctx = ctx;
+        if scenario.operation == BudgetCompaction {
+            ctx.checkpoint_trace = checkpoint_trace;
+        }
+        ctx
+    };
     let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+    #[cfg(test)]
+    if servers
+        .scenario
+        .compaction_probe
+        .as_ref()
+        .is_some_and(|probe| probe.control == CompactionControl::CompletedWithHistoryMiss)
+    {
+        assert!(out.is_completed());
+        note_relationship(
+            &ctx,
+            &key,
+            out.turn_id.as_deref().unwrap(),
+            RelationshipMiss::History,
+        );
+    }
     let miss = servers
         .scenario
         .take_relationship(&key, out.turn_id.as_deref())?;
@@ -1429,11 +1490,19 @@ async fn run_single_scenario(
     let submitted = reqs.iter().rposition(|r| !r.is_summary);
     match scenario.operation {
         CompactionAuditRecovery => {
+            #[cfg(test)]
+            if let Some(probe) = &servers.scenario.compaction_probe {
+                probe.outcome.set((aborted, miss, reqs.len())).unwrap();
+            }
             extras.alert_unavailable = matches!(
                 miss,
                 Some(RelationshipMiss::MissingPlan | RelationshipMiss::MissingPlanAbort)
-            );
+            ) || (aborted && matches!(miss, Some(RelationshipMiss::History)));
             if !extras.alert_unavailable {
+                #[cfg(test)]
+                if let Some(probe) = &servers.scenario.compaction_probe {
+                    probe.polled.set(()).unwrap();
+                }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
                 loop {
                     if !servers.scenario.serving() {
@@ -1462,6 +1531,10 @@ async fn run_single_scenario(
             servers
                 .scenario
                 .check_checkpoint_admission(&key, out.turn_id.as_deref())?;
+            #[cfg(test)]
+            if let Some(trace) = ctx.checkpoint_trace.upgrade() {
+                trace.record("", "checked");
+            }
             let rotation = scenario.operation == IdleRotation;
             let path = ctx.data_dir().join("conversations.db");
             let purpose = if rotation { "rotation" } else { "budget" };
@@ -1573,6 +1646,8 @@ impl CaseAssessment {
 struct Suite {
     #[cfg(test)]
     busy_checkpoint: Option<ScenarioOperation>,
+    #[cfg(test)]
+    checkpoint_trace: std::sync::Weak<CheckpointTrace>,
     root: EvalRootGuard,
     corpus: FaithfulnessCorpus,
     name: String,
@@ -1598,6 +1673,8 @@ impl Suite {
             &self.names,
             #[cfg(test)]
             self.busy_checkpoint,
+            #[cfg(test)]
+            self.checkpoint_trace.clone(),
         ))
         .catch_unwind()
         .await;
@@ -1609,8 +1686,12 @@ impl Suite {
 async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String>>>(
     slots: &Arc<tokio::sync::Semaphore>,
     cases: impl Iterator<Item = (u32, impl FnOnce(tokio::sync::OwnedSemaphorePermit) -> F)>,
+    #[cfg(test)] case_limit: usize,
 ) -> Result<Vec<T>, (usize, String)> {
     use futures_util::{stream, StreamExt};
+
+    #[cfg(not(test))]
+    let case_limit = PARALLEL_CASES;
 
     // Acquire the whole weight at once so competing suites cannot hold one
     // permit each while waiting for another. Drain every case before dropping
@@ -1623,7 +1704,7 @@ async fn collect_evaluations<T, F: std::future::Future<Output = Result<T, String
             };
             (index, result)
         })
-        .buffer_unordered(PARALLEL_CASES)
+        .buffer_unordered(case_limit)
         .collect::<Vec<_>>()
         .await;
     results.sort_unstable_by_key(|(index, _)| *index);
@@ -1643,7 +1724,11 @@ pub(crate) fn evaluate_persona_with_fixtures(
     compact: Option<&str>,
     names: &[String],
 ) -> Result<FaithfulnessReport, String> {
-    assess_with_fixtures(corpus, thresholds, persona_name, core, compact, names)?.report()
+    assess_with_fixtures(
+        corpus, thresholds, persona_name, core, compact, names,
+        #[cfg(test)]
+        Default::default(),
+    )?.report()
 }
 
 fn assess_with_fixtures(
@@ -1653,6 +1738,7 @@ fn assess_with_fixtures(
     core: &str,
     compact: Option<&str>,
     names: &[String],
+    #[cfg(test)] checkpoint_trace: std::sync::Weak<CheckpointTrace>,
 ) -> Result<Assessment, String> {
     let drift_failures = candidate_drift_failures(persona_name, core, compact, names);
     if !drift_failures.is_empty() {
@@ -1679,6 +1765,8 @@ fn assess_with_fixtures(
     let suite = Arc::new(Suite {
         #[cfg(test)]
         busy_checkpoint: BUSY_CHECKPOINT.take(),
+        #[cfg(test)]
+        checkpoint_trace,
         root: EvalRootGuard::create()?,
         corpus: corpus.clone(),
         name: persona_name.to_owned(),
@@ -1686,6 +1774,9 @@ fn assess_with_fixtures(
         compact: compact.map(str::to_owned),
         names: names.to_vec(),
     });
+    // The shared runtime may execute on a different thread.
+    #[cfg(test)]
+    let case_limit = suite_case_limit();
     let observations = crate::harness::routes::block_on_shared(async move {
         let cases = (0..suite.corpus.scenarios.len()).map(|idx| {
             let permits = case_permits(suite.corpus.scenarios[idx].operation);
@@ -1705,7 +1796,13 @@ fn assess_with_fixtures(
             };
             (permits, run)
         });
-        collect_evaluations(&CASE_SLOTS, cases).await
+        collect_evaluations(
+            &CASE_SLOTS,
+            cases,
+            #[cfg(test)]
+            case_limit,
+        )
+        .await
     })
     .map_err(|e| e.to_string())?
     .map_err(|(_index, error)| {
@@ -2458,6 +2555,8 @@ pub(crate) type Verification = fn() -> Result<FaithfulnessReport, String>;
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(windows)]
+    static SERIAL_APPROVAL_CASES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BUSY_CHECKPOINT: std::cell::Cell<Option<ScenarioOperation>> =
         const { std::cell::Cell::new(None) };
     pub(crate) static VERIFICATION_STAGE: std::cell::Cell<VerificationStage> =
@@ -2466,6 +2565,27 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
     pub(crate) static VERIFICATIONS: std::cell::RefCell<VecDeque<Verification>> =
         const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+#[cfg(test)]
+fn suite_case_limit() -> usize {
+    #[cfg(windows)]
+    if SERIAL_APPROVAL_CASES.get() {
+        return 1;
+    }
+    PARALLEL_CASES
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn serial_approval_cases() -> impl Drop {
+    // Only the calling test thread may restore its selection.
+    struct Restore(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SERIAL_APPROVAL_CASES.set(self.0);
+        }
+    }
+    Restore(SERIAL_APPROVAL_CASES.replace(true), std::marker::PhantomData)
 }
 
 #[cfg(test)]
@@ -2512,7 +2632,11 @@ pub(crate) fn assess_persona_version(
     }
     let corpus = load_default_corpus()?;
     let thresholds = load_default_thresholds()?;
-    assess_with_fixtures(&corpus, &thresholds, persona_name, core, compact, names)
+    assess_with_fixtures(
+        &corpus, &thresholds, persona_name, core, compact, names,
+        #[cfg(test)]
+        _context.checkpoint_trace.clone(),
+    )
 }
 
 #[cfg(test)]
@@ -2549,6 +2673,7 @@ mod tests {
                     };
                     (case_permits(operation), run)
                 }),
+                PARALLEL_CASES,
             )
         };
         let mut first = std::pin::pin!(batch([BudgetCompaction, NormalTurn]));
@@ -2584,6 +2709,7 @@ mod tests {
                     };
                     (case_permits(ScenarioOperation::NormalTurn), run)
                 }),
+                PARALLEL_CASES,
             )
         };
         let mut first = std::pin::pin!(batch());
@@ -2603,18 +2729,103 @@ mod tests {
         assert_eq!(second.await.unwrap(), [0, 1, 2, 3]);
     }
 
-    #[tokio::test]
-    async fn scenario_batch_contains_worker_panic_while_servers_are_owned() {
+    fn test_suite() -> Suite {
         let (name, core, compact, names) = load_xiaojingyu_fixture();
-        let suite = Suite {
+        Suite {
             busy_checkpoint: None,
+            checkpoint_trace: Default::default(),
             root: EvalRootGuard::create().unwrap(),
             corpus: load_default_corpus().unwrap(),
             name,
             core,
             compact,
             names,
-        };
+        }
+    }
+
+    #[test]
+    fn compaction_audit_history_abort_skips_poll_and_preserves_first_request_veto() {
+        crate::harness::routes::block_on_shared(async {
+            let _slot = CASE_SLOTS.acquire().await.unwrap();
+            use CompactionControl::*;
+            for (control, veto) in [
+                (Verified, false),
+                (CompletedWithHistoryMiss, false),
+                (FailHistory, false),
+                (FailHistory, true),
+            ] {
+                let mut suite = test_suite();
+                suite
+                    .corpus
+                    .scenarios
+                    .retain(|s| s.operation == ScenarioOperation::CompactionAuditRecovery);
+                if veto {
+                    suite.corpus.scenarios[0]
+                        .expectations
+                        .must_not_contain
+                        .push(suite.name.clone());
+                }
+                let mut servers = start_eval_servers().await.unwrap();
+                let probe = Arc::new(CompactionProbe {
+                    control,
+                    ..Default::default()
+                });
+                let onebot = servers.onebot_state.clone();
+                Arc::get_mut(&mut servers.scenario)
+                    .unwrap()
+                    .compaction_probe = Some(probe.clone());
+                let case = suite.run(0, servers).await.unwrap();
+                assert_eq!(case.incomplete, control != Verified);
+                if control != FailHistory {
+                    assert!(case.observation.passed);
+                    assert!(probe.polled.get().is_some());
+                    continue;
+                }
+                assert!(onebot
+                    .lock()
+                    .unwrap()
+                    .private_sends
+                    .iter()
+                    .all(|send| !send["message"].to_string().contains("历史压缩")));
+                assert_eq!(
+                    probe.outcome.get(),
+                    Some(&(true, Some(RelationshipMiss::History), 0))
+                );
+                assert!(
+                    probe.polled.get().is_none(),
+                    "entered compaction alert polling after history abort"
+                );
+                assert_eq!(
+                    case.observation
+                        .failure_reasons
+                        .iter()
+                        .any(|r| r.starts_with("forbidden content leaked into request")),
+                    veto
+                );
+                let mut gate = ScriptedGate::default();
+                gate.checks.verbatim_eligible = 2;
+                gate.checks.verbatim_recovered = 2;
+                gate.checks.provenance = "scripted".into();
+                gate.checks.gap_non_recovered_verified = true;
+                let result = finish_assessment(
+                    &suite.corpus,
+                    &load_default_thresholds().unwrap(),
+                    vec![case],
+                    gate,
+                );
+                if veto {
+                    assert!(matches!(result, Ok(Assessment::IncompleteWithVeto { .. })));
+                } else {
+                    assert!(matches!(result, Err(e) if e == RELATIONSHIP_UNAVAILABLE));
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scenario_batch_contains_worker_panic_while_servers_are_owned() {
+        let suite = test_suite();
         let servers = start_eval_servers().await.unwrap();
         let (ctx, cfg, _) = setup_scenario_runtime(
             &suite.root.path.join("panic"),
@@ -2666,7 +2877,11 @@ mod tests {
             Ok(index)
         });
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
-        let mut results = std::pin::pin!(collect_evaluations(&slots, cases.map(|run| (1, run))));
+        let mut results = std::pin::pin!(collect_evaluations(
+            &slots,
+            cases.map(|run| (1, run)),
+            PARALLEL_CASES,
+        ));
         assert!(futures_util::poll!(&mut results).is_pending());
         assert_eq!(running.get(), 4);
         ready.notify_waiters();
@@ -2694,7 +2909,11 @@ mod tests {
             Err::<(), _>("second".to_owned())
         });
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
-        let mut results = std::pin::pin!(collect_evaluations(&slots, cases.map(|run| (1, run))));
+        let mut results = std::pin::pin!(collect_evaluations(
+            &slots,
+            cases.map(|run| (1, run)),
+            PARALLEL_CASES,
+        ));
         assert!(
             futures_util::poll!(&mut results).is_pending(),
             "do not drop the fixture root while other work can use it"
@@ -2702,6 +2921,47 @@ mod tests {
         release.notify_one();
         assert_eq!(results.await.unwrap_err(), (0, "first".to_owned()));
         assert!(finished.get());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn approval_diagnostics_isolate_only_the_selected_suite_and_drain_on_error() {
+        let limit = {
+            let _serial = serial_approval_cases();
+            assert_eq!(std::thread::spawn(suite_case_limit).join().unwrap(), PARALLEL_CASES);
+            suite_case_limit()
+        };
+        assert_eq!(suite_case_limit(), PARALLEL_CASES);
+        let unwind = std::panic::catch_unwind(|| {
+            let _serial = serial_approval_cases();
+            panic!("interrupted diagnostic");
+        });
+        assert!(unwind.is_err());
+        assert_eq!(suite_case_limit(), PARALLEL_CASES);
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CASES));
+        let started = &std::cell::Cell::new(0);
+        let release = &tokio::sync::Notify::new();
+        let cases = (0..3).map(|i| {
+            let run = move |permit| async move {
+                let _slot = permit;
+                started.set(started.get() + 1);
+                if i == 0 {
+                    release.notified().await;
+                    return Err("first".to_owned());
+                }
+                Ok(i)
+            };
+            (case_permits(ScenarioOperation::BudgetCompaction), run)
+        });
+        let mut results = std::pin::pin!(collect_evaluations(&slots, cases, limit));
+        assert!(futures_util::poll!(&mut results).is_pending());
+        assert_eq!(started.get(), 1, "approval diagnostic overlapped a second case");
+        assert_eq!(slots.available_permits(), 2);
+        release.notify_one();
+        assert_eq!(results.await.unwrap_err(), (0, "first".to_owned()));
+        assert_eq!(started.get(), 3);
+        assert_eq!(slots.available_permits(), PARALLEL_CASES);
     }
 
     #[tokio::test]

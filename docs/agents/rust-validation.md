@@ -73,10 +73,32 @@ Fixtures use `tests/fixtures/`, `../scripts/` fakes (no JS bridge/`memory/`), an
 
 The standalone MCP takeover test checks the first agent slot, then makes one non-agent wait on the same conversation. The observer must be refused by the agent lease or superseded without recording an observation. Keep the first reply pending during the state call and measure takeover from before the second submission through collection of the first reply. Each interval must stay below 1500 ms. Offering unread messages advances the volatile read position only.
 
+## Windows fixture checks
+
+For the unreadable usage ledger, create contention with a shared test reader. Only an exclusive-open sharing violation in the fixture may retry. Check that a second reader is actually denied before measuring quota behavior. Keep the production read and original cap assertions unchanged.
+
+The OneBot send-report server must consume one complete bounded POST before it replies or discards a response. A short or malformed request fails the fixture. Assert the delivery state and persisted item counts separately for rejection and lost acknowledgement, including any confirmed prefix.
+
+In joint extraction tests, identify the case and whether the failure occurred in preparation, admission or resume. Record the policy outcome separately from the checkpoint write. An append event alone cannot establish a commit. Check persisted coverage, actual request prefixes and metering independently. A policy timeout identifies which wait expired. It cannot establish why the worker was late.
+
 ## Preview and evaluation test diagnostics
 
 Preview race tests report the scheduled phase and HTTP status. Both timely cases require a 409 after a confirmed intervening Wake. At reader open, signal the prepared writer without blocking and observe completion only after the reader and restore lease close. The separate timeout control verifies the selected item and its committed delivery before waiting outside all gates for the original verification deadline. It requires the exact preview timeout (503). All three cases require an empty follow-up block.
 
+Check the prepared selection before signalling the writer. Distinguish an early verification error from a changed source and from an expired deadline. Use only fixed case, phase and outcome fields. For source mutations, verify the mutation committed and the conflict did not return any material.
+
+If the second compaction turn aborts while reading history, the evaluation skips the unavailable alert wait. A history miss on a completed turn still exercises the wait. The first request's independent veto, the normal recovery assertions and the alert budget remain in force.
+
 Persona approval tests separate an evaluator error from a gate verdict and the outcome of settlement. A rejected proposal can still encounter a stale approval budget.
 
+On Windows, full-corpus approval diagnostics run one scenario at a time within the selected suite. Capture this choice on the approving test thread before entering the shared runtime. Keep the original per-case permits, admission deadlines and failure assertions throughout recovery and replay. Report only the fixed gate phase and stage for an unexpected evaluation error. Run the default persona, worker-capacity, overlap and drain controls separately with normal concurrency.
+
 For paired synthetic fixture tests, debug `parity-clock` builds accept `HER_TEST_PAIRED_TRACE=1` on the child process. The trace uses fixed stderr codes for read stages, admitted alerts and denied sends. Stages describe an arm, since a reader may finish late. Both action sources count toward `qqSends`. Neither implies delivery. Missing or contradictory evidence is shown as `?`. Never paste raw child output, identifiers, paths or preview content into assertion messages.
+
+## Visual read diagnostics
+
+Run the complete `chat_mode_e2e` target both with default features and with `--features parity-clock`. The visual submission fixtures pipe the candidate's stderr and discard everything except complete fixed-code records. Only debug parity candidates with `HER_TEST_VISUAL_READ_TRACE=1` emit a summary for each synchronous final read. The three fields describe the first retry, the last settings stage or deadline, and the authority result. An interrupted SQL statement alone does not establish a lock or timeout. Never include raw child output or request data in failures.
+
+Hold both opening responses and release unread calls separately. Only a loopback request carrying the matching successful unread result proves submission. An allowed snapshot alone does not. Treat absent or ambiguous trace evidence as unknown. In ordinary builds the trace is unavailable and the request and ledger checks still apply. Negative controls must observe the same turn ending, with the candidate alive. Breaking disposable configuration may refuse a turn before its final read. Use `menu_final_snapshot` unit tests to verify that boundary, including transient retry and withdrawal.
+
+In the withdrawal control the writer issues one autocommit update inside the first reader snapshot. Check the permission before that write and again on the reopened reader. On a timeout, preserve the attempt count and final read classification. Phase offsets use the original read start and cover the first and second snapshots and the entire write call. Missing phases are unknown. The write interval cannot identify individual transaction costs.

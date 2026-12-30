@@ -2472,8 +2472,41 @@ pub(crate) fn load_suggestion_tx(
     }
 }
 
+// Manual settlement runs synchronously on the approving thread. Capture the SQL
+// count before it is collapsed into the same status as other storage errors.
+#[cfg(test)]
+thread_local! {
+    static MANUAL_WRITES: std::cell::RefCell<Option<Vec<&'static str>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn observe_manual_writes<T>(run: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    struct Restore(Option<Vec<&'static str>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MANUAL_WRITES.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(MANUAL_WRITES.replace(Some(Vec::new())));
+    (run(), MANUAL_WRITES.take().expect("write observation absent"))
+}
+
 pub(crate) fn save_suggestion_tx(tx: &Transaction<'_>, suggestion: &Value) -> Result<(), Failure> {
-    if upsert_suggestion_value_in_tx(tx, suggestion, true)? != 1 {
+    let rows = upsert_suggestion_value_in_tx(tx, suggestion, true)?;
+    #[cfg(test)]
+    MANUAL_WRITES.with_borrow_mut(|trace| {
+        if let Some(events) = trace {
+            events.push(match (suggestion["status"].as_str(), rows) {
+                (Some("publishing"), 0) => "reserve-zero",
+                (Some("publishing"), 1) => "reserve-one",
+                (Some("approved"), 0) => "final-zero",
+                (Some("approved"), 1) => "final-one",
+                _ => "other",
+            });
+        }
+    });
+    if rows != 1 {
         return Err(fail(503, DAMAGED_ERROR));
     }
     Ok(())

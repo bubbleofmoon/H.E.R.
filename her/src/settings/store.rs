@@ -4,6 +4,9 @@
 //! conversation (#218, schema version 2) are in `store/conversation.rs`. The module root (`settings.rs`) re-exports what
 //! callers use; the contract is described there.
 
+#[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+use crate::runtime::submission_trace::{stage, transient, Stage};
+
 mod conversation;
 mod edit_revision;
 mod migration;
@@ -175,6 +178,8 @@ const WAKE_READ_EXPIRED: &str = "wake briefing read budget expired";
 
 fn check_read_deadline(deadline: Option<std::time::Instant>) -> Result<(), InspectError> {
     if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        stage(Stage::Deadline);
         return Err(InspectError::Fatal(WAKE_READ_EXPIRED.to_string()));
     }
     Ok(())
@@ -283,7 +288,11 @@ fn overlay_checked_inner(
                 let guard = match hard_deadline {
                     Some(dl) => Some(
                         her_memory::SqlDeadlineGuard::arm(conn, dl)
-                            .map_err(|_| InspectError::Fatal(WAKE_READ_EXPIRED.to_string()))?,
+                            .map_err(|_| {
+                                #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+                                stage(Stage::Deadline);
+                                InspectError::Fatal(WAKE_READ_EXPIRED.to_string())
+                            })?,
                     ),
                     None => None,
                 };
@@ -320,12 +329,16 @@ fn overlay_checked_inner(
                 if guard.is_some_and(her_memory::SqlDeadlineGuard::finish)
                     || hard_deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
                 {
+                    #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+                    stage(Stage::Deadline);
                     return Err(InspectError::Fatal(WAKE_READ_EXPIRED.to_string()));
                 }
                 res
             }
         }
     })?;
+    #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+    stage(Stage::Overlay);
     let (values, snowluma, hashes, learning) = overlay;
     if !retained.is_empty() {
         let credentials = bootstrap_credentials(document);
@@ -640,6 +653,10 @@ impl InspectError {
 
     pub(crate) fn from_sqlite(error: rusqlite::Error) -> Self {
         if let rusqlite::Error::SqliteFailure(ffi, _) = &error {
+            #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+            if ffi.code == rusqlite::ErrorCode::OperationInterrupted {
+                stage(Stage::Interrupted);
+            }
             if ffi.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK {
                 return Self::Fatal(LEFTOVER_JOURNAL_ERROR.to_string());
             }
@@ -994,6 +1011,8 @@ fn inspect_attempt(
     // SQLite counts busy-handler sleeps, excluding time spent acquiring Windows file locks.
     // Let retry_until own contention during schema inspection and recheck the sidecars.
     if std::time::Instant::now() >= deadline {
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        stage(Stage::Deadline);
         return Err(InspectError::Retry(STORAGE_ERROR.to_string()));
     }
     conn.busy_timeout(std::time::Duration::ZERO)
@@ -1005,7 +1024,11 @@ fn inspect_attempt(
     let inspect_schema = || read_snapshot_tx(&conn, check_schema_checked);
     let ready = match hard_deadline {
         Some(limit) => her_memory::run_sql_within(&conn, limit, inspect_schema)
-            .map_err(|_| InspectError::Fatal(WAKE_READ_EXPIRED.to_string()))??,
+            .map_err(|_| {
+                #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+                stage(Stage::Deadline);
+                InspectError::Fatal(WAKE_READ_EXPIRED.to_string())
+            })??,
         None => inspect_schema()?,
     };
     if ready {
@@ -1047,12 +1070,16 @@ fn read_store_bounded<T>(
 ) -> Result<T, String> {
     let mut attempt = || {
         check_read_deadline(hard_deadline)?;
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        stage(Stage::Admission);
         let path = resolve_store_db_checked(context)?;
         let conn = match inspect_attempt(context, &path, deadline, hard_deadline)? {
             Inspection::Missing | Inspection::Fresh => None,
             Inspection::Ready(conn) => Some(conn),
         };
         check_read_deadline(hard_deadline)?;
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        stage(if conn.is_some() { Stage::Sql } else { Stage::Overlay });
         read(conn.as_ref())
     };
     if retry {
@@ -1063,9 +1090,17 @@ fn read_store_bounded<T>(
         // dropping the entire failed snapshot. Keep the original deadline
         // and zero SQLite busy timeout on both attempts.
         let result = match attempt() {
-            Err(InspectError::Retry(_)) if std::time::Instant::now() < deadline => attempt(),
+            Err(InspectError::Retry(_)) if std::time::Instant::now() < deadline => {
+                #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+                transient(true);
+                attempt()
+            }
             other => other,
         };
+        #[cfg(any(test, all(debug_assertions, feature = "parity-clock")))]
+        if matches!(result, Err(InspectError::Retry(_))) {
+            transient(false);
+        }
         result.map_err(InspectError::into_message)
     }
 }

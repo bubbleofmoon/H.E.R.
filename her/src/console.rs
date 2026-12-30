@@ -363,6 +363,133 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
     )
 }
 
+#[cfg(test)]
+pub(crate) fn read_onebot_fixture_request(
+    stream: &mut TcpStream,
+    timeout: std::time::Duration,
+) -> Option<Request> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        apply_read_deadline(stream, timeout, deadline).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if pos > 1 << 20 {
+                        return None;
+                    }
+                    break pos;
+                }
+                if buf.len() > 1 << 20 {
+                    return None;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) && std::time::Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    };
+    let head = std::str::from_utf8(&buf[..head_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split(' ');
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some()
+        || method != "POST"
+        || target.is_empty()
+        || !target.starts_with('/')
+        || !target.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    {
+        return None;
+    }
+    let (path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        let (raw_key, raw_val) = line.split_once(':')?;
+        if raw_key.is_empty()
+            || !raw_key.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'-' | b'_' | b'.' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'^' | b'`' | b'|' | b'~')
+            })
+        {
+            return None;
+        }
+        let key = raw_key.to_ascii_lowercase();
+        if matches!(key.as_str(), "content-length" | "transfer-encoding")
+            && headers.contains_key(&key)
+        {
+            return None;
+        }
+        let trimmed_val = raw_val.trim_matches(|c| matches!(c, ' ' | '\t'));
+        if !trimmed_val
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
+        {
+            return None;
+        }
+        headers.insert(key, trimmed_val.to_string());
+    }
+    if headers.contains_key("transfer-encoding") {
+        return None;
+    }
+    let raw_length = headers.get("content-length")?;
+    if raw_length.is_empty() || !raw_length.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let length = raw_length.parse::<usize>().ok()?;
+    if length > GLOBAL_MAX_BODY_BYTES {
+        return None;
+    }
+    let initial = &buf[head_end + 4..];
+    let mut body_bytes = initial[..initial.len().min(length)].to_vec();
+    while body_bytes.len() < length {
+        apply_read_deadline(stream, timeout, deadline).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => {
+                let remaining = length - body_bytes.len();
+                body_bytes.extend_from_slice(&chunk[..n.min(remaining)]);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) && std::time::Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+    let body = String::from_utf8(body_bytes).ok()?;
+    if body.contains(char::REPLACEMENT_CHARACTER) || std::time::Instant::now() >= deadline {
+        return None;
+    }
+    Some(Request {
+        method: method.to_string(),
+        path,
+        query: parse_query(&raw_query),
+        headers,
+        body,
+        body_too_large: false,
+    })
+}
+
 fn apply_read_deadline(
     stream: &TcpStream,
     per_read: std::time::Duration,

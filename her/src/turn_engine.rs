@@ -5547,114 +5547,306 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn send_report_propagation_for_ack_reply_and_multipart_inline() {
-        use std::io::{Read, Write};
+    const SEND_REPORT_TIMEOUT: Duration = Duration::from_millis(200);
 
-        enum OneBotMode {
-            RejectAll,
-            DropFirst,
+    #[derive(Default)]
+    struct SendRequests {
+        sends: usize,
+        logins: usize,
+        histories: usize,
+        body_len: usize,
+        saw_tail: bool,
+    }
+
+    fn serve_send_request(
+        mut socket: std::net::TcpStream,
+        seen: &mut SendRequests,
+        confirm_first: bool,
+        lose_reply: bool,
+    ) -> Result<(), &'static str> {
+        use std::io::Write;
+        use std::net::Shutdown;
+
+        // On Windows an accepted socket can inherit the listener's nonblocking mode.
+        socket.set_nonblocking(false).map_err(|_| "blocking")?;
+        let request = crate::console::read_onebot_fixture_request(&mut socket, SEND_REPORT_TIMEOUT)
+            .ok_or("invalid-request")?;
+        let body = match request.path.as_str() {
+            "/send_group_msg" => {
+                seen.sends += 1;
+                seen.body_len = request.body.len();
+                seen.saw_tail = request.body.ends_with("tail");
+                if confirm_first && seen.sends == 1 {
+                    r#"{"status":"ok","retcode":0,"data":{"message_id":71}}"#
+                } else if lose_reply {
+                    // The complete request arrived but no receipt will reach the client.
+                    return Ok(());
+                } else {
+                    r#"{"status":"failed","retcode":1400,"wording":"rejected"}"#
+                }
+            }
+            "/get_login_info" => {
+                seen.logins += 1;
+                r#"{"status":"ok","retcode":0,"data":{"user_id":81}}"#
+            }
+            "/get_group_msg_history" => {
+                seen.histories += 1;
+                r#"{"status":"ok","retcode":0,"data":{"messages":[]}}"#
+            }
+            _ => return Err("unexpected-action"),
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket
+            .set_write_timeout(Some(SEND_REPORT_TIMEOUT))
+            .map_err(|_| "write-timeout")?;
+        socket.write_all(response.as_bytes()).map_err(|_| "write")?;
+        socket.flush().map_err(|_| "flush")?;
+        socket.shutdown(Shutdown::Write).map_err(|_| "shutdown")
+    }
+
+    fn send_report_probe(
+        chunks: &[&[u8]],
+        half_close: bool,
+    ) -> (
+        Result<(), &'static str>,
+        Duration,
+        std::net::TcpStream,
+        SendRequests,
+    ) {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let accept_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let (socket, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < accept_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("send-report accept failed: {e}"),
+            }
+        };
+        for chunk in chunks {
+            client.write_all(chunk).unwrap();
         }
-        fn spawn_onebot(mode: OneBotMode) -> (u16, Arc<Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_flag = stop.clone();
-            let bodies = Arc::new(Mutex::new(Vec::new()));
-            let bodies_ref = bodies.clone();
-            let handle = std::thread::spawn(move || {
-                while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                            let mut buf = [0u8; 4096];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                            bodies_ref.lock().unwrap().push(req.clone());
-                            match mode {
-                                OneBotMode::RejectAll => {
-                                    let body = r#"{"status":"failed","retcode":1400,"wording":"rejected"}"#;
-                                    let _ = write!(
-                                        stream,
-                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                        body.len()
-                                    );
+        if half_close {
+            client.shutdown(Shutdown::Write).unwrap();
+        }
+        let mut seen = SendRequests::default();
+        let start = std::time::Instant::now();
+        let result = serve_send_request(socket, &mut seen, false, false);
+        let elapsed = start.elapsed();
+        (result, elapsed, client, seen)
+    }
+
+    #[test]
+    fn send_report_fragmented_request() {
+        let body = format!("{}tail", "x".repeat(8192));
+        let header = format!("Length: {}\r\n\r\n", body.len());
+        let (result, _, mut client, seen) = send_report_probe(
+            &[
+                b"POST /send_group_msg HTTP/1.1\r\nContent-",
+                header.as_bytes(),
+                &body.as_bytes()[..300],
+                &body.as_bytes()[300..],
+            ],
+            false,
+        );
+        result.unwrap();
+        assert_eq!(seen.body_len, body.len(), "short-body");
+        assert!(seen.saw_tail, "missing-tail");
+        use std::io::Read;
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        let split = reply
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("response-head");
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"), "response-status");
+        let body = std::str::from_utf8(&reply[split + 4..]).expect("response-encoding");
+        assert!(
+            matches!(
+                crate::onebot::classify_send_reply(200, body),
+                Err(crate::onebot::SendError::NotCommitted(_))
+            ),
+            "not-rejected"
+        );
+    }
+
+    #[test]
+    fn send_report_incomplete_and_invalid_requests() {
+        use std::io::Read;
+        let short = b"POST /send_group_msg HTTP/1.1\r\nContent-Length: 3\r\n\r\nx";
+        let (result, elapsed, mut client, _) = send_report_probe(&[short], false);
+        assert_eq!(result, Err("invalid-request"));
+        assert!(elapsed >= SEND_REPORT_TIMEOUT, "premature-timeout");
+        assert_eq!(client.read(&mut [0]).unwrap(), 0, "timeout-response");
+
+        for request in [
+            &short[..],
+            b"POST /send_group_msg HTTP/1.1\r\nContent-Length: 3\r\n\r\n\xe4",
+            b"POST /send_group_msg HTTP/1.1\r\n\r\n",
+            b"POST /send_group_msg HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"POST /send_group_msg HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"GET /send_group_msg HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+            b"POST /send_group_msg\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /send_group_msg HTTP/1.1\r\nBadHeader\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /send_group_msg HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
+            b"POST /send_group_msg HTTP/1.1\r\nX-Bad: a\x01b\r\nContent-Length: 2\r\n\r\n{}",
+            format!(
+                "POST /send_group_msg HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                33 << 20
+            )
+            .as_bytes(),
+        ] {
+            let (result, _, mut client, _) = send_report_probe(&[request], true);
+            assert_eq!(result, Err("invalid-request"));
+            assert_eq!(client.read(&mut [0]).unwrap(), 0, "invalid-response");
+        }
+    }
+
+    #[test]
+    fn send_report_propagation_for_ack_reply_and_multipart_inline() {
+        use std::sync::mpsc;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        for (case, answer) in [
+            ("ack", "[SILENT]".to_string()),
+            ("reply", "reply text".to_string()),
+            ("multipart", "x".repeat(crate::chat::QQ_PART_LIMIT + 10)),
+        ] {
+            for lose_reply in [false, true] {
+                let multipart = case == "multipart";
+                let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let fix = EngineFixture::new(
+                    case,
+                    "chat",
+                    json!({
+                        "consoleToken": "synthetic-console-token-474", "ownerQQ": 8808,
+                        "allow": {"groups": [42]},
+                        "sendDelayMs": 0, "socialV2": {"send": {"forwardLongReplies": {"defaultMode": "off"}}},
+                    }),
+                );
+                std::fs::write(
+                    fix.root.join("dependencies.json"),
+                    json!({
+                        "model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+                let engine = TurnEngine::new(&ctx, &fix.cfg(), true)
+                    .unwrap_or_else(|_| panic!("engine-init"))
+                    .with_scripted(Script::sequence(vec![ScriptTurn::answering(&answer)]));
+                // Disconnect on return or unwind. The scope joins the listener in both cases.
+                let (outcome, seen) = std::thread::scope(|scope| {
+                    let (stop, stopped) = mpsc::channel::<()>();
+                    let server = scope.spawn(move || {
+                        let mut seen = SendRequests::default();
+                        loop {
+                            match listener.accept() {
+                                Ok((socket, _)) => {
+                                    serve_send_request(socket, &mut seen, multipart, lose_reply)?
                                 }
-                                OneBotMode::DropFirst => {
-                                    if req.contains("get_group_msg_history") {
-                                        let body = r#"{"status":"ok","retcode":0,"data":{"messages":[]}}"#;
-                                        let _ = write!(
-                                            stream,
-                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                            body.len()
-                                        );
-                                    } else {
-                                        drop(stream);
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    if matches!(
+                                        stopped.recv_timeout(Duration::from_millis(5)),
+                                        Err(mpsc::RecvTimeoutError::Disconnected)
+                                    ) {
+                                        return Ok::<_, &'static str>(seen);
                                     }
                                 }
+                                Err(_) => return Err("accept"),
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
-                        Err(_) => break,
-                    }
+                    });
+                    let outcome = runtime.block_on(engine.run(TurnRequest {
+                        key: "group:42".into(),
+                        reason: "chat".into(),
+                        inbound: vec![],
+                        prompt_refs: vec![],
+                        cfg: fix.cfg(),
+                        control: TurnControl::default_harness(),
+                        payload: TurnPayload::Chat {
+                            prompt: crate::chat::Prompt::from("hi"),
+                            mode: Mode::ChatOnly,
+                            media: vec![],
+                            ack: (case == "ack").then(|| "thinking".into()),
+                            before_turn: None,
+                        },
+                    }));
+                    drop(stop);
+                    (outcome, server.join().unwrap().unwrap())
+                });
+                let idx = usize::from(multipart);
+                assert_eq!(seen.sends, idx + 1, "{case}-sends");
+                assert_eq!(seen.logins, usize::from(lose_reply), "{case}-login");
+                assert_eq!(seen.histories, usize::from(lose_reply), "{case}-history");
+                let records = crate::send_outbox::read_records_waiting(&ctx)
+                    .unwrap_or_else(|_| panic!("outbox-read"));
+                let purpose = if case == "ack" { "ack" } else { "reply" };
+                assert!(
+                    records.iter().any(|r| r["k"] == "intent"
+                        && r["purpose"] == purpose
+                        && r["messages"]
+                            .as_array()
+                            .is_some_and(|items| items.len() == idx + 1)),
+                    "{case}-intent"
+                );
+                let count = |kind: &str, index: usize| {
+                    records
+                        .iter()
+                        .filter(|r| r["k"] == kind && r["idx"] == index)
+                        .count()
+                };
+                assert_eq!(count("attempt", idx), 1, "{case}-attempt");
+                if multipart {
+                    assert_eq!(count("attempt", 0), 1, "first-attempt");
+                    assert_eq!(count("confirmed", 0), 1, "first-confirmation");
+                    assert!(
+                        records
+                            .iter()
+                            .any(|r| r["k"] == "confirmed" && r["messageId"] == 71),
+                        "first-id"
+                    );
                 }
-            });
-            (port, bodies, stop, handle)
-        }
-
-        // 1) ack drop (unknown) -> Paused(send-unresolved)
-        {
-            let (port, _, stop, srv) = spawn_onebot(OneBotMode::DropFirst);
-            let fix = EngineFixture::new("ack-unknown", "chat", json!({"consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]}}));
-            std::fs::write(fix.root.join("dependencies.json"), json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
-            let ctx = RuntimeContext::from_root(&fix.root).unwrap();
-            let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap()
-                .with_scripted(Script::sequence(vec![ScriptTurn::answering("[SILENT]")]));
-            let outcome = engine.run(TurnRequest {
-                key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
-                cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::ChatOnly, media: vec![], ack: Some("thinking".into()), before_turn: None },
-            }).await;
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            srv.join().unwrap();
-            assert!(matches!(outcome.disposition, TurnDisposition::Paused { ref reason, .. } if reason == "send-unresolved"), "ack unknown must pause: {outcome:?}");
-        }
-
-        // 2) ack definite error -> Failed (not Completed)
-        {
-            let (port, _, stop, srv) = spawn_onebot(OneBotMode::RejectAll);
-            let fix = EngineFixture::new("ack-error", "chat", json!({"consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]}}));
-            std::fs::write(fix.root.join("dependencies.json"), json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
-            let ctx = RuntimeContext::from_root(&fix.root).unwrap();
-            let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap()
-                .with_scripted(Script::sequence(vec![ScriptTurn::answering("[SILENT]")]));
-            let outcome = engine.run(TurnRequest {
-                key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
-                cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::ChatOnly, media: vec![], ack: Some("thinking".into()), before_turn: None },
-            }).await;
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            srv.join().unwrap();
-            assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "ack error must fail turn: {outcome:?}");
-        }
-
-        // 3) deliver_chat_or_reserved_reply definite error -> Failed (not Completed)
-        {
-            let (port, _, stop, srv) = spawn_onebot(OneBotMode::RejectAll);
-            let fix = EngineFixture::new("reply-error", "chat", json!({"consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]}}));
-            std::fs::write(fix.root.join("dependencies.json"), json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
-            let ctx = RuntimeContext::from_root(&fix.root).unwrap();
-            let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap()
-                .with_scripted(Script::sequence(vec![ScriptTurn::answering("reply text")]));
-            let outcome = engine.run(TurnRequest {
-                key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
-                cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::ChatOnly, media: vec![], ack: None, before_turn: None },
-            }).await;
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            srv.join().unwrap();
-            assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "reply error must fail turn: {outcome:?}");
+                assert_eq!(count("confirmed", idx), 0, "{case}-unexpected-confirmation");
+                if lose_reply {
+                    assert_eq!(count("unknown", idx), 1, "{case}-unknown");
+                    assert!(
+                        matches!(outcome.disposition, TurnDisposition::Paused { ref reason, .. } if reason == "send-unresolved"),
+                        "{case}-pause"
+                    );
+                } else {
+                    assert_eq!(count("not_committed", idx), 1, "{case}-refusal");
+                    assert!(
+                        matches!(outcome.disposition, TurnDisposition::Failed { .. }),
+                        "{case}-failure"
+                    );
+                }
+            }
         }
     }
 
