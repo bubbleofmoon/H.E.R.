@@ -15,6 +15,12 @@ const GROUP_KEY = `group:${GROUP_ID}`;
 const OWNER_ID = 8808;
 const OWNER_MARKER = '.verify-her-owned.json';
 const OWNER_MARKER_TAG = 'verify-her-owned';
+const FEATURE_DRIVERS = {
+  'console-status-and-mode': driveConsoleStatusAndMode,
+  'conversation-admission': driveConversationAdmission,
+  'turn-recovery-and-pause': driveTurnRecoveryAndPause,
+  'backup-and-settings': driveBackupAndSettings,
+};
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
@@ -113,10 +119,7 @@ function assertSafePaths(runDir, evidenceDir, statePath, cliPath) {
     OWNER_MARKER.toLowerCase(),
     'console.stderr.log',
     'proof.json',
-    'console-status-and-mode',
-    'conversation-admission',
-    'turn-recovery-and-pause',
-    'backup-and-settings',
+    ...Object.keys(FEATURE_DRIVERS),
   ]);
   const stateDir = normPath(path.dirname(safeState));
   const stateBase = path.basename(safeState).toLowerCase();
@@ -917,15 +920,9 @@ async function cmdDrive(opts) {
   const state = await readState(opts);
   await verifyOwnedRuntime(state, { requireAlive: true });
   const feature = required(opts, 'feature');
-  const drivers = {
-    'console-status-and-mode': driveConsoleStatusAndMode,
-    'conversation-admission': driveConversationAdmission,
-    'turn-recovery-and-pause': driveTurnRecoveryAndPause,
-    'backup-and-settings': driveBackupAndSettings,
-  };
-  const fn = drivers[feature];
+  const fn = FEATURE_DRIVERS[feature];
   if (!fn) {
-    throw new Error(`Unknown feature "${feature}". Expected one of: ${Object.keys(drivers).join(', ')}`);
+    throw new Error(`Unknown feature "${feature}". Expected one of: ${Object.keys(FEATURE_DRIVERS).join(', ')}`);
   }
   let proof;
   try {

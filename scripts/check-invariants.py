@@ -39,6 +39,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import sys
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_SCAN_ROOTS = ("her/src", "her-memory/src", "her-voice/src")
@@ -171,6 +172,238 @@ def _find_stmt_end(text: str, start: int) -> int:
     return n
 
 
+class _VarEvent(NamedTuple):
+    pos: int
+    end_pos: int
+    kind: str  # "let" | "mut"
+    name: str
+    method: str
+    raw: str
+    masked: str
+
+
+class _BranchFrame:
+    __slots__ = ("entry_paths", "entry_fallback", "arm_outs", "arm_fallbacks", "is_exhaustive")
+
+    def __init__(self, entry_paths: set[PurePosixPath], entry_fallback: list[str]) -> None:
+        self.entry_paths = set(entry_paths)
+        self.entry_fallback = list(entry_fallback)
+        self.arm_outs: list[set[PurePosixPath]] = []
+        self.arm_fallbacks: list[list[str]] = []
+        self.is_exhaustive = False
+
+
+def _rust_set_extension(path: PurePosixPath, ext: str) -> PurePosixPath | None:
+    name = path.name
+    if not name or name in (".", ".."):
+        return path
+    if "/" in ext:
+        return None
+    dot = name.rfind(".")
+    stem = name[:dot] if dot > 0 else name
+    new_name = stem if not ext else f"{stem}.{ext}"
+    try:
+        return path.with_name(new_name)
+    except ValueError:
+        return None
+
+
+def _extract_literal_text(raw: str, start: int, end: int) -> str | None:
+    token = raw[start:end]
+    first_q = token.find('"')
+    last_q = token.rfind('"')
+    if first_q == -1 or last_q <= first_q:
+        return None
+    return token[first_q + 1 : last_q]
+
+
+def _eval_rhs_paths(raw: str, masked: str) -> tuple[set[PurePosixPath], list[str]]:
+    """Return (possible_paths, fallback_raw_chunks) for a Rust let-binding RHS."""
+    def combine(base: set[PurePosixPath], opts: set[PurePosixPath]) -> set[PurePosixPath]:
+        if not opts:
+            return base
+        if not base:
+            return set(opts)
+        return {p / seg for p in base for seg in opts}
+
+    def parse_segment(s_raw: str, s_mask: str, *, as_alternatives: bool = False) -> tuple[set[PurePosixPath], list[str]]:
+        paths: set[PurePosixPath] = set()
+        fallback: list[str] = []
+        alt_paths: set[PurePosixPath] = set()
+        i = 0
+        n = len(s_mask)
+        while i < n:
+            ch = s_mask[i]
+            if ch == "{":
+                prev_word_m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*[^{}]*$", s_mask[:i])
+                is_match_block = bool(prev_word_m and prev_word_m.group(1) == "match")
+                arms: list[tuple[set[PurePosixPath], list[str]]] = []
+                saw_else = False
+                is_exhaustive = False
+                while True:
+                    depth = 0
+                    j = i
+                    while j < n:
+                        if s_mask[j] == "{":
+                            depth += 1
+                        elif s_mask[j] == "}":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        j += 1
+                    arms.append(parse_segment(s_raw[i + 1 : j], s_mask[i + 1 : j], as_alternatives=is_match_block))
+                    k = j + 1
+                    if is_match_block:
+                        i = k
+                        break
+                    else_m = re.match(r"\s*else\b(\s+if\b)?", s_mask[k:])
+                    if not else_m:
+                        i = k
+                        break
+                    saw_else = True
+                    is_exhaustive = else_m.group(1) is None
+                    next_brace = s_mask.find("{", k + else_m.end())
+                    if next_brace == -1:
+                        i = k + else_m.end()
+                        break
+                    i = next_brace
+                arm_union: set[PurePosixPath] = set()
+                for ap, af in arms:
+                    arm_union.update(ap)
+                    fallback.extend(af)
+                if not is_match_block and (not saw_else or not is_exhaustive):
+                    arm_union.add(PurePosixPath(""))
+                if as_alternatives:
+                    alt_paths.update(arm_union)
+                else:
+                    paths = combine(paths, arm_union)
+                continue
+            if s_mask[i] == " " and s_raw[i] in ('"', "r", "b"):
+                lit_end = _match_any_literal(s_raw, i)
+                if lit_end is not None:
+                    lit = _extract_literal_text(s_raw, i, lit_end)
+                    if lit is not None:
+                        seg = PurePosixPath(lit)
+                        if as_alternatives:
+                            alt_paths.add(seg)
+                        else:
+                            paths = combine(paths, {seg})
+                    i = lit_end
+                    continue
+            i += 1
+        if as_alternatives:
+            return alt_paths, fallback
+        return paths, fallback
+
+    paths, fallback = parse_segment(raw, masked)
+    if not paths:
+        return {PurePosixPath("_")}, [raw]
+    return paths, fallback
+
+
+def _apply_path_mutation(
+    paths: set[PurePosixPath], method: str, arg: str
+) -> set[PurePosixPath] | None:
+    next_paths: set[PurePosixPath] = set()
+    for base in paths:
+        try:
+            if method == "push":
+                next_paths.add(base / arg)
+            elif method == "set_file_name":
+                if not arg or arg in (".", ".."):
+                    return None
+                next_paths.add((base.parent / arg) if "/" in arg else base.with_name(arg))
+            elif method == "set_extension":
+                updated = _rust_set_extension(base, arg)
+                if updated is None:
+                    return None
+                next_paths.add(updated)
+            else:
+                return None
+        except ValueError:
+            return None
+    return next_paths
+
+
+def _simulate_var_paths(prefix_masked: str, fwd: list[_VarEvent]) -> list[str]:
+    """Propagate possible paths across sequential and branched mutations for one binding."""
+    let_ev = fwd[0] if fwd[0].kind == "let" else None
+    if let_ev is not None:
+        current, fallback_raw = _eval_rhs_paths(let_ev.raw, let_ev.masked)
+        start_pos = let_ev.end_pos
+        mut_events = [ev for ev in fwd[1:] if ev.kind == "mut"]
+    else:
+        current, fallback_raw = {PurePosixPath("_")}, []
+        start_pos = fwd[0].pos
+        mut_events = [ev for ev in fwd if ev.kind == "mut"]
+
+    # Merge brace tokens after the let statement with mutation events in source order.
+    timeline: list[tuple[int, str, _VarEvent | None]] = []
+    for idx in range(start_pos, len(prefix_masked)):
+        ch = prefix_masked[idx]
+        if ch == "{":
+            timeline.append((idx, "open", None))
+        elif ch == "}":
+            timeline.append((idx, "close", None))
+    for ev in mut_events:
+        timeline.append((ev.pos, "mut", ev))
+    timeline.sort(key=lambda item: (item[0], 0 if item[1] == "mut" else 1))
+
+    branch_stack: list[_BranchFrame] = []
+    pending_frame: _BranchFrame | None = None
+    for pos, kind, ev in timeline:
+        if kind == "open":
+            if pending_frame is not None:
+                frame = pending_frame
+                pending_frame = None
+                current = set(frame.entry_paths)
+                fallback_raw = list(frame.entry_fallback)
+                branch_stack.append(frame)
+            else:
+                branch_stack.append(_BranchFrame(current, fallback_raw))
+            continue
+        if kind == "close":
+            if not branch_stack:
+                continue
+            frame = branch_stack.pop()
+            frame.arm_outs.append(set(current))
+            frame.arm_fallbacks.append(list(fallback_raw))
+            else_m = re.match(r"\s*else\b(\s+if\b)?", prefix_masked[pos + 1 :])
+            if else_m:
+                frame.is_exhaustive = frame.is_exhaustive or (else_m.group(1) is None)
+                pending_frame = frame
+                current = set(frame.entry_paths)
+                fallback_raw = list(frame.entry_fallback)
+            else:
+                merged_paths: set[PurePosixPath] = set() if frame.is_exhaustive else set(frame.entry_paths)
+                merged_fallback: list[str] = [] if frame.is_exhaustive else list(frame.entry_fallback)
+                for ap in frame.arm_outs:
+                    merged_paths.update(ap)
+                for af in frame.arm_fallbacks:
+                    merged_fallback.extend(af)
+                current = merged_paths
+                fallback_raw = merged_fallback
+            continue
+        assert ev is not None
+        am = _QUOTED_ARG_RE.match(ev.raw)
+        if not am:
+            fallback_raw.append(ev.raw)
+            continue
+        arg = am.group(1)
+        updated = _apply_path_mutation(current, ev.method, arg)
+        if updated is None:
+            fallback_raw.append(ev.raw)
+            continue
+        current = updated
+        if ev.method == "set_file_name":
+            # Full literal filename replacement supersedes prior path evidence on this execution path.
+            fallback_raw = []
+
+    out = [f'"{p.as_posix()}"' for p in sorted(current, key=lambda item: item.as_posix())]
+    out.extend(fallback_raw)
+    return out
+
+
 def _scoped_db_context(
     non_test_code: str, masked_code: str, call_start: int, open_paren_idx: int
 ) -> str:
@@ -200,110 +433,37 @@ def _scoped_db_context(
     prefix_raw = non_test_code[scope_start:call_start]
     prefix_masked = masked_code[scope_start:call_start]
 
-    bindings: list[tuple[int, str, str, str]] = []
+    events: list[_VarEvent] = []
     for lm in _LET_BINDING_RE.finditer(prefix_masked):
         rhs_start = lm.end()
         rhs_end = _find_stmt_end(prefix_raw, rhs_start)
-        bindings.append((lm.start(), lm.group(1), prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end]))
-
-    mutations: list[tuple[int, str, str, str, str]] = []
+        events.append(
+            _VarEvent(lm.start(), rhs_end, "let", lm.group(1), "", prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end])
+        )
     for pm in _PATH_MUT_RE.finditer(prefix_masked):
         open_idx = pm.end() - 1
         end_idx = _find_call_args_end(prefix_raw, open_idx)
-        mutations.append((pm.start(), pm.group(1), pm.group(2), prefix_raw[open_idx:end_idx], prefix_masked[open_idx:end_idx]))
+        events.append(
+            _VarEvent(pm.start(), end_idx, "mut", pm.group(1), pm.group(2), prefix_raw[open_idx:end_idx], prefix_masked[open_idx:end_idx])
+        )
+    events.sort(key=lambda item: item.pos, reverse=True)
 
-    def _brace_depth(pos: int) -> int:
-        depth = 0
-        for ch in prefix_masked[:pos]:
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth = max(0, depth - 1)
-        return depth
-
-    # Track the latest let-binding RHS and any subsequent path mutations in forward order.
-    # Only unconditional (same brace depth as the let binding) replacements clear prior filenames;
-    # conditional mutations and unsupported Rust path shapes keep conservative fallback evidence.
-    events = sorted(
-        [(pos, "let", name, "", raw_s, mask_s) for pos, name, raw_s, mask_s in bindings]
-        + [(pos, "mut", name, method, raw_s, mask_s) for pos, name, method, raw_s, mask_s in mutations],
-        key=lambda item: item[0],
-        reverse=True,
-    )
     needed = set(_IDENT_RE.findall(masked_args))
-    per_var_events: dict[str, list[tuple[int, str, str, str, str]]] = {}
-    for pos, kind, name, method, rhs_raw, rhs_masked in events:
-        if name in needed:
-            per_var_events.setdefault(name, []).append((pos, kind, method, rhs_raw, rhs_masked))
-            if kind == "let":
-                needed.discard(name)
-            needed.update(_IDENT_RE.findall(rhs_masked))
+    per_var_events: dict[str, list[_VarEvent]] = {}
+    for ev in events:
+        if ev.name in needed:
+            per_var_events.setdefault(ev.name, []).append(ev)
+            if ev.kind == "let":
+                needed.discard(ev.name)
+            needed.update(_IDENT_RE.findall(ev.masked))
 
     chunks = [args_text]
-    for _, rev_list in per_var_events.items():
+    for rev_list in per_var_events.values():
         fwd = list(reversed(rev_list))
-        has_mutation = any(k == "mut" for _, k, _, _, _ in fwd)
-        if not has_mutation:
-            for _, _, _, rhs_raw, _ in fwd:
-                chunks.append(rhs_raw)
+        if not any(ev.kind == "mut" for ev in fwd):
+            chunks.extend(ev.raw for ev in fwd)
             continue
-        base_depth: int | None = None
-        simulated: PurePosixPath | None = None
-        fallback_raw: list[str] = []
-        for pos, kind, method, rhs_raw, _ in fwd:
-            depth = _brace_depth(pos)
-            if kind == "let":
-                base_depth = depth
-                lits = re.findall(r'"([^"]*)"', rhs_raw)
-                if lits:
-                    cur = PurePosixPath(lits[0])
-                    for seg in lits[1:]:
-                        cur = cur / seg
-                    simulated = cur
-                else:
-                    simulated = PurePosixPath("_")
-                    fallback_raw.append(rhs_raw)
-                continue
-            conditional = base_depth is not None and depth != base_depth
-            am = _QUOTED_ARG_RE.match(rhs_raw)
-            if not am:
-                fallback_raw.append(rhs_raw)
-                continue
-            arg = am.group(1)
-            base = simulated if simulated is not None else PurePosixPath("_")
-            if conditional:
-                # Keep pre-mutation path conservatively when mutation is inside a branch.
-                if simulated is not None:
-                    fallback_raw.append(f'"{simulated.as_posix()}"')
-            try:
-                if method == "push":
-                    next_path = base / arg
-                elif method == "set_file_name":
-                    if not arg or arg in (".", ".."):
-                        fallback_raw.append(rhs_raw)
-                        continue
-                    next_path = (base.parent / arg) if "/" in arg else base.with_name(arg)
-                elif method == "set_extension":
-                    if not arg:
-                        next_path = base.with_suffix("")
-                    elif arg.startswith(".") or "/" in arg:
-                        fallback_raw.append(rhs_raw)
-                        continue
-                    else:
-                        next_path = base.with_suffix("." + arg)
-                else:
-                    fallback_raw.append(rhs_raw)
-                    continue
-            except ValueError:
-                fallback_raw.append(rhs_raw)
-                continue
-            if conditional:
-                fallback_raw.append(f'"{next_path.as_posix()}"')
-            else:
-                simulated = next_path
-        if simulated is not None:
-            chunks.append(f'"{simulated.as_posix()}"')
-        chunks.extend(fallback_raw)
+        chunks.extend(_simulate_var_paths(prefix_masked, fwd))
     return "\n".join(chunks)
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
 UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")

@@ -736,6 +736,46 @@ class InvariantCheckTests(unittest.TestCase):
         for actual, prefix in zip(findings, expected_prefixes):
             self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
 
+    def test_path_mutation_simulator_handles_branches_alternatives_overwrites_and_leading_dot(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/branch_paths.rs",
+            "\n".join([
+                "fn consecutive_conditional(root: &Path, flag: bool) {",
+                '    let mut p = root.join("cache");',
+                "    if flag {",
+                '        p.set_file_name("memory");',
+                '        p.set_extension("db");',
+                "    }",
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn alternative_literals(root: &Path, flag: bool) {",
+                '    let mut p = root.join(if flag { "memory" } else { "cache" });',
+                '    p.set_extension("db");',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn guaranteed_overwrite(root: &Path, flag: bool) {",
+                '    let mut p = root.join("cache");',
+                '    if flag { p.set_file_name("memory.db"); }',
+                '    p.set_file_name("cache.db");',
+                "    let _ = Connection::open(&p);",
+                "}",
+                "fn leading_dot_extension(root: &Path) {",
+                '    let mut p = root.join("memory.db");',
+                '    p.set_extension(".bak");',
+                "    let _ = Connection::open(&p);",
+                "}",
+            ]) + "\n",
+        )
+        findings = sorted(f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f)
+        expected = [
+            "her/src/branch_paths.rs:12: memory-db-direct-open:",
+            "her/src/branch_paths.rs:7: memory-db-direct-open:",
+        ]
+        self.assertEqual(len(findings), len(expected), "\n".join(findings))
+        for actual, prefix in zip(findings, expected):
+            self.assertTrue(actual.startswith(prefix), f"expected {prefix!r}, got {actual!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
