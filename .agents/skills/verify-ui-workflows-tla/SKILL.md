@@ -15,11 +15,11 @@ Each basename under `model/` has a TLA+ module, a strict `.cfg` and a matching `
 
 | Model | Strict gen / dist / depth | Full `TypeOK` gen / dist / depth | `NoDeadlock` | `Next` coverage (excl. `Init`) | Holding | Broken (shortest steps) | Mutations |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `UiScheduleTimingTransaction` | 28,281 / 13,992 / 19 | 28,281 / 13,992 / 19 | pass | 18/18 TLC counters (18 named `Next` disjuncts; 16 distinct-producing; `CancelStale` 378; `Done` 4,318) | `TypeOK`, `OriginalTriplePreserved`, `OneTimingWriter`, `ExplicitConflictReview`, `UncertainWriteReadback`, `IndependentDraftPreserved`, `NoRepeatedCommittedTime`, `NoDeadlock` | none | 7/7 caught |
-| `UiPolicyEditors` | 805 / 516 / 4 | 4,141 / 2,085 / 15 | pass | 23/23 TLC counters (23 named `Next` disjuncts; 22 distinct-producing; `Done` 581) | `TypeOK`, `RestrictionBeforeRelaxation`, `ReviewedEndpointOnly`, `ExplicitInheritance`, `NoMutationReplayOnReadFailure`, `NoDeadlock` | `OriginalScopedRevision` (3), `LaterTypingPreserved` (7) | 5/5 caught |
+| `UiScheduleTimingTransaction` | 34,434 / 16,922 / 19 | 34,434 / 16,922 / 19 | pass | 18/18 TLC counters (18 named `Next` disjuncts; 16 distinct-producing; `CancelStale` 428; `Done` 5,994) | `TypeOK`, `OriginalTriplePreserved`, `OneTimingWriter`, `ExplicitConflictReview`, `UncertainWriteReadback`, `IndependentDraftPreserved`, `NoRepeatedCommittedTime`, `NoDeadlock` | none | 7/7 caught |
+| `UiPolicyEditors` | 805 / 516 / 4 | 4,156 / 2,090 / 15 | pass | 23/23 TLC counters (23 named `Next` disjuncts; 22 distinct-producing; `Done` 586) | `TypeOK`, `ReviewedEndpointOnly`, `ExplicitInheritance`, `NoMutationReplayOnReadFailure`, `NoDeadlock` | `RestrictionBeforeRelaxation` (3), `OriginalScopedRevision` (3), `LaterTypingPreserved` (7) | 4/4 caught |
 | `UiAdministrativeActions` | 1,074 / 578 / 3 | 12,180 / 3,816 / 12 | pass | 23/23 TLC counters (23 named `Next` disjuncts; 21 distinct-producing; `RejectPreview` 16; `Done` 1,936) | `TypeOK`, `ExactActionTarget`, `PreviewStillCurrent`, `CursorContinuity`, `InspectionHasNoEffects`, `QueuedIsNotCompleted`, `NoDeadlock` | `SessionScopedContinuation` (2) | 6/6 caught |
 
-Measured baseline at `799517c8` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, all 3 models deadlock-free with 0 unfired `Next` actions; 18/18 isolated holding-invariant mutations caught, 0 missed). All **18 holding checks and 3 failures** matched source predictions. Each model has one configuration. Initial alternatives separate workflows in one graph, so a family-specific implication can be vacuous on other branches.
+Measured baseline at `799517c8` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, all 3 models deadlock-free with 0 unfired `Next` actions; 17/17 isolated holding-invariant mutations caught, 0 missed). All **17 holding checks and 4 failures** reflect the checked-in strict models. Each model has one configuration. Initial alternatives separate workflows in one graph, so a family-specific implication can be vacuous on other branches.
 
 Actions represent a synchronous handler up to a wait, a single request or response observation, or an independent environment change. A server result abstracts the request's observable effect. Delayed reads, checks and later dispatches do not share a lock. Browser termination ends the trace. No persistent browser replay log is assumed. `Done` stutters at a completed or bounded observation. These checks concern safety, with no fairness or eventual network success assumed.
 
@@ -31,7 +31,7 @@ One primary page, drawer, backup, Reset or Undo path competes with one Schedule 
 
 Bound the main proposal to two submissions, with the second requiring a fresh decision after a conflict and complete read. A new restore decision captures a new triple. Schedule uses its original triple until conflict review. Drawer and backup compare their original and current triples before submission. Incomplete reads stop the retry in this trace. One review can go stale through another write, draft retirement or a session change. Post-dispatch reconciliation assumes the session survives. Superseded callbacks can return early in the source. One additional digest edit and one continuing backup edit are distinct from every saved value. A changed proposal after conflict ends this attempt. Discard and re-creation with a fresh backup ID are separate transactions. `sends`, `allCleared` and the edit flags survive draft retirement.
 
-A missing or malformed receipt allows either commit outcome. `verified` is a separate checked read. A matching read can retire a draft without proving which writer changed it. The follow-up view refresh runs outside the schedule fence for drawer, restore and backup. Secondary toast fallback reads and their display differences are abstracted. A partial backup result represents a matching committed-time echo with a failed policy file write. The single policy field can be retried once.
+A missing or malformed receipt allows either commit outcome. `verified` is a separate checked timing read, and `backupVerified` independently models the backup settings refresh (`her-ui/src/pages/SystemPage.tsx:192–205,271–275`) so retiring an uncertain backup draft requires both reads to succeed. A matching read can retire a draft without proving which writer changed it. The follow-up view refresh runs outside the schedule fence for drawer, restore and backup. Secondary toast fallback reads and their display differences are abstracted. A partial backup result represents a matching committed-time echo with a failed policy file write. The single policy field can be retried once.
 
 | Check | Required behavior and harm |
 | --- | --- |
@@ -111,7 +111,7 @@ Inspect either a direct key and turn ID or at most two distinct rows, one per pa
 
 ## Scratch mutations
 
-Use a clean scratch copy per substitution. Each pair gives the literal single-line `find` -> `replace` text inside the named module. Check the named invariant in isolation when a different violation would stop exploration first. The 18 pairs cover the predicted holding checks. The 3 predicted failures use unmodified witnesses.
+Use a clean scratch copy per substitution. Each pair gives the literal single-line `find` -> `replace` text inside the named module. Check the named invariant in isolation when a different violation would stop exploration first. The 17 pairs cover the holding checks. The 4 baseline failures use unmodified witnesses.
 
 ### UiScheduleTimingTransaction.tla
 
@@ -126,7 +126,7 @@ Use a clean scratch copy per substitution. Each pair gives the literal single-li
 ### UiPolicyEditors.tla
 
 - **TypeOK** `/\ issued = 0` -> `/\ issued = 4`
-- **RestrictionBeforeRelaxation** `!.sent = IF ok /\ n < 3` -> `!.sent = IF n < 3`
+- **RestrictionBeforeRelaxation** can fail in 3 steps on `whitelist`: follow `StartWhitelist -> WhitelistReply (ok=FALSE) -> ReadResult (ok=TRUE, matched={1})`. Phase ordering still holds (`({1,2} \cap wl.bad) = {}` guards step 3 while allowing step 3 itself to fail), but `pruneMatchingWlDirty` (`her-ui/src/pages/SecurityPage.tsx:150–156,612–634`) clears a failed field from `wl.dirty` when the subsequent readback matches it.
 - **ReviewedEndpointOnly** `IF phase' = "credential" THEN target ELSE 0` -> `IF phase' = "credential" THEN 3 ELSE 0`
 - **ExplicitInheritance** `!.mode = CASE flow = "route" -> "null"` -> `!.mode = CASE flow = "route" -> "inherit"`
 - **NoMutationReplayOnReadFailure** `phase' = "again" /\ issued' = issued` -> `phase' = "again" /\ issued' = IF flow = "rule" THEN issued + 1 ELSE issued`

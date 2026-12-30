@@ -13,12 +13,12 @@ Stages == {"ready", "review", "post", "read", "refresh", "retry", "policy", "don
 VARIABLES kind, phase, server, checked, baseline, writers, generation,
           peer, peerDraft, typed, own, continued, policy, late,
           proposal, stamp, version, reviewed, sends, result, verified,
-          readStarted, uncertainAt, retryTime, allCleared
+          readStarted, uncertainAt, retryTime, backupVerified, allCleared
 
 world == <<server, checked, writers, generation>>
 drafts == <<peerDraft, typed, own, continued, policy, allCleared>>
 dialog == <<proposal, stamp, version, reviewed>>
-proof == <<readStarted, uncertainAt, retryTime>>
+proof == <<readStarted, uncertainAt, retryTime, backupVerified>>
 vars == <<kind, phase, world, baseline, peer, drafts, late, dialog, sends,
           result, verified, proof>>
 
@@ -32,7 +32,7 @@ Init ==
     /\ late = TRUE
     /\ proposal = Initial /\ stamp = 0 /\ version = 0 /\ reviewed = FALSE
     /\ sends = <<>> /\ result = "none" /\ verified = FALSE
-    /\ readStarted = FALSE /\ uncertainAt = 0 /\ retryTime = FALSE
+    /\ readStarted = FALSE /\ uncertainAt = 0 /\ retryTime = FALSE /\ backupVerified = FALSE
     /\ allCleared = {}
 
 \* A second mount starts a digest-only publication with its own original base.
@@ -120,7 +120,7 @@ Submit ==
                        ELSE IF kind = "page" THEN baseline ELSE checked
        IN sends' = Append(sends, [base |-> baseline, expected |-> expected,
                                  approved |-> reviewed', valid |-> version = 0 /\ stamp = generation])
-    /\ result' = "none" /\ verified' = FALSE /\ readStarted' = FALSE
+    /\ result' = "none" /\ verified' = FALSE /\ readStarted' = FALSE /\ backupVerified' = FALSE
     /\ UNCHANGED <<kind, server, checked, baseline, peer, drafts, late,
                    proposal, stamp, version, uncertainAt, retryTime>>
 
@@ -153,7 +153,7 @@ Reply ==
     /\ policy' = (policy /\ result' # "committed")
     /\ allCleared' = IF own' = 0 THEN allCleared \cup {"main"} ELSE allCleared
     /\ UNCHANGED <<kind, checked, writers, peer, peerDraft, typed, continued,
-                   late, dialog, sends, verified, retryTime>>
+                   late, dialog, sends, verified, retryTime, backupVerified>>
 
 \* Check a complete triple independently of the receipt. No automatic retry.
 Readback ==
@@ -173,22 +173,25 @@ Readback ==
 \* Bound the second submission to the unchanged proposal. Later typing stays live.
 FinishView ==
     /\ phase = "refresh"
-    /\ phase' = IF result = "conflict" /\ verified /\ Len(sends) = 1 /\ ~continued THEN "ready"
-                ELSE IF result = "partial" /\ own = 0 THEN "retry" ELSE "done"
-    /\ own' = IF ~continued /\ (result \in Accepted \/
-                 (result = "uncertain" /\ verified /\ checked[2] = 1 /\ kind \notin Restore))
-              THEN 0 ELSE own
-    /\ baseline' = IF kind = "drawer" /\ result = "committed" THEN WithChanges(Expected) ELSE baseline
-    /\ allCleared' = IF own' = 0 THEN allCleared \cup {"main"} ELSE allCleared
+    /\ \E bv \in (IF kind = "backup" THEN BOOLEAN ELSE {TRUE}) :
+         /\ backupVerified' = bv
+         /\ phase' = IF result = "conflict" /\ verified /\ Len(sends) = 1 /\ ~continued THEN "ready"
+                     ELSE IF result = "partial" /\ own = 0 THEN "retry" ELSE "done"
+         /\ own' = IF ~continued /\ (result \in Accepted \/
+                      (result = "uncertain" /\ verified /\ checked[2] = 1 /\ kind \notin Restore
+                       /\ (kind # "backup" \/ bv)))
+                   THEN 0 ELSE own
+         /\ baseline' = IF kind = "drawer" /\ result = "committed" THEN WithChanges(Expected) ELSE baseline
+         /\ allCleared' = IF own' = 0 THEN allCleared \cup {"main"} ELSE allCleared
     /\ UNCHANGED <<kind, world, peer, peerDraft, typed, continued, policy, late,
-                   dialog, sends, result, verified, proof>>
+                   dialog, sends, result, verified, readStarted, uncertainAt, retryTime>>
 
 RetryPolicy ==
     /\ phase = "retry" /\ policy
     /\ retryTime' = (own # 0)
     /\ phase' = "policy"
     /\ UNCHANGED <<kind, world, baseline, peer, drafts, late, dialog, sends,
-                   result, verified, readStarted, uncertainAt>>
+                   result, verified, readStarted, uncertainAt, backupVerified>>
 
 PolicyReply ==
     /\ phase = "policy"
@@ -209,7 +212,7 @@ TypeOK ==
     /\ writers \subseteq {"main","peer"} /\ generation \in 0..6
     /\ peer \in {"ready","post","read","done"} /\ peerDraft \in 0..2
     /\ own \in 0..2 /\ stamp \in 0..6 /\ version \in 0..1
-    /\ {typed, continued, policy, late, reviewed, verified, readStarted, retryTime} \subseteq BOOLEAN
+    /\ {typed, continued, policy, late, reviewed, verified, readStarted, retryTime, backupVerified} \subseteq BOOLEAN
     /\ result \in Results /\ uncertainAt \in 0..2
     /\ Len(sends) <= 2
     /\ sends \in Seq([base : Triples, expected : Triples, approved : BOOLEAN, valid : BOOLEAN])
@@ -234,7 +237,7 @@ UncertainWriteReadback ==
     /\ (uncertainAt > 0 => readStarted /\ Len(sends) = uncertainAt /\ phase \in {"read","refresh","done"})
 IndependentDraftPreserved ==
     /\ (typed => peerDraft = 2)
-    /\ ("main" \in allCleared => own = 0 /\ (result \in Accepted \/ (result = "uncertain" /\ verified)))
+    /\ ("main" \in allCleared => own = 0 /\ (result \in Accepted \/ (result = "uncertain" /\ verified /\ (kind # "backup" \/ backupVerified))))
     /\ (continued => own = 2 /\ "main" \notin allCleared)
     /\ ("peer" \in allCleared => peer = "done" /\ server[1] = 1)
     /\ ("retired" \in allCleared => own = 0 /\ version = 1)

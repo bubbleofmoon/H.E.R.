@@ -203,14 +203,14 @@ Settle ==
 \* later choice remains dirty. A failed read never claims settlement.
 ReadResult ==
     /\ phase \in {"refresh","again"}
-    /\ \E ok \in BOOLEAN :
+    /\ \E ok \in BOOLEAN, matched \in (IF flow = "whitelist" THEN SUBSET wl.bad ELSE {{}}) :
         /\ phase' = IF ~ok /\ phase = "refresh" /\ confirmed > 0 THEN "failed" ELSE "done"
         /\ failedAt' = IF phase' = "failed" THEN issued ELSE failedAt
         /\ wire' = [wire EXCEPT !.readMode = IF ok /\ flow \in Local THEN env.mode ELSE @]
         /\ shown' = IF ok /\ flow \in Local THEN env.mode ELSE shown
         /\ draft' = IF ok /\ flow \in Scoped /\ draft = 1 /\ shown' = wire.mode THEN 0 ELSE draft
         /\ allDropped' = IF draft' = 0 /\ draft # 0 THEN allDropped \cup {draft} ELSE allDropped
-        /\ wl' = [wl EXCEPT !.dirty = @ \ wl.ok]
+        /\ wl' = [wl EXCEPT !.dirty = IF ok THEN @ \ (wl.ok \cup matched) ELSE @ \ wl.ok]
     /\ UNCHANGED <<flow, issued, confirmed, forced, env, edit, check, typed>>
 
 RetryRead ==

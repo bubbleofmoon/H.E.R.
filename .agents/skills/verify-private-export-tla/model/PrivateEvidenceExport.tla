@@ -434,9 +434,9 @@ StripChecks ==
 
 \* Procedural checks apply to every body move, even a rolled back one.
 StripGate ==
-    /\ (\A b \in t.allBodies: b \in {"raw", "stripped"} /\ StripChecks)
-    /\ (t.body # "none" => t.body \in t.allBodies /\ StripChecks)
-    /\ (t.report => t.body # "none" /\ StripChecks)
+    /\ (\A b \in t.allBodies: b \in {"raw", "stripped"} /\ b = t.scanned /\ StripChecks)
+    /\ (t.body # "none" => t.body \in t.allBodies /\ t.body = t.scanned /\ StripChecks)
+    /\ (t.report => t.body # "none" /\ t.body = t.scanned /\ StripChecks)
 
 PublicScanGate ==
     p.sent # "none" =>

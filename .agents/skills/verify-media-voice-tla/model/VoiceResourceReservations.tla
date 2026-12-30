@@ -131,7 +131,8 @@ RetryWav ==
           /\ processed' = IF outcome = "ok" THEN {1} ELSE {}
           /\ staged' = IF outcome = "error" THEN {} ELSE {1}
           /\ pc' = [pc EXCEPT ![1] = IF 1 \in staged' THEN "ready" ELSE "end"]
-    /\ UNCHANGED <<pair, bucket, charged, confirmed, chain, guarded, version, admitted, inspected, used,
+    /\ used' = [used EXCEPT ![1] = version]
+    /\ UNCHANGED <<pair, bucket, charged, confirmed, chain, guarded, version, admitted, inspected,
               synthesized, header, temp, active, swept, dropped, wavOK, aged, sent>>
 
 Lock ==

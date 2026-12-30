@@ -7,11 +7,11 @@ description: "Model-check HER offline private evidence export, stripping, public
 
 Sync commit: 799517c8
 
-Use `model/PrivateEvidenceExport.tla` with `model/PrivateEvidenceExport.cfg` to review changes to offline evidence handling. Measured baseline at `799517c8` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, deadlock-free with 0 unfired `Next` actions; 4/4 isolated holding-invariant mutations caught, 0 missed). All **6 failures and 4 holds** (including `TypeOK`) matched source predictions. No real files or publication services are needed by the model.
+Use `model/PrivateEvidenceExport.tla` with `model/PrivateEvidenceExport.cfg` to review changes to offline evidence handling. Measured baseline at `799517c8` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, deadlock-free with 0 unfired `Next` actions; 3/3 isolated holding-invariant mutations caught, 0 missed). All **7 failures and 3 holds** (including `TypeOK`) reflect the checked-in strict model. No real files or publication services are needed by the model.
 
 | Model | Strict gen / dist / depth | Full `TypeOK` gen / dist / depth | `NoDeadlock` | `Next` coverage (excl. `Init`) | Holding | Broken (shortest steps) | Mutations |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `PrivateEvidenceExport` | 149 / 118 / 4 | 17,210 / 6,744 / 29 | pass | 53/53 TLC counters (53 named `Next` disjuncts; 51 distinct-producing; `CollectWhole` 164; `Done` 2,018) | `TypeOK`, `StripGate`, `PublicScanGate`, `RetryPreservesCommit`, `NoDeadlock` | `CompleteSanitizationBeforeRelease` (3), `NoUnapprovedAudienceChange` (3), `ExactReviewedContent` (5), `PrivateKeyHandling` (6), `VerifiedSnapshotOnly` (10), `FailedRunPreservesSources` (10) | 4/4 caught |
+| `PrivateEvidenceExport` | 149 / 118 / 4 | 17,210 / 6,744 / 29 | pass | 53/53 TLC counters (53 named `Next` disjuncts; 51 distinct-producing; `CollectWhole` 164; `Done` 2,018) | `TypeOK`, `PublicScanGate`, `RetryPreservesCommit`, `NoDeadlock` | `CompleteSanitizationBeforeRelease` (3), `NoUnapprovedAudienceChange` (3), `ExactReviewedContent` (5), `PrivateKeyHandling` (6), `StripGate` (9), `VerifiedSnapshotOnly` (10), `FailedRunPreservesSources` (10) | 3/3 caught |
 
 ## Verification workflow
 
@@ -30,7 +30,7 @@ Use `model/PrivateEvidenceExport.tla` with `model/PrivateEvidenceExport.cfg` to 
 | `ExactReviewedContent` | Fail | The released body must match the reviewed bytes, including the staged scan for stripped content. Rebuilt metadata must match the scanned field sequence. A path change can substitute unreviewed prose. |
 | `FailedRunPreservesSources` | Fail | Interruption, output failure, retry and scanner refusal must preserve the source and admitted input records. A failed run can otherwise erase the only original. |
 | `NoUnapprovedAudienceChange` | Fail | Only approved public prose may cross the public boundary. Even a clean aggregate report can disclose private evidence. |
-| `StripGate` | Hold | Every body rename, including one later rolled back, requires transformation, a successful self-check of every row, scanner acceptance and report computation. The retained body and report must agree with that history. Skipping a step could advertise unchecked data as stripped. |
+| `StripGate` | Fail | Every moved body (in `t.allBodies` and retained `t.body`) must match the scanned staged file (`t.scanned`) and carry transformation, per-record self-check, scanner acceptance and report computation. Replacing the staged body between `ScanStage` and `MoveBody` (`scripts/strip_history.py:624–634`) can commit a raw body beside a clean report. |
 | `PublicScanGate` | Hold | The scanner must return acceptance for the body or blob and each supplied field before authorization. Ignoring a refusal would let flagged material through. |
 | `RetryPreservesCommit` | Hold | A retry must preserve the sole committed export from an admitted read and leave no new partial beside it. A lost acknowledgement could otherwise cause an overwrite. |
 
@@ -57,14 +57,15 @@ Only `public` has audience approval. The symbols `raw`, `stripped` and `report` 
 - `ExactReviewedContent` — Scan public prose, build arguments, replace the file with raw content and dispatch. The argument still names the same path.
 - `FailedRunPreservesSources` — Let `OpenPartial` truncate the live source by name, then interrupt before the first row. Retrying cannot restore it.
 - `NoUnapprovedAudienceChange` — Select a private report after both moves. A clean scan can authorize the report without checking audience approval.
+- `StripGate` — Scan the staged stripped body, swap it to raw before `MoveBody` (`scripts/strip_history.py:624–634`), compute and stage the report, and move the raw body into place (9 steps). `t.allBodies` and `t.body` record `"raw"` while `t.scanned` remains `"stripped"`.
 
 `s.allUsed`, `s.commits`, `s.lost`, `k.exposed` and `t.allBodies` retain cumulative evidence through cleanup, permission repair and retry. Inspect the retained partial, final, input, key permissions, body and report too. A successful rollback leaves no live body to check, but its earlier move remains in the history.
 
 ## Scratch mutations
 
-For `PrivateEvidenceExport`, reproduce the six failures above on untouched source. Challenge the four predicted holds individually. Start each time with a fresh scratch copy of the module and configuration, check the named invariant alone and apply exactly one literal find -> replace pair.
+For `PrivateEvidenceExport`, reproduce the seven failures above on untouched source. Challenge the three predicted holds individually. Start each time with a fresh scratch copy of the module and configuration, check the named invariant alone and apply exactly one literal find -> replace pair.
 
 - `TypeOK` — `commits |-> 0` -> `commits |-> 3`
-- `StripGate` — `ELSE IF t'.bad THEN "done" ELSE "stage"` -> `ELSE "stage"`
+- `StripGate` already has the 9-step baseline witness above.
 - `PublicScanGate` — `IF ~Accepted(p'.result) THEN "done"` -> `IF FALSE THEN "done"`
 - `RetryPreservesCommit` — `IF s.final = 0 THEN "before" ELSE "done"` -> `"before"`
