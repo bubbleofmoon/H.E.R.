@@ -16,7 +16,7 @@ Use `model/PrivateEvidenceExport.tla` with `model/PrivateEvidenceExport.cfg` to 
 ## Verification workflow
 
 1. Run the strict configuration first. Check each predicted failure independently in scratch so an earlier witness cannot mask a later one. Compare the first bad transition with the corresponding call below.
-2. Explore all four holding checks together in scratch with deadlock checking enabled. Record distinct states, depth, deadlocks and action coverage including `Done`. Aim for 1,500 to 8,000 distinct states and investigate any unfired action. Split above 25,000 while preserving coverage.
+2. Explore all three holding checks together in scratch with deadlock checking enabled. Record distinct states, depth, deadlocks and action coverage including `Done`. Aim for 1,500 to 8,000 distinct states and investigate any unfired action. Split above 25,000 while preserving coverage.
 3. Inspect traces with /statechart and `model/PrivateEvidenceExport.view.mjs`. Compare the full records for snapshot and retry (`s`), key (`k`), strip (`t`) and public decision (`p`). Try the scratch mutations below. Keep all strict checks in the shipped configuration.
 
 ## Properties and harms

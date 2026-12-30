@@ -175,11 +175,13 @@ FinishView ==
     /\ phase = "refresh"
     /\ \E bv \in (IF kind = "backup" THEN BOOLEAN ELSE {TRUE}) :
          /\ backupVerified' = bv
-         /\ phase' = IF result = "conflict" /\ verified /\ Len(sends) = 1 /\ ~continued THEN "ready"
+         /\ phase' = IF result = "conflict" /\ verified /\ (kind # "backup" \/ bv)
+                        /\ Len(sends) = 1 /\ ~continued THEN "ready"
                      ELSE IF result = "partial" /\ own = 0 THEN "retry" ELSE "done"
          /\ own' = IF ~continued /\ (result \in Accepted \/
-                      (result = "uncertain" /\ verified /\ checked[2] = 1 /\ kind \notin Restore
-                       /\ (kind # "backup" \/ bv)))
+                      (result = "uncertain" /\ kind \notin Restore /\
+                       (IF kind = "backup" THEN bv /\ server[2] = 1
+                        ELSE verified /\ checked[2] = 1)))
                    THEN 0 ELSE own
          /\ baseline' = IF kind = "drawer" /\ result = "committed" THEN WithChanges(Expected) ELSE baseline
          /\ allCleared' = IF own' = 0 THEN allCleared \cup {"main"} ELSE allCleared
