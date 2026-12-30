@@ -34,7 +34,7 @@ Hold ==
   /\ UNCHANGED <<recorded, base, generation, full, required, revised, verified, attempt, db, tagged, fitted, sent, receipt, confirmed, counted, allHits, appliedTo, crashed>>
 
 Revise ==
-  /\ phase = "check" /\ ~revised /\ revised' = TRUE
+  /\ phase \in {"check","fit","poll","submit"} /\ ~revised /\ revised' = TRUE
   /\ UNCHANGED <<pending, recorded, phase, base, generation, full, required, verified, attempt, db, tagged, fitted, sent, receipt, confirmed, counted, allHits, appliedTo, crashed>>
 
 Replace ==

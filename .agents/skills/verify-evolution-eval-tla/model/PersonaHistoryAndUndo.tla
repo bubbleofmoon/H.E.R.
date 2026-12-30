@@ -41,14 +41,14 @@ Init ==
     /\ restart = FALSE
     /\ second \in {"fixed","absent"}
     /\ def = "A"
-    /\ over = "inherit"
+    /\ damage \in {"none","library","prompt","invalidEntry"}
+    /\ over \in (IF History THEN {"inherit"} ELSE {"inherit","A"})
     /\ switch = "ready"
     /\ drop = TRUE
     /\ log = "added"
     /\ sampled = "none"
     /\ mixed = FALSE
     /\ rejected = FALSE
-    /\ damage \in {"none","library","prompt","invalidEntry"}
     /\ overwritten = FALSE
 
 EditDamaged ==
@@ -232,7 +232,7 @@ TypeOK ==
     /\ proof \in BOOLEAN /\ selected \in BOOLEAN /\ receipt \in BOOLEAN /\ restart \in BOOLEAN
     /\ undo \in {"accepted","reserved","visible","interrupted","synced","reverted","returned"}
     /\ allUndos \in 0..2 /\ precise \in BOOLEAN
-    /\ second \in {"fixed","absent","draft","approved"} /\ def \in {"A","B","none"} /\ over \in {"inherit","B"}
+    /\ second \in {"fixed","absent","draft","approved"} /\ def \in {"A","B","none"} /\ over \in {"inherit","A","B"}
     /\ switch \in {"ready","published","done"} /\ drop \in BOOLEAN
     /\ log \in {"added","removed","restored"} /\ sampled \in {"none","old","empty","shown"}
     /\ mixed \in BOOLEAN /\ rejected \in BOOLEAN /\ overwritten \in BOOLEAN

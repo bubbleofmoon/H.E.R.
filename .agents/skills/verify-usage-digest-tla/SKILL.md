@@ -9,7 +9,7 @@ Sync commit: 99c66fd0
 
 Use this skill when changing the path from a provider receipt or transcript fact to a durable charge, delivered briefing, checkpoint or Digest result. Start with DigestCoverageCommit for learning changes. Follow the handoffs to SharedExtractionSettlement for cost and publication, CheckpointPreparationAdoption for admission, and UsageReceiptAccounting for post-submission accounting.
 
-Measured baseline at `99c66fd0` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, all 7 models deadlock-free with 0 unfired `Next` actions; 40/40 isolated holding-invariant mutations caught, 0 missed). All **8 failing invariants and 40 holding invariants** (including seven `TypeOK` checks) matched source predictions. Each model stays well below the 15,000-state target (hard limit 25,000).
+Measured baseline at `99c66fd0` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, all 7 models deadlock-free with 0 unfired `Next` actions; 39/39 isolated holding-invariant mutations caught, 0 missed). All **9 failing invariants and 39 holding invariants** (including seven `TypeOK` checks) reflect the checked-in strict models. Each model stays well below the 15,000-state target (hard limit 25,000).
 
 ## Run and interpret
 
@@ -24,7 +24,7 @@ The models check finite safety properties. They make no liveness claim. Each act
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `UsageReceiptAccounting` | 198 / 193 / 8 | 1,154 / 904 / 13 | pass | 16/16 TLC counters (16 named `Next` disjuncts; 15 distinct-producing; `Done` 232) | `TypeOK`, `MissingIsUnknown`, `ContradictionsStayUnknown`, `PreparationIsSubset`, `NoDeadlock` | `OnePhysicalAttempt` (7), `CompactionPreservesAccounting` (7), `ResetHasBoundary` (7) | 4/4 caught |
 | `VerbatimHistoryEvidence` | 2,016 / 1,170 / 13 | 2,016 / 1,170 / 13 | pass | 13/13 TLC counters (13 named `Next` disjuncts; 12 distinct-producing; `Done` 384) | `TypeOK`, `OneSourceOneSequence`, `ConfirmedRepliesOnly`, `ScopedDetail`, `ReplayRevalidatesEvidence`, `ClearBoundaryPreserved`, `ExplicitGaps`, `NoDeadlock` | none | 7/7 caught |
-| `BriefingMaterialDelivery` | 1,392 / 986 / 10 | 8,600 / 5,088 / 21 | pass | 17/17 TLC counters (17 named `Next` disjuncts; 16 distinct-producing; `Done` 1,224) | `TypeOK`, `ConfirmedBeforeHit`, `IdempotentHitRecovery`, `CurrentRelationshipOnly`, `GenerationCorrectBriefing`, `IncarnationScopedReceipt`, `NoDeadlock` | `SubmittedMaterialOnly` (9) | 6/6 caught |
+| `BriefingMaterialDelivery` | 129 / 111 / 5 | 11,744 / 6,688 / 21 | pass | 17/17 TLC counters (17 named `Next` disjuncts; 16 distinct-producing; `Done` 1,616) | `TypeOK`, `ConfirmedBeforeHit`, `IdempotentHitRecovery`, `GenerationCorrectBriefing`, `IncarnationScopedReceipt`, `NoDeadlock` | `CurrentRelationshipOnly` (4), `SubmittedMaterialOnly` (9) | 5/5 caught |
 | `DenseWorkerAdmission` | 2,956 / 1,400 / 15 | 2,956 / 1,400 / 15 | pass | 17/17 TLC counters (17 named `Next` disjuncts; 16 distinct-producing; `Done` 224) | `TypeOK`, `BoundedWorkerOwnership`, `ExpiredResultDiscarded`, `FingerprintConsistency`, `SparseFallbackPreserved`, `NoLingeringCancellation`, `NoDeadlock` | none | 6/6 caught |
 | `CheckpointPreparationAdoption` | 7,931 / 3,278 / 13 | 7,931 / 3,278 / 13 | pass | 16/16 TLC counters (16 named `Next` disjuncts; 15 distinct-producing; `Done` 1,500) | `TypeOK`, `ExclusivePreparationLease`, `MatchingReplayBase`, `CurrentPolicyAndStore`, `NoPartialRound`, `AtomicAdoption`, `MissDoesNotFabricateCoverage`, `NoDeadlock` | none | 7/7 caught |
 | `DigestCoverageCommit` | 1,012 / 658 / 7 | 2,090 / 1,230 / 10 | pass | 14/14 TLC counters (14 named `Next` disjuncts; 13 distinct-producing; `Done` 497) | `TypeOK`, `ContinuousPrefixOnly`, `ExactOriginalEvidence`, `TemporaryMeansTemporary`, `ConcurrentCorrectionPreserved`, `NoDeadlock` | `AtomicFindingAndReceipt` (6), `CompleteEmptyRequired` (6) | 5/5 caught |
@@ -32,7 +32,7 @@ The models check finite safety properties. They make no liveness claim. Each act
 
 ## UsageReceiptAccounting
 
-One durable turn and one preparation. A turn can omit its attempt ID, protocol and prefix. A matching legacy measured place is consumed once. A preparation can be withdrawn before sending. Otherwise it has a missing or measured result followed by one repeated or conflicting observation. Code 0 encodes missing and code 4 is reserved for an explicit reported zero. Nonzero samples abstract a single billable unit, with incompatible provider evidence in cases 1 and 2. The place key deduplicates billing independently of request evidence. The oldest paid sample is folded with retention one. The crash cut follows the successful rewrite before the separate marker write, or precedes the turn append. One completed reset can lose its best-effort fence. All attempts, ordered receipt observations and cumulative charge counts survive both operations. Only the expected current projection subtracts explicitly retired IDs. Excludes torn nonempty writes, pricing, quotas and pre-submission reserves.
+One durable turn and one preparation. A turn can omit its attempt ID, protocol and prefix. A matching legacy measured place is consumed once. A preparation can be withdrawn before sending. Otherwise it has a missing or measured result followed by one repeated or conflicting observation. Code 0 encodes missing and code 4 is reserved for an explicit reported zero. Nonzero samples abstract a single billable unit, with incompatible provider evidence in cases 1 and 2. The place key deduplicates billing independently of request evidence. The oldest paid sample is folded with retention one. The crash cut follows the successful rewrite before the separate marker write, or precedes the turn append. One completed reset can lose its best-effort fence. All attempts, ordered receipt observations, cumulative charge counts, and merged classification projections (`allReport`) survive both operations so `MissingIsUnknown` and `ContradictionsStayUnknown` remain nonvacuous after `Compact` and `Truncate`. Only the expected current projection subtracts explicitly retired IDs. Excludes torn nonempty writes, pricing, quotas and pre-submission reserves.
 
 | Invariant | Expected | Property and harm |
 | --- | --- | --- |
@@ -86,7 +86,7 @@ One turn, two offered IDs, full or delta, one persona bump, optional relationshi
 | `SubmittedMaterialOnly` | Fails | Only fitted, submitted material may receive hits or discarded memories gain ranking credit. At the store API boundary fit one ID, omit explicit confirmation IDs and recover both pending IDs. |
 | `ConfirmedBeforeHit` | Holds | Abandoned attempts must never count as successful use or preparation biases recall. |
 | `IdempotentHitRecovery` | Holds | Retry after a lost acknowledgement must not count the turn twice or recall is inflated. |
-| `CurrentRelationshipOnly` | Holds | A required revision check must reject stale sections or withdrawn relationships reach the model. |
+| `CurrentRelationshipOnly` | Fails | A required revision check must reject stale sections or withdrawn relationships reach the model. Because the read transaction commits at `her/src/harness.rs:1199` before dispatch at `3527–3590`, a revision arriving between `Check` and `Fit`/`Poll`/`Submit` reaches dispatch without re-verification (4-step trace: `Plan -> Hold -> Check -> Revise`). |
 | `GenerationCorrectBriefing` | Holds | A delta needs an installed base of this generation or the prompt loses essential context. |
 | `IncarnationScopedReceipt` | Holds | A receipt must match its original database or a reused ID in replacement memory gets another store's hits. |
 
@@ -196,7 +196,7 @@ Two worker roles, one extraction ID carried by a pending packet and a distinct r
 
 ## Scratch mutations
 
-Use one literal, single-line `find -> replace` pair at a time in a fresh copy of the named module. Check the named invariant with its matching configuration. Each of the 40 expected holds has one pair. The 8 predicted failures need no mutation. Their unmodified witnesses appear with the properties above.
+Use one literal, single-line `find -> replace` pair at a time in a fresh copy of the named module. Check the named invariant with its matching configuration. Each of the 39 expected holds has one pair. The 9 baseline failures need no mutation. Their unmodified witnesses appear with the properties above.
 
 ### UsageReceiptAccounting
 
@@ -220,7 +220,7 @@ Use one literal, single-line `find -> replace` pair at a time in a fresh copy of
 - `TypeOK`  `attempt' = 2` -> `attempt' = 3`
 - `ConfirmedBeforeHit`  `confirmed' = TRUE /\ receipt' = sent` -> `confirmed' = FALSE /\ receipt' = sent`
 - `IdempotentHitRecovery`  `CanCharge /\ ~counted` -> `CanCharge`
-- `CurrentRelationshipOnly`  `verified' = Allowed` -> `verified' = TRUE`
+- `CurrentRelationshipOnly` already has the 4-step baseline witness above (`Plan -> Hold -> Check -> Revise`).
 - `GenerationCorrectBriefing`  `full' = (~Current)` -> `full' = FALSE`
 - `IncarnationScopedReceipt`  `tagged /\ db = 1 /\ receipt` -> `tagged /\ receipt`
 

@@ -14,7 +14,7 @@ const steps = {
   "Bump": "invalidate installed material after a persona change",
   "Plan": "choose full delivery unless a current installation exists",
   "Hold": "hold the two prepared IDs under the selected generation",
-  "Revise": "supersede a relationship section before revalidation",
+  "Revise": "supersede a relationship section",
   "Replace": "replace memory storage with a new incarnation",
   "Check": "compare required relationship revisions and reproject material",
   "Fit": "fit only the surviving material prefix",
