@@ -334,7 +334,47 @@ def _preceded_by_cond_kw(masked: str, pos: int) -> bool:
 
 
 def _changes_file_name(seg: str) -> bool:
-    return bool(seg) and seg != "."
+    return PurePosixPath(seg) != PurePosixPath(".")
+
+
+_LOOP_KW_RE = re.compile(r"\b(?:for|while|loop)\b")
+
+
+def _loop_end_per_pos(masked: str) -> list[int]:
+    """Return outermost enclosing loop close-brace index (or len(masked) if unclosed) per index, else -1."""
+    n = len(masked)
+    out = [-1] * (n + 1)
+    # Track open braces: (open_idx, is_loop_brace).
+    stack: list[tuple[int, bool]] = []
+    pending_loop = False
+    i = 0
+    while i < n:
+        ch = masked[i]
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (masked[j].isalnum() or masked[j] == "_"):
+                j += 1
+            if _LOOP_KW_RE.fullmatch(masked[i:j]):
+                pending_loop = True
+            i = j
+            continue
+        if ch == ";":
+            pending_loop = False
+        elif ch == "{":
+            stack.append((i, pending_loop))
+            pending_loop = False
+        elif ch == "}" and stack:
+            open_idx, is_loop = stack.pop()
+            if is_loop:
+                for k in range(open_idx, i + 1):
+                    if out[k] == -1 or i + 1 > out[k]:
+                        out[k] = i + 1
+        i += 1
+    for open_idx, is_loop in stack:
+        if is_loop:
+            for k in range(open_idx, n + 1):
+                out[k] = n
+    return out
 
 
 def _is_standalone_stmt(prefix_masked: str, ev: _VarEvent) -> bool:
@@ -494,6 +534,7 @@ def _scoped_db_context(
     prefix_raw = non_test_code[scope_start:call_start]
     prefix_masked = masked_code[scope_start:call_start]
     depths, suffix_min = _brace_depths(prefix_masked)
+    loop_ends = _loop_end_per_pos(prefix_masked)
 
     events: list[_VarEvent] = []
     let_eq_positions: set[int] = set()
@@ -564,8 +605,14 @@ def _scoped_db_context(
             if idx not in selected:
                 selected[idx] = ev
                 refs = ev_idents[idx]
+                in_loop_end = loop_ends[ev.pos]
                 for ref in refs:
-                    bound = ev.pos if ref == ev.name else ev.end_pos
+                    if ref == ev.name:
+                        bound = ev.pos
+                    elif in_loop_end != -1:
+                        bound = in_loop_end if in_loop_end > ev.end_pos else ev.end_pos
+                    else:
+                        bound = ev.end_pos
                     if bound > max_pos.get(ref, -1):
                         max_pos[ref] = bound
                         changed = True
