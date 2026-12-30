@@ -3,7 +3,7 @@
  * Covers her/src/turn_recovery.rs (decide, preserve_finalization_claim,
  * decide_evidence, reconcile_harness, apply_at, resolve, resolutions) and
  * her/src/send_outbox.rs (ItemState, resendable, needs_verification).
- * Sync commit: her/verify-skills (post-2536fcec).
+ * Sync commit: 458fa401.
  *)
 EXTENDS Naturals
 
@@ -16,20 +16,21 @@ VARIABLES
   unsettledTools,    \* BOOLEAN: tool run still running/uncertain
   submitted,         \* BOOLEAN: model attempt started
   claim,             \* "none" | "cancel_requested" | "cancel_observation_sleep" | "completion_observed"
-  valid,             \* BOOLEAN: epoch/session/allowlist still valid
+  row,               \* Harness evidence sampled during reconciliation
+  authority,         \* only a replay candidate calls validity
   voided,            \* BOOLEAN: reset/revocation ended epoch after turn began
   ledgerState,       \* "open" | "paused" | "resumed" | "abandoned" | "completed" | "failed" | "cancelled" | "resolved"
   pauseReason,       \* "none" | "send-unresolved" | "harness-interrupted" | "dsh-retired"
   journalStage,      \* "processing" | "interrupted" | "received_replay" | "handled"
   resolution,        \* "none" | "retry" | "abandon"
   retryConfirmed,    \* BOOLEAN: operator passed confirm:true
-  epochRotated,      \* BOOLEAN: token epoch rotated on pause/abandon
+  rotationRequested,      \* BOOLEAN: rotation requested, possibly a no-op
   outboxWritable,    \* BOOLEAN: send-outbox readable at restart
   legacyClaimed      \* BOOLEAN: started from a pre-fix claimed retry resolution
 
 vars == << turnKind, phase, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-           submitted, claim, valid, voided, ledgerState, pauseReason,
-           journalStage, resolution, retryConfirmed, epochRotated, outboxWritable,
+           submitted, claim, row, authority, voided, ledgerState, pauseReason,
+           journalStage, resolution, retryConfirmed, rotationRequested, outboxWritable,
            legacyClaimed >>
 
 Init ==
@@ -41,14 +42,15 @@ Init ==
       /\ unsettledTools = FALSE
       /\ submitted = FALSE
       /\ claim = "none"
-      /\ valid \in {TRUE, FALSE}
+      /\ row = "unchecked"
+      /\ authority = "unchecked"
       /\ voided = FALSE
       /\ ledgerState = "open"
       /\ pauseReason = "none"
       /\ journalStage = "processing"
       /\ resolution = "none"
       /\ retryConfirmed = FALSE
-      /\ epochRotated = FALSE
+      /\ rotationRequested = FALSE
       /\ outboxWritable = TRUE
       /\ legacyClaimed = FALSE)
   \* Pre-fix persisted state: an older build recorded resolution="retry" on a claimed turn.
@@ -60,14 +62,15 @@ Init ==
       /\ unsettledTools = FALSE
       /\ submitted = TRUE
       /\ claim \in {"cancel_requested", "completion_observed"}
-      /\ valid = TRUE
+      /\ row = "unchecked"
+      /\ authority = "unchecked"
       /\ voided = FALSE
       /\ ledgerState = "resolved"
       /\ pauseReason = "send-unresolved"
       /\ journalStage = "interrupted"
       /\ resolution = "retry"
       /\ retryConfirmed = TRUE
-      /\ epochRotated = TRUE
+      /\ rotationRequested = TRUE
       /\ outboxWritable = TRUE
       /\ legacyClaimed = TRUE)
 
@@ -85,8 +88,8 @@ StartAttempt ==
   /\ ~submitted
   /\ submitted' = TRUE
   /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  claim, valid, voided, ledgerState, pauseReason, journalStage,
-                  resolution, retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  claim, row, authority, voided, ledgerState, pauseReason, journalStage,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 RunToolSettled ==
   /\ phase = "live"
@@ -95,9 +98,9 @@ RunToolSettled ==
   /\ ~hasTools
   /\ hasTools' = TRUE
   /\ unsettledTools' = FALSE
-  /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, submitted, claim, valid, voided,
+  /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, submitted, claim, row, authority, voided,
                   ledgerState, pauseReason, journalStage, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 RunToolUnsettled ==
   /\ phase = "live"
@@ -106,9 +109,9 @@ RunToolUnsettled ==
   /\ ~hasTools
   /\ hasTools' = TRUE
   /\ unsettledTools' = TRUE
-  /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, submitted, claim, valid, voided,
+  /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, submitted, claim, row, authority, voided,
                   ledgerState, pauseReason, journalStage, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 WriteOutboxAttempt ==
   /\ phase = "live"
@@ -116,33 +119,33 @@ WriteOutboxAttempt ==
   /\ outbox = "none"
   /\ outbox' = "attempted"
   /\ UNCHANGED << turnKind, phase, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason, journalStage,
-                  resolution, retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  submitted, claim, row, authority, voided, ledgerState, pauseReason, journalStage,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 FinishOutboxConfirmed ==
   /\ phase = "live"
   /\ outbox = "attempted"
   /\ outbox' = "confirmed"
   /\ outboxEverConfirmed' = TRUE
-  /\ UNCHANGED << turnKind, phase, hasTools, unsettledTools, submitted, claim, valid, voided,
+  /\ UNCHANGED << turnKind, phase, hasTools, unsettledTools, submitted, claim, row, authority, voided,
                   ledgerState, pauseReason, journalStage, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 FinishOutboxRefused ==
   /\ phase = "live"
   /\ outbox = "attempted"
   /\ outbox' = "not_committed"
   /\ UNCHANGED << turnKind, phase, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason, journalStage,
-                  resolution, retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  submitted, claim, row, authority, voided, ledgerState, pauseReason, journalStage,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 FinishOutboxUnknown ==
   /\ phase = "live"
   /\ outbox = "attempted"
   /\ outbox' = "unknown"
   /\ UNCHANGED << turnKind, phase, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason, journalStage,
-                  resolution, retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  submitted, claim, row, authority, voided, ledgerState, pauseReason, journalStage,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 RecordCancelClaim ==
   /\ phase = "live"
@@ -150,8 +153,8 @@ RecordCancelClaim ==
   /\ claim = "none"
   /\ claim' = "cancel_requested"
   /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, valid, voided, ledgerState, pauseReason, journalStage,
-                  resolution, retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  submitted, row, authority, voided, ledgerState, pauseReason, journalStage,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 RecordObservationSleepCancel ==
   /\ phase = "live"
@@ -160,8 +163,8 @@ RecordObservationSleepCancel ==
   /\ claim = "none"
   /\ claim' = "cancel_observation_sleep"
   /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, valid, voided, ledgerState, pauseReason, journalStage,
-                  resolution, retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  submitted, row, authority, voided, ledgerState, pauseReason, journalStage,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 RecordCompletionClaim ==
   /\ phase = "live"
@@ -169,176 +172,113 @@ RecordCompletionClaim ==
   /\ claim = "none"
   /\ claim' = "completion_observed"
   /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, valid, voided, ledgerState, pauseReason, journalStage,
-                  resolution, retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  submitted, row, authority, voided, ledgerState, pauseReason, journalStage,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
+
+\* Only inspect Harness after the send check. Missing work distinguishes an
+\* attempt record from acceptance. A stored pause here has send-unresolved.
+RowChoices(readable) ==
+  IF turnKind = "historic_dsh" \/ ~readable \/ outbox \in {"attempted", "unknown"}
+  THEN {"unchecked"}
+  ELSE
+    (IF turnKind = "mimic_harness" THEN {"mode_unreadable"} ELSE {})
+    \cup {"store_unavailable"}
+    \cup (IF submitted THEN {"running", "failed", "completed", "sleep", "cancelled", "paused", "missing_accepted"}
+          ELSE {})
+    \cup (IF ~hasTools THEN {"missing"} ELSE {})
+    \cup (IF turnKind = "mimic_harness" /\ ~hasTools /\ outbox = "none" THEN {"missing_expired"} ELSE {})
 
 Crash ==
   /\ phase = "live"
   /\ phase' = "crashed"
   /\ journalStage' = "interrupted"
-  /\ outboxWritable' \in {TRUE, FALSE}
+  /\ outboxWritable' \in BOOLEAN
+  /\ row' \in RowChoices(outboxWritable')
   /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason,
-                  resolution, retryConfirmed, epochRotated, legacyClaimed >>
+                  submitted, claim, authority, voided, ledgerState, pauseReason,
+                  resolution, retryConfirmed, rotationRequested, legacyClaimed >>
 
-\* --- Restart reconciliation (reconcile_harness + decide_evidence + preserve_finalization_claim) ---
+\* Pass::reconcile_harness and the historic DSH subset of decide_evidence.
+\* Check effects before finalization and eligibility. Failed is deliberately
+\* grouped with running, not with completed Harness work.
+HarnessVerdict ==
+  IF row \in {"mode_unreadable", "store_unavailable", "missing_accepted"}
+  THEN "send-unresolved"
+  ELSE IF row \in {"missing", "missing_expired"}
+       THEN IF turnKind # "mimic_harness" \/ SendState # "none" THEN "send-unresolved"
+            ELSE IF row = "missing_expired" THEN "cancelled" ELSE "resume"
+  ELSE IF unsettledTools \/ row = "paused" THEN "send-unresolved"
+  ELSE IF turnKind = "chat_harness" THEN "harness-interrupted"
+  ELSE IF row \in {"completed", "sleep"} THEN "completed"
+  ELSE IF row = "cancelled" THEN "cancelled"
+  ELSE IF ~hasTools /\ SendState = "none" THEN "resume"
+  ELSE "failed"
 
-ReconcilePauseUnresolved ==
+Evidence ==
+  IF SendState \in {"unresolved", "unreadable"} THEN "send-unresolved"
+  ELSE IF turnKind # "historic_dsh" THEN HarnessVerdict
+  ELSE IF ~submitted THEN "resume"
+  ELSE IF claim # "none" THEN "completed"
+  ELSE "dsh-retired"
+
+Pauses == {"send-unresolved", "harness-interrupted", "dsh-retired"}
+Verdict ==
+  IF Evidence \in Pauses THEN Evidence
+  ELSE IF claim = "cancel_requested" THEN "cancelled"
+  ELSE IF claim = "cancel_observation_sleep" THEN "completed"
+  ELSE IF claim = "completion_observed" /\ Evidence # "failed" THEN "completed"
+  ELSE Evidence
+
+facts == <<turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
+           submitted, claim, row, voided, resolution, retryConfirmed, outboxWritable, legacyClaimed>>
+
+ReconcilePause ==
   /\ phase = "crashed"
-  /\ (SendState \in {"unresolved", "unreadable"} \/ unsettledTools \/ (turnKind = "chat_harness" /\ ~submitted))
+  /\ Verdict \in Pauses
   /\ phase' = "paused"
   /\ ledgerState' = "paused"
-  /\ pauseReason' = "send-unresolved"
-  /\ epochRotated' = TRUE
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, journalStage, resolution,
-                  retryConfirmed, outboxWritable, legacyClaimed >>
+  /\ pauseReason' = Verdict
+  /\ rotationRequested' = TRUE
+  /\ UNCHANGED <<facts, authority, journalStage>>
 
-ReconcilePauseChatInterrupted ==
+ReconcileTerminal ==
   /\ phase = "crashed"
-  /\ turnKind = "chat_harness"
-  /\ SendState \notin {"unresolved", "unreadable"}
-  /\ ~unsettledTools
-  /\ submitted
-  /\ phase' = "paused"
-  /\ ledgerState' = "paused"
-  /\ pauseReason' = "harness-interrupted"
-  /\ epochRotated' = TRUE
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, journalStage, resolution,
-                  retryConfirmed, outboxWritable, legacyClaimed >>
-
-ReconcilePauseDshRetired ==
-  /\ phase = "crashed"
-  /\ turnKind = "historic_dsh"
-  /\ SendState \notin {"unresolved", "unreadable"}
-  /\ ~unsettledTools
-  /\ submitted
-  /\ claim = "none"
-  /\ phase' = "paused"
-  /\ ledgerState' = "paused"
-  /\ pauseReason' = "dsh-retired"
-  /\ epochRotated' = TRUE
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, journalStage, resolution,
-                  retryConfirmed, outboxWritable, legacyClaimed >>
-
-ReconcilePreserveCancel ==
-  /\ phase = "crashed"
-  /\ turnKind # "chat_harness"
-  /\ SendState \notin {"unresolved", "unreadable"}
-  /\ ~unsettledTools
-  /\ claim = "cancel_requested"
+  /\ Verdict \in {"completed", "failed", "cancelled"}
   /\ phase' = "done"
-  /\ ledgerState' = "cancelled"
+  /\ ledgerState' = Verdict
   /\ journalStage' = "handled"
-  /\ epochRotated' = TRUE
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, resolution,
-                  retryConfirmed, outboxWritable, legacyClaimed >>
+  /\ rotationRequested' = (claim \in {"cancel_requested", "cancel_observation_sleep"} \/ row = "missing_expired")
+  /\ UNCHANGED <<facts, authority, pauseReason>>
 
-ReconcilePreserveObservationSleep ==
+\* validity checks the wake/mode match, participation in BOTH views, token
+\* epoch and any recorded live session. Storage/Unavailable leaves both
+\* records untouched. A later pass may sample a different result.
+Denials == {"mode_changed", "pass_denied", "fresh_denied", "service_lost", "epoch_changed", "session_changed"}
+VerifyReplay ==
   /\ phase = "crashed"
-  /\ turnKind # "chat_harness"
-  /\ SendState \notin {"unresolved", "unreadable"}
-  /\ ~unsettledTools
-  /\ claim = "cancel_observation_sleep"
-  /\ phase' = "done"
-  /\ ledgerState' = "completed"
-  /\ journalStage' = "handled"
-  /\ epochRotated' = TRUE
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, resolution,
-                  retryConfirmed, outboxWritable, legacyClaimed >>
-
-ReconcilePreserveCompletion ==
-  /\ phase = "crashed"
-  /\ turnKind # "chat_harness"
-  /\ SendState \notin {"unresolved", "unreadable"}
-  /\ ~unsettledTools
-  /\ claim = "completion_observed"
-  /\ ((SendState = "none" /\ ~hasTools) \/ turnKind = "historic_dsh")
-  /\ phase' = "done"
-  /\ ledgerState' = "completed"
-  /\ journalStage' = "handled"
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+  /\ Verdict = "resume"
+  /\ authority \in {"unchecked", "unavailable"}
+  /\ authority' \in Denials \cup {"admitted", "unavailable"}
+  /\ UNCHANGED <<facts, phase, ledgerState, journalStage, pauseReason, rotationRequested>>
 
 ReconcileResume ==
   /\ phase = "crashed"
-  /\ SendState = "none"
-  /\ ~unsettledTools
-  /\ ~hasTools
-  /\ claim = "none"
-  /\ valid
-  /\ (turnKind = "mimic_harness" \/ (turnKind = "historic_dsh" /\ ~submitted))
+  /\ Verdict = "resume"
+  /\ authority = "admitted"
   /\ phase' = "done"
   /\ ledgerState' = "resumed"
-  /\ journalStage' = "received_replay"
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
-
-ReconcileCrashAfterResumed ==
-  /\ phase = "crashed"
-  /\ SendState = "none"
-  /\ ~unsettledTools
-  /\ ~hasTools
-  /\ claim = "none"
-  /\ valid
-  /\ (turnKind = "mimic_harness" \/ (turnKind = "historic_dsh" /\ ~submitted))
-  /\ phase' = "done"
-  /\ ledgerState' = "resumed"
-  \* HER_FAULT_EXIT_AFTER_RESUMED boundary: journal stays interrupted, never re-runs.
-  /\ journalStage' = "interrupted"
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+  \* HER_FAULT_EXIT_AFTER_RESUMED leaves the receipt interrupted.
+  /\ journalStage' \in {"received_replay", "interrupted"}
+  /\ UNCHANGED <<facts, authority, pauseReason, rotationRequested>>
 
 ReconcileAbandon ==
   /\ phase = "crashed"
-  /\ SendState = "none"
-  /\ ~unsettledTools
-  /\ ~hasTools
-  /\ claim = "none"
-  /\ ~valid
-  /\ (turnKind = "mimic_harness" \/ (turnKind = "historic_dsh" /\ ~submitted))
+  /\ Verdict = "resume"
+  /\ authority \in Denials
   /\ phase' = "done"
   /\ ledgerState' = "abandoned"
   /\ journalStage' = "handled"
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
-
-\* Matches preserve_finalization_claim (turn_recovery.rs:414-417 & 885-896):
-\* completion-observed preserves Verdict::Fail when tool/send effects already ran.
-ReconcileFailAfterEffects ==
-  /\ phase = "crashed"
-  /\ turnKind = "mimic_harness"
-  /\ SendState = "settled"
-  /\ ~unsettledTools
-  /\ claim \in {"none", "completion_observed"}
-  /\ phase' = "done"
-  /\ ledgerState' = "failed"
-  /\ journalStage' = "handled"
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
-
-ReconcileFailAfterToolsOnly ==
-  /\ phase = "crashed"
-  /\ turnKind = "mimic_harness"
-  /\ SendState = "none"
-  /\ hasTools
-  /\ ~unsettledTools
-  /\ claim \in {"none", "completion_observed"}
-  /\ phase' = "done"
-  /\ ledgerState' = "failed"
-  /\ journalStage' = "handled"
-  /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, resolution,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+  /\ UNCHANGED <<facts, authority, pauseReason, rotationRequested>>
 
 \* --- Operator paused-turn resolution (split durable commit + resolutions() apply) ---
 
@@ -347,8 +287,8 @@ OperatorConfirmRetry ==
   /\ ~retryConfirmed
   /\ retryConfirmed' = TRUE
   /\ UNCHANGED << turnKind, phase, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason,
-                  journalStage, resolution, epochRotated, outboxWritable, legacyClaimed >>
+                  submitted, claim, row, authority, voided, ledgerState, pauseReason,
+                  journalStage, resolution, rotationRequested, outboxWritable, legacyClaimed >>
 
 OperatorResolveRetry ==
   /\ phase = "paused"
@@ -360,8 +300,8 @@ OperatorResolveRetry ==
   /\ resolution' = "retry"
   /\ voided' \in {TRUE, FALSE}
   /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, pauseReason, journalStage,
-                  retryConfirmed, epochRotated, outboxWritable, legacyClaimed >>
+                  submitted, claim, row, authority, pauseReason, journalStage,
+                  retryConfirmed, rotationRequested, outboxWritable, legacyClaimed >>
 
 OperatorResolveAbandon ==
   /\ phase = "paused"
@@ -369,20 +309,20 @@ OperatorResolveAbandon ==
   /\ phase' = "resolving"
   /\ ledgerState' = "resolved"
   /\ resolution' = "abandon"
-  /\ epochRotated' = IF pauseReason = "send-unresolved" THEN TRUE ELSE epochRotated
+  /\ rotationRequested' = IF pauseReason = "send-unresolved" THEN TRUE ELSE rotationRequested
   /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, pauseReason, journalStage,
+                  submitted, claim, row, authority, voided, pauseReason, journalStage,
                   retryConfirmed, outboxWritable, legacyClaimed >>
 
 ApplyResolutionReplay ==
   /\ phase = "resolving"
   /\ resolution = "retry"
   /\ ~voided
-  /\ claim = "none"
+  /\ claim = "none"  \* also block persisted claimed retries
   /\ phase' = "handoff"
   /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason,
-                  journalStage, resolution, retryConfirmed, epochRotated, outboxWritable,
+                  submitted, claim, row, authority, voided, ledgerState, pauseReason,
+                  journalStage, resolution, retryConfirmed, rotationRequested, outboxWritable,
                   legacyClaimed >>
 
 HandBackInbound ==
@@ -390,8 +330,8 @@ HandBackInbound ==
   /\ phase' = "done"
   /\ journalStage' = "received_replay"
   /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason,
-                  resolution, retryConfirmed, epochRotated, outboxWritable,
+                  submitted, claim, row, authority, voided, ledgerState, pauseReason,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable,
                   legacyClaimed >>
 
 \* Crash between Recorder::applied() and hand_back(): restart skips the applied
@@ -401,8 +341,8 @@ CrashBetweenApplyAndHandBack ==
   /\ phase' = "done"
   /\ journalStage' = "handled"
   /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason,
-                  resolution, retryConfirmed, epochRotated, outboxWritable,
+                  submitted, claim, row, authority, voided, ledgerState, pauseReason,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable,
                   legacyClaimed >>
 
 ApplyResolutionHandled ==
@@ -411,8 +351,8 @@ ApplyResolutionHandled ==
   /\ phase' = "done"
   /\ journalStage' = "handled"
   /\ UNCHANGED << turnKind, outbox, outboxEverConfirmed, hasTools, unsettledTools,
-                  submitted, claim, valid, voided, ledgerState, pauseReason,
-                  resolution, retryConfirmed, epochRotated, outboxWritable,
+                  submitted, claim, row, authority, voided, ledgerState, pauseReason,
+                  resolution, retryConfirmed, rotationRequested, outboxWritable,
                   legacyClaimed >>
 
 Done ==
@@ -431,17 +371,11 @@ Next ==
   \/ RecordObservationSleepCancel
   \/ RecordCompletionClaim
   \/ Crash
-  \/ ReconcilePauseUnresolved
-  \/ ReconcilePauseChatInterrupted
-  \/ ReconcilePauseDshRetired
-  \/ ReconcilePreserveCancel
-  \/ ReconcilePreserveObservationSleep
-  \/ ReconcilePreserveCompletion
+  \/ ReconcilePause
+  \/ ReconcileTerminal
+  \/ VerifyReplay
   \/ ReconcileResume
-  \/ ReconcileCrashAfterResumed
   \/ ReconcileAbandon
-  \/ ReconcileFailAfterEffects
-  \/ ReconcileFailAfterToolsOnly
   \/ OperatorConfirmRetry
   \/ OperatorResolveRetry
   \/ OperatorResolveAbandon
@@ -464,16 +398,25 @@ TypeOK ==
   /\ unsettledTools \in BOOLEAN
   /\ submitted \in BOOLEAN
   /\ claim \in {"none", "cancel_requested", "cancel_observation_sleep", "completion_observed"}
-  /\ valid \in BOOLEAN
+  /\ row \in {"unchecked", "mode_unreadable", "store_unavailable", "missing", "missing_expired",
+             "missing_accepted", "running", "failed", "completed", "sleep", "cancelled", "paused"}
+  /\ authority \in Denials \cup {"unchecked", "unavailable", "admitted"}
   /\ voided \in BOOLEAN
   /\ ledgerState \in {"open", "paused", "resumed", "abandoned", "completed", "failed", "cancelled", "resolved"}
   /\ pauseReason \in {"none", "send-unresolved", "harness-interrupted", "dsh-retired"}
   /\ journalStage \in {"processing", "interrupted", "received_replay", "handled"}
   /\ resolution \in {"none", "retry", "abandon"}
   /\ retryConfirmed \in BOOLEAN
-  /\ epochRotated \in BOOLEAN
+  /\ rotationRequested \in BOOLEAN
   /\ outboxWritable \in BOOLEAN
   /\ legacyClaimed \in BOOLEAN
+
+ReplayAuthority ==
+  /\ (ledgerState = "resumed" =>
+        /\ "admitted" = authority
+        /\ row \in {"running", "failed", "missing", "unchecked"})
+  /\ (ledgerState = "abandoned" => authority \in Denials)
+  /\ (authority = "unavailable" => ledgerState = "open" /\ journalStage = "interrupted")
 
 NoBlindReplayOnEffects ==
   (journalStage = "received_replay" /\ ~retryConfirmed /\ pauseReason # "harness-interrupted" /\ pauseReason # "dsh-retired") =>

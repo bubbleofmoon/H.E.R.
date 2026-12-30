@@ -1,86 +1,111 @@
 ---
 name: verify-memory-migration-tla
-description: "Model-check HER's memory upgrade, affinity admission and recall preview with TLA+. Use when changing schema or batch migration, restore identity, scope revocation or readmission, or the checks before returning a memory preview."
+description: "Model-check HER memory upgrade, embedding publication, affinity admission, deferred access repair and recall previews with TLA+. Use for changes to memory identity, restore, participation or preview validation."
 ---
 
-# Verify memory migration, affinity and recall previews (TLA+)
+# Verify memory migration, affinity and recall previews
 
-Follows one memory store and one conversation from a version 6 preflight through a version 7 upgrade, a possible access change and a read-only preview. The model asks whether protection lasts until the caller receives the result.
-
-## Plain-language property and harm
-
-- **WholeUpgrade** requires the admitted store to commit the tables, version and identity together or retain the old state, so a failed upgrade cannot strand the user's memories.
-- **BatchBoundToSource** requires a saved vector and its progress marker to describe the same current row in the original store, so an edit cannot be skipped or indexed under the wrong identity.
-- **FreshAdmission** requires a newer generation whenever access restarts, so an old scoring request cannot regain permission.
-- **AffinityAccess** requires current admission for an automated score change or a stored score read, so a withdrawn conversation cannot change or reveal a relationship score.
-- **CurrentMaterial** requires the chosen source, database and briefing to remain current through return, so a user cannot receive corrected, withdrawn or already used material.
-- **CurrentAuthority** requires the original settings and admission to remain valid through return, so an old request cannot disclose a block after access changes.
+Follow one store from version 6 preflight through version 7 preparation. Explore a detached vector batch or an affinity registration and the checks between selecting a memory and returning its preview.
 
 ## Tool choice
 
-Use **TLA+ / TLC** via `/statechart` to explore the gaps between SQLite transactions, policy checks and response construction.
-
-- Spec: `.agents/skills/verify-memory-migration-tla/model/MemoryMigrationAffinity.tla`
-- Config: `.agents/skills/verify-memory-migration-tla/model/MemoryMigrationAffinity.cfg`
-- View: `.agents/skills/verify-memory-migration-tla/model/MemoryMigrationAffinity.view.mjs`
-
-Keep all `/statechart` output and mutation copies in a scratch directory outside this checkout.
+Use TLA+ and TLC through `/statechart` to explore transaction, policy, restore and publication order. The files relative to this skill are `model/MemoryMigrationAffinity.tla`, `model/MemoryMigrationAffinity.cfg` and `model/MemoryMigrationAffinity.view.mjs`. Keep reports and mutation copies in scratch outside the checkout.
 
 ## Coverage record
 
-- **Sync commit:** `34a298c8` (`her/verify-skills`)
-- **Baseline model-check result and deadlock check:** Full `TypeOK` exploration: 2,636 generated, 1,323 distinct, depth 17, `NoDeadlock: PASS`, `TypeOK: PASS`. Via `/statechart`: the generated bug-path chart draws 21 states and 20 arrows (over the chart budget). `WholeUpgrade`, `BatchBoundToSource` and `FreshAdmission` pass; 3 strict invariants fail on `34a298c8` code:
-  - `AffinityAccess` (8 steps): `TryScore` saves a score, `FenceScope` revokes access, then `ReadScore` returns the stored score during withdrawal.
-  - `CurrentMaterial` (10 steps): after `CheckPlan`, `AdvanceWake` replaces the briefing, then `CheckConversation` → `CheckSources` → `Publish` still returns the block.
-  - `CurrentAuthority` (10 steps): after `ConfirmView`, `ChangeSettings` edits recall settings, then `CheckPlan` → `CheckConversation` → `CheckSources` → `Publish` still returns the block.
-- **Reachability result:** 65/65 declared enum, boolean and numeric probes reachable (41 via transitions, 24 satisfied in `Init`, 0 unreachable).
-- **Mutation result:** 6/6 single-line scratch mutations caught with distinct traces: `WholeUpgrade` (4 steps), `BatchBoundToSource` (8 steps), `FreshAdmission` (6 steps), `AffinityAccess` (7 steps via stale write after reactivation), `CurrentMaterial` (10 steps via `EditClippedTail` before `ConfirmView`), `CurrentAuthority` (10 steps via `ChangeSettings` before `ConfirmView`).
+Sync commit: 458fa401
+
+Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `AffinityAccess` (973 generated, 630 distinct, depth 9). Full-graph `TypeOK`-only exploration: 8,532 generated, 3,971 distinct, depth 17, `NoDeadlock` pass, 36/36 active actions fired (`RetryInventory` returns to visited states with 240 transitions; `Done` stutters 1,228 transitions), 0 unfired.
+
+Holding rules: `TypeOK`, `WholeUpgrade`, `BatchBoundToSource`, `FreshAdmission`, `VerifiedRepair`, `NoDeadlock`. Isolated single-line mutations on holding rules: 5/5 caught, 0 missed (`TypeOK`, `WholeUpgrade`, `BatchBoundToSource`, `FreshAdmission`, `VerifiedRepair`).
+
+Broken rules (shortest traces):
+- `AffinityAccess` (8 steps: `Preflight -> BeginUpgrade -> CommitUpgrade -> RegisterScope -> SelectRecall -> TryScore -> FenceScope -> ReadScore`).
+- `CurrentMaterial` (10 steps: `Preflight -> BeginUpgrade -> CommitUpgrade -> SelectRecall -> ConfirmView -> CheckPlan -> AdvanceWake -> CheckConversation -> CheckSources -> Publish`).
+- `CurrentAuthority` (10 steps: `Preflight -> BeginUpgrade -> CommitUpgrade -> SelectRecall -> ConfirmView -> ChangeSettings -> CheckPlan -> CheckConversation -> CheckSources -> Publish`).
 
 ### Covered files and functions
 
-- `her-memory/src/migrate.rs` (125–142, 181–208, 490–593, 675–709). `precheck_readonly` identifies a populated store needing backup. `MemoryMigrator::select_embedding_batch`, `pending_batch`, `select_pending_embeddings`, `PendingEmbeddingBatch::encode` and `MemoryMigrator::publish_embedding_batch` give `SelectBatch`, `EncodeBatch` and `SettleBatch` their row, identity and cursor rules.
-- `her-memory/src/lib.rs` (134–166, 188–255, 315–425, 490–501, 832–901, 1999–2019). `prepare_in_place`, `migrate`, `ensure_runtime_meta` and `atomic` define `BeginUpgrade`, `CommitUpgrade` and `RollbackUpgrade`. `db_incarnation`, `db_incarnation_within` and `rotate_incarnation` distinguish missing, preserved and replaced identities. `archive_memory`, `material_filter` and `visible_hits_by_ids_within` govern the archived row.
-- `her-memory/src/dense.rs` (1039–1107). `publish_rows` checks the active row, subject, content, owner and scope. Assume `valid_embedding_batch` accepts the one vector.
-- `her/src/memory.rs` (287–319, 598–630, 846–857, 931–1004, 1132–1199, 1236–1278, 1280–1503). `run_migration_locked`, `InitialStoreIdentity::inspect`, `checked_reader`, `backup_publication_guard` and `open_migration_writer` bind `Preflight` and preparation. `run_migration_sql_unit` calls `verify_batch_incarnation_readonly` before reopening. `rotate_incarnation_on_restore` gives `ReplaceStore` a new tag. `open_read_only_for_wake` and `open_preview_under_gate` separate the probe from the final reader.
-- `her/src/restore.rs` (459–498, 707–742, 1089–1262). `writer_gate_shared_within`, `writer_gate_exclusive`, `quiesce` and `stop_and_replace` explain why a replacement cannot cross the retained restore lease.
-- `her-memory/src/store.rs` (393–431, 449–481, 729–831, 921–1069, 1085–1123, 1163–1179, 1870–1881). `MemoryStore::check_source`, `incarnation`, `for_reader`, `Reader::visible_hits_by_ids_within` and `Admin::archive` supply the scoped source. `current_admission_generation`, `mark_scopes_revoking`, `mark_scopes_active` and `mark_scopes_state` supply the generation transitions. `apply_automated_affinity_update_at` and `Reader::affinity_for_person_at` are separate write and read boundaries.
-- `her/src/config_tx.rs` (698–755, 765–835, 924–1011, 2109–2174). `commit_access_lists`, `PendingAccess::prepare`, `abort`, `published` and `AffinityScopeSync::prepare_for_modes`, `mark_revoking_before_publish`, `rollback_revoking`, `mark_readmitted_after_publish` order `FenceScope`, `RemoveAccess` and `ActivateAgain`. `settings_action` supplies a successful recall setting edit.
-- `her/src/social_state.rs` (592–624, 3580–3622, 3634–3646, 3888–3934). `scope_admitted` and `capture_affinity_generation` explain the admitted registration. `finish_access_change_with` runs `reconcile_policies` after publication and `revoke_key_with` rotates the token in `RetireToken`.
-- `her/src/briefing.rs` (1700–1759, 2725–2737, 2794–2864). `assemble_core`, `preview_plan_within` and `preview_recall` distinguish the internal relationship read from the returned recall block. `her/src/briefing_delivery.rs` (54–133, 179–195, 216–224) supplies `plan`, `filter_held_for_incarnation`, `delivered` and `next_generation` for `AdvanceWake`.
-- `her/src/conversation_state.rs` (1491–1523, 1806–1844). `ConversationState::read_preview`, `acquire_after` and `acquire_raw_after` release the social lock, retain restore protection and refuse final contention without waiting.
-- `her/src/memory_actions.rs` (555–655, 738–987, 1369–1392, 2590–2616). `preview_view`, `select_preview`, `handle_preview` and its `read_conversation` closure drive `SelectRecall`, `ConfirmView`, `CheckPlan`, `CheckConversation` and `Publish`. `classify_preview_validity` and `same_preview_source` drive `CheckSources`. `execute_memory_op` supplies `ArchiveRow`. `EditClippedTail` uses the source edit in `preview_publication_checks_source_beyond_the_visible_excerpt`.
+Numbers are declaration lines at the sync commit. The `her-memory/src` anchors are unchanged from the prior baseline.
 
-See `docs/agents/mcp-memory.md` for the storage and preview contracts and `docs/agents/social-state.md` for access publication and lock order.
+- `her-memory/src/migrate.rs` — `PendingEmbeddingBatch::encode` 128, `precheck_readonly` 181, `MemoryMigrator::select_embedding_batch` 490, `pending_batch` 509, `publish_embedding_batch` 537, `select_pending_embeddings` 675.
+- `her-memory/src/lib.rs` — `ensure_runtime_meta` 188, `db_incarnation` 199, `db_incarnation_within` 203, `rotate_incarnation` 243, `prepare_in_place` 315, `migrate` 388, `atomic` 490, `material_filter` 832, `visible_hits_by_ids_within` 856, `archive_memory` 1999.
+- `her-memory/src/dense.rs` — `publish_rows` 1039, `valid_embedding_batch` 1086.
+- `her-memory/src/store.rs` — `MemoryStore::check_source` 393, `incarnation` 450, `for_reader` 474, `current_admission_generation` 732, `mark_scopes_revoking` 782, `mark_scopes_active` 787, `mark_scopes_state` 791, `apply_automated_affinity_update_at` 921, `Reader::affinity_for_person_at` 1085, `visible_hits_by_ids_within` 1163, `Admin::archive` 1870.
+- `her/src/memory.rs` — `rotate_incarnation_on_restore` 287, `open_read_only_for_wake` 598, `open_preview_under_gate` 846, `open_migration_writer` 931, `verify_batch_incarnation_readonly` 994, `InitialStoreIdentity::inspect` 1133, `checked_reader` 1151, `backup_publication_guard` 1187, `run_migration_sql_unit` 1236, `run_migration_locked` 1280.
+- `her/src/social_state.rs` — `session_allowed` 502, `access_allowed` 582, `capture_affinity_generation` 594, `scope_admitted` 611, `service_covers` 621, `inbound_admitted` 628, `mimic_admitted` 634, `participation_admitted` 640, `mode_stamp_now` 1033, `current_policy_now` 1039, `selected_policy_now` 1046. `her/src/chat.rs` — `allowed_key` 85, `allowed_in_mode` 105. `her/src/mode.rs` — `is_companion` 52.
+- `her/src/config_tx.rs` — `collect_scope_candidates` 640, `AffinityScopeSync::prepare_for_modes` 699, `mark_revoking_before_publish` 737, `rollback_revoking` 745, `mark_readmitted_after_publish` 753, `PendingAccess::prepare` 770, `abort` 795, `published` 834, `commit_access_setting_change` 864, `commit_access_lists` 930, `settings_action` 2116.
+- `her/src/social_state.rs` — `set_mode_isolated_locked` 1148, `participation_lost` 3479, `finish_access_change_with` 3775, `affinity_generation_mismatches` 3800, `reconcile_affinity_generations_locked` 3841, `repair_batch` 3878, `finish_affinity` 3980.
+- `her/src/social_state/access.rs` — `bind_archive` 921, `memory_binding` 1015, `effective_memory` 1035, `consistent` 1057, `prepare_memory` 1073, `check_rollback` 1112, `finish_memory` 1149, `apply` 1234, `invalidate_targets` 1625.
+- `her/src/restore.rs` — `writer_gate_shared_within` 483, `writer_gate_exclusive` 509, `quiesce` 731, `recovery_pending` 807, `stop_and_replace` 1113, `apply_with_staged_memory` 1343, `reconcile_conversations` 1429.
+- `her/src/briefing.rs` — `assemble_core` 1534, `preview_plan_within` 2725, `preview_recall` 2809. `her/src/briefing_delivery.rs` — `plan` 54, `filter_held_for_incarnation` 101, `delivered` 179, `next_generation` 216.
+- `her/src/conversation_state.rs` — `ConversationState::read_preview` 1546, `acquire_after` 2119, `acquire_raw_after` 2131.
+- `her/src/memory_actions.rs` — `same_preview_source` 555, `classify_preview_validity` 573, `preview_view` 738 (calls `participation_admitted` at 757), `select_preview` 770, `handle_preview` 818, `read_conversation` closure 846, `execute_memory_op` 1369, `preview_publication_checks_source_beyond_the_visible_excerpt` 2899.
 
-## Scope, bounds, and assumptions
+## Scope, bounds and assumptions
 
-- **One indivisible step** is one committed writer operation, a read snapshot, a completed local comparison or the response handoff. Opening the upgrade transaction exposes only the old committed values. The successful backup and identity recheck precede that opening. No copying, encoding or waiting takes place inside the modeled commit. `Done` stutters at the response or an upgrade failure without a request.
-- **Upgrade.** One populated version 6 store starts tagged or untagged. `inc1` and `inc2` name the original and replacement objects. Only `metadata` records a durable tag. `previewed` means migration preflight. A tagged legacy store can supply a selection before the upgrade. The new tables and version preserve an existing tag. A failed schema transaction preserves the prior tag or its absence. Journal mode, backup bytes and initial legacy fingerprint checks are assumed correct.
-- **Backfill.** `migrated` means the schema committed. Resumable data work has independent transactions. Start with provenance complete, one uncached active row at ID 1, cursor 0 and a fixed model. A skip retains cursor 0. Take at most one detached batch or one generation registration before selection. A replacement is an otherwise identical tagged copy while no restore lease is held, as in the replacement fixture. This exercises detached callers without asserting that a live console survives production quiescence.
-- **Affinity.** One scope starts admitted by policy. `none` means no generation row. `active_g1`, `revoking_g1` and `active_g2` denote first admission, its fence and the next admission. SQL stores 1, 2 and 3 respectively, including 2 on an absent-row fence. A definite failure restores access with a bump. A successful withdrawal changes policy before token retirement. Readmission follows retirement. `scope_revoked` remembers the withdrawal even if policy later grants access again.
-- **Score.** Try one direct store update with expected generation 1, absent score version 0, a fresh interaction and an allowed nonzero delta. Calling with a missing row exercises the store's rejection branch. `eligible` remembers admission at the attempt. `projection` records the admission at a subsequent exact-key read of that score. Later revocation cannot retroactively invalidate an earlier read or write. The reader is a library boundary. No claim about external delivery follows from a store read alone.
-- **Preview.** Use one successful, nonempty selection, an initially valid token, stable credentials, one visible fact, a fixed hint and sufficient time. Fold the earlier successful conversation check and probe into selection. `confirmed` means the refreshed view matched. The briefing check, final token check, scoped SQLite snapshot and response remain separate. A held ID or changed briefing generation conflicts independently of the affinity counter. An ordinary setting edit changes the effective view while keeping memory enabled. Access denial returns 403, contention returns 503 and a verified conflict returns 409. No preview records a hit, reserves an ID or commits a receipt.
-- **Interleavings.** Allow one source edit, settings edit, briefing change, access cycle or replacement during the request, including after the last relevant check. Stop new interference after batch settlement to retain its observed effects. These are exploration bounds. Exclude multiple rows, further admissions, model failures, busy retries, deadline expiry, crash recovery and transport after return.
+- **Upgrade and backfill.** Start with one populated tagged or untagged version 6 store. Only committed tables, version and metadata are visible. A tagged store can supply an early selection. Assume a successful backup and stable legacy fingerprint. One valid vector for active row 1 is encoded outside the transaction. Recheck the store, row and scope before advancing cursor 0. A changed or archived row holds progress. A different tag refuses the old batch.
+- **Admission.** `SamplePolicy` represents the result of loading the document, selecting a mode stamp and normalizing in that mode. Capture under the config gate needs current participation. An error cannot register a row. Chat permits an allowed empty-list fallback. Mimic requires an explicit grant and session permission. Both need service coverage. An absent service list defers to launch selection and an explicit empty list serves no key. Closed agent admits only its owner for participation and disallows previews. `scope_admitted` remains relevant to historical resets and does not establish Mimic participation.
+- **Policy publication.** Compare old and new participation in their respective modes. Fence a lost participant first. Same-mode loss includes the last explicit Mimic entry and independent withdrawal on an already unserved key. A mode switch retires tokens before publication even when participation survives. The model combines successful rotation and publication. An unverifiable mode write retains the fence. Definite rollback or later readmission advances the generation again. The labels `revoking_g1` and `active_g2` identify the first fence and second admission, with SQL generations 2 and 3.
+- **Deferred repair.** After an access edit, inventory failure can leave the token pending behind the generation fence. Model one frozen operation, a stable pending set, matching nonce and parent, and an equivalent revoking row in each tagged image. `PrepareMemory` holds exclusive restore protection. Forward replacement binds the new baseline. `CheckRollback` samples the installed member before tag rotation. Consistency requires the same incarnation and either an identical row or a strictly newer generation. A verified rollback carries the prior row floor under the rotated identity. A mismatch retains the original evidence and blocks this repair. Ordinary inventory recovery can retry. The scenario covers verification before token retirement, excluding later partial writes.
+- **Restore boundary.** `ReplaceStore` models a tagged replacement without pending duties while the lease is released. `FinishMemory` combines rotation and handoff under exclusion. A pending full restore blocks view and conversation reads. Full archive binding, retained ledger reconciliation, sidecar handling and writer shutdown bound these inputs. The model makes no claim that a production console survives quiescence.
+- **Preview.** Assume stable credentials and time, a valid initial token, one visible fact and a fixed hint. Fold successful intermediate conversation and reader probes into selection. Refresh the companion mode stamp, participation and view before checking the briefing generation and held IDs. Unverifiable policy or contention yields 503, denial or a mode change yields 403, and a settings or source conflict yields 409. The final token read retains the shared restore lease through return and releases the social lock. The subsequent SQLite snapshot checks identity, full source and rendered block. No hit or receipt is written.
+- **Size budget.** Target at most 25,000 distinct states. Allow one batch or registration, one selection, one interfering change or access cycle and at most one replacement. Only a pending withdrawal without a batch or score branches through restore handoff. Repeated outages use the same state. Exclude multi-row work, additional cycles, transport, timeouts and crash recovery.
 
-## Reading results and distinguishing bugs from model drift
+A conservative source bound is 22,904 states. Before migration allow four phases, two tag histories, two identities and 14 preview/check combinations (224). After migration allow two tag histories, 14 preview/check combinations and nine batch/score combinations (five idle-batch score outcomes or four non-idle batch stages). The remaining policy, material and repair combinations have these upper bounds, with generation determined by scope.
 
-Use `/statechart` to inspect the shortest trace. At `34a298c8`, three strict properties fail as confirmed by TLC:
+| Branch | Limit |
+| --- | ---: |
+| Initial participating policy, two starting scopes and six material states | 24 |
+| Other initial policies or unreadable refresh | 10 |
+| Pending fence or definite rollback | 6 |
+| Mode publication, uncertainty or readmission | 8 |
+| Same-mode removal, outage or readmission before replacement | 10 |
+| Pending full restore | 4 |
+| Pending memory handoff and rollback checks | 9 |
+| Rotated memory handoff, conflict or subsequent admission | 17 |
+| Ordinary tagged replacement | 2 |
 
-- `ReadScore` can return a previously saved score after `FenceScope`. The reader checks the exact key and does not consult the generation table. The automated writer does check it.
-- `ChangeSettings` after `ConfirmView` can escape detection. The final conversation read accepts the already sampled view. Policy publication can also precede token rotation. A rolled-back removal advances the affinity generation without changing the briefing generation.
-- An archive after `CheckSources` or a new briefing after `CheckPlan` can precede `Publish`. Compare the required return-time guarantee with the actual snapshot boundary. The shared restore lease excludes replacement but allows ordinary writers.
+These 90 combinations give 22,680 migrated states before excluding incompatible combinations (measured full-graph `TypeOK`: 3,971 distinct states).
 
-Check every transition against the listed Rust branches and lock lifetimes. Report a possible real bug when the same caller can execute the trace. Distinguish an internal read from a leaked response and a test-only replacement from a live restore. If a gate or a caller constraint forbids a transition, correct the model and rerun. Preserve the strict properties when the implementation admits the sequence.
+## Reading results
 
-## Keeping the sync commit honest
+`WholeUpgrade` requires atomic schema and tag changes on the admitted store. `BatchBoundToSource` ties vector and cursor to the same current row. `FreshAdmission` forbids reuse of a fenced generation. `VerifiedRepair` checks the modeled token retirement, identity rotation and lease exclusion. `TypeOK` checks domains.
 
-Before advancing the sync commit, compare each action and guard with the new revision. Record baseline violations separately from full reachability and deadlock evidence. If an invariant stops exploration, use scratch copies to inspect the remaining properties and enumerate all literals, including refusal reasons. Keep the checked-in configuration intact.
+Inspect the three historical witnesses independently in scratch.
 
-Apply each fault separately in scratch and look for the indicated new witness, even when another trace already violates the same property.
+- `AffinityAccess` — `TryScore`, `FenceScope`, `ReadScore`. The automated update checks active generation and version. The exact-key reader loads an existing score without consulting the generation table. A library read alone establishes no external disclosure.
+- `CurrentMaterial` — `AdvanceWake` after `CheckPlan` or `ArchiveRow` after `CheckSources` can precede `Publish`. The strict property lasts through return. The source transaction ends earlier.
+- `CurrentAuthority` — `ChangeSettings` after `ConfirmView` can precede `Publish`. The final conversation read takes the sampled view. A later token change is detected only if it precedes that read.
 
-- **WholeUpgrade** — remove the identity comparison from `BeginUpgrade` so the old run can start on the replacement.
-- **BatchBoundToSource** — set `cursor' = 1` in the settlement branch even for a skipped row.
-- **FreshAdmission** — set `generation' = generation` in `ActivateAgain` to reopen the fenced generation.
-- **AffinityAccess** — drop `generation = 1` from the score decision in `TryScore` to accept a stale write after reactivation.
-- **CurrentMaterial** — drop `sameSource` from `CheckSources` to publish an edit beyond the excerpt that happened before validation.
-- **CurrentAuthority** — bypass the settings mismatch branch in `ConfirmView` to return a block after an edit that preceded the refresh.
+Check the caller and lock lifetimes before reporting a live bug. Preserve the return-time properties when code admits a trace. If a caller excludes a step, refine the transition and repeat the measurement.
+
+## Scratch mutations
+
+Use one fresh scratch copy per property. Each line below the name is an exact `find -> replace` pair. Split once on ` -> ` and preserve indentation. Isolate the target check so an earlier failure cannot mask it. For the last three require a distinct witness involving a stale write after reactivation, an edit beyond the excerpt before source validation, or a settings edit before refresh, respectively.
+
+~~~text
+TypeOK
+  /\ phase' = "previewed" ->   /\ phase' = "lost"
+
+WholeUpgrade
+  /\ (IF legacyTag THEN metadata = "inc1" ELSE metadata = "none") ->   /\ TRUE
+
+BatchBoundToSource
+             /\ cursor' = IF change = "row_changed" THEN 0 ELSE 1 ->              /\ cursor' = 1
+
+FreshAdmission
+  /\ generation' = generation + 1 ->   /\ generation' = generation
+
+VerifiedRepair
+  /\ repair \in {"clear", "rebound", "verified_rollback"} ->   /\ TRUE
+
+AffinityAccess
+  /\ score' = IF Active /\ generation = 1 THEN "applied" ELSE "rejected" ->   /\ score' = IF Active THEN "applied" ELSE "rejected"
+
+CurrentMaterial
+     IN preview' = IF metadata = "inc1" /\ visible /\ sameSource ->      IN preview' = IF metadata = "inc1" /\ visible
+
+CurrentAuthority
+                ELSE IF change = "settings_changed" THEN "invalidated_409" ->                 ELSE IF FALSE THEN "invalidated_409"
+~~~

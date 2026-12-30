@@ -1,84 +1,113 @@
 ---
 name: verify-access-reset-tla
-description: "Model-check HER's access revocation, pending repair, restore reconciliation and conversation resets with TLA+. Use when editing policy publication, token rotation, restore, history clear, reset markers or turn-ledger cutoffs."
+description: "Check HER access publication, epoch-bound outage repair, restore reconciliation, session reset, history clear and global reset receipts with TLA+ and TLC. Use when changing these protocols, their gates or their durable evidence."
 ---
 
-# Verify access revocation, restore and conversation resets (TLA+)
+# Verify access revocation, restore and resets
 
-Checks how one conversation survives an interrupted policy write, a pending revocation, a restored turn and a reset across the social document, settings store, turn ledger and inbound journal.
+Sync commit: 458fa401
 
-## Plain-language property and harm
+The safety question is whether retry can lose an obligation, revoke a successor, expose an unpublished conversation or discard a later turn or inbound event. TLA+ separates the durable writes so TLC can interrupt the caller between them.
 
-- **Repair before removal.** Forgetting a request before the cutoff, token cleanup and turn cancellation succeed could leave old work running with no retry.
-- **Restore identity.** A conflicting retained key or backend must stop restore, and rotating a matching conversation before pause must preserve its initialization so the wrong conversation does not lose its setup.
-- **Published reads.** A successful read needs permission, a current token and a published document so callers cannot read the old conversation during a clear or whole reset.
-- **Clear follows commit.** A committed clear must expose only a fresh conversation when the notice disappears, or deleted history could reappear.
-- **Held input.** Every committed cutoff drops earlier held input so a discarded message cannot be replayed.
-- **Reset cutoff.** Every committed session reset, clear or whole reset ends earlier turns and spares newer ones; a whole reset also retains its notice through inbound settlement so a restart cannot lose new work or replay old input.
+## Running and recording results
 
-## Tool choice
+Use `/statechart` with `model/AccessRevocationReset.tla` and `model/AccessRevocationReset.view.mjs`. Run each configuration below separately. Keep scratch copies and results outside the checkout. All configurations enable the same strict invariants and leave deadlock detection on. Only completed observations, refusals and explicit error handoffs may stutter via `Done`.
 
-Use TLA+ / TLC via `/statechart` to explore crash and retry ordering across independent durable writes.
+| Configuration under `model/` | Focus and witnesses |
+| --- | --- |
+| `AccessRevocationReset.cfg` | Outage. Compare a cancellation before upgrade, early invalidation after upgrade, later replacement, failed writes and receipt reuse. |
+| `AccessRevocationReset.Archive.cfg` | Archive. Cover both snapshot routes, conflicting IDs, source and sibling evidence, imported cancellations and destination duties. |
+| `AccessRevocationReset.Local.cfg` | Local. Check both successful scans, precommit interruptions and postcommit interruptions with no older work. |
+| `AccessRevocationReset.LocalInterrupted.cfg` | LocalInterrupted. Include all local interruptions, older open or paused work and a busy handler. Expect a strict counterexample. |
+| `AccessRevocationReset.Global.cfg` | Global. Check rollback, conflicting decisions, both projections, first use, journal replacement, lost receipt and owner retry. |
 
-- Spec — `.agents/skills/verify-access-reset-tla/model/AccessRevocationReset.tla`
-- Config — `.agents/skills/verify-access-reset-tla/model/AccessRevocationReset.cfg`
-- View — `.agents/skills/verify-access-reset-tla/model/AccessRevocationReset.view.mjs`
+Measured baseline at `458fa401` (WSL TLC 2.19, deadlock detection on, `TypeOK`-only full-graph coverage also run separately for `LocalInterrupted`):
 
-Direct `/statechart` output to a scratch directory outside this repository.
+| Profile (`model/`) | Generated | Distinct | Depth | `NoDeadlock` | Strict result |
+| --- | ---: | ---: | ---: | --- | --- |
+| `AccessRevocationReset.cfg` | 4,056 | 1,558 | 15 | pass | 13/13 hold |
+| `AccessRevocationReset.Archive.cfg` | 316 | 200 | 13 | pass | 13/13 hold |
+| `AccessRevocationReset.Local.cfg` | 105 | 64 | 7 | pass | 13/13 hold |
+| `AccessRevocationReset.LocalInterrupted.cfg` | 34 (165 `TypeOK`) | 26 (86 `TypeOK`) | 4 (7 `TypeOK`) | pass | `ResetCutoff` breaks (3 steps: `StartLocal -> CommitLocal -> LocalCrash`); other 12 hold |
+| `AccessRevocationReset.Global.cfg` | 1,306 | 669 | 16 | pass | 13/13 hold |
 
-## Coverage record
+Full-graph `TypeOK` union action coverage: 49/49 actions fired across the five profiles (`KeepPending` and `SkipOwner` return to previously visited states with 265/12 and 4 total transitions respectively; `Done` stutters across all profiles). Isolated single-line mutation check: 15/15 caught, 0 missed (`TypeOK`, `RepairBeforeRemoval`, `RestoreChecksIdentity` x2, `OnlyPublishedReads`, `ClearFollowsCommit`, `BoundaryDropsHeld`, `ResetCutoff` x2, `NoSuccessorRetirement`, `FenceIntegrity` x2, `PendingBlocksAdmission`, `SnapshotBeforeIntent`, `GlobalEvidence`). Note: the remaining 3 listed pairs were not re-run in this batch.
 
-- **Sync commit:** `34a298c8`
-- **Baseline and deadlock result** — Full `TypeOK` exploration: 12,439 generated, 5,336 distinct, depth 24, `NoDeadlock: PASS`, `TypeOK: PASS`. Via `/statechart`: the generated bug-path chart draws 3 states and 2 arrows (over the chart budget). `RepairBeforeRemoval`, `RestoreChecksIdentity`, `OnlyPublishedReads`, `ClearFollowsCommit` and `BoundaryDropsHeld` pass; 1 strict invariant fails on `34a298c8` code:
-  - `ResetCutoff` (2 steps shortest): `SessionReset` → `Crash` leaves a committed session reset idle with an earlier turn still `open` (the same recovery gap also hits `MarkClear` → `CommitClear` → `Crash` → `PublishLocal`, and the 4-step `SessionReset` → `PublishLocal` → `BeginFresh` → `SweepLocal` cancels a turn opened after the cutoff because the post-publication scan runs without the social gate or a sequence filter).
-- **Reachability result** — 62/62 declared enum, boolean and state probes reachable (43 via transitions, 19 satisfied in `Init`, 0 unreachable).
-- **Mutation result** — All 5 passing invariants caught by their single-line scratch mutations: `RepairBeforeRemoval` (7 steps), `RestoreChecksIdentity` (2 steps), `OnlyPublishedReads` (3 steps), `ClearFollowsCommit` (4 steps), `BoundaryDropsHeld` (1 step). `ResetCutoff` is non-vacuous by its 4-step baseline trace, and scoping `ResetCutoff` to `boundary = "global"` catches the `SweepGlobal` mutation in 5 steps (`MarkGlobal` → `CommitGlobal` → `PublishWipe` → `BeginFresh` → `SweepGlobal`).
+Check enum coverage across the union of profiles. Each `sample` is an initial choice. Check both values of each Boolean, all phases, all four epoch vectors, both fence values, both receipt cutoffs and every freeze basis. In particular, reach `priorRotated` by cancelling then freezing directly, `ledgerRotated` by cancelling then upgrading and retrying, and `frozenEpoch = 3` by replacing again on the known prior path. Chart labels include the whole valuation, including false and empty evidence.
 
-### Covered files and functions
+## Covered files and functions
 
-- `her/src/config_tx.rs` — `PendingAccess::prepare`, `abort`, `store_failed`, `published` (765–836) and `commit_access_lists` (924–1029) order intent, policy commit, gate release and immediate repair.
-- `her/src/social_state.rs` — `session_allowed`, `access_allowed` (500–517, 580–585), `set_mode_with`, `set_mode_isolated_locked` (1017–1157), `ensure_or_rotate`, `ensure_or_rotate_admitted`, `rotate_if_epoch` (1330–1413), `token_ok` and `authorize_read` (1467–1506) cover the selected mode, token and read branches.
-- `her/src/social_state.rs` — `candidate_keys`, `cancel_ledger_turns`, `cancel_ledger_turns_before`, `cancel_ledger_turns_with_filter` (3386–3510), `revoke_key_with`, `reconcile_policies` (3580–3682), `entry_targets`, `pending_revocations`, `record_targets` (3732–3786), `begin_access_change`, `forget_access_change`, `finish_access_change_with` (3832–3934), `finish_pending_revocations_locked`, `finish_pending_before_change_with` and `finish_pending_revocations_with` (4005–4240) cover selection, repair and retention.
-- `her/src/social_state.rs` — `reset_conversation_with`, `clear_history`, `reset_projection`, `finish_clear_locked`, `recover_history_clear`, `reset_session` (2685–2862), `wipe_doc_for_global_reset`, `reset_all_v2_with`, `finish_committed_global_reset`, `recover_global_reset_with` (2903–3161) and `settle_global_reset_inbound_with_hook` (3196–3219) cover markers, replacement and cleanup.
-- `her/src/conversation_state.rs` — `Conversation::new_with_config`, `rotate_token` (1052–1083, 1169–1173), `SocialDocument::rotate_all_tokens`, `replace_all_with_reset` (1454–1469), `ConversationState::update_existing`, `ensure_or_rotate_agent_token` (1586–1602, 1661–1675), `published`, `read_document`, `read_optional_document`, `pending_clear_document` and `write_console_document` (1708–1772).
-- `her/src/backup.rs` — `runtime_inventory` (1833–1853) and `create_snapshot` (2017–2037) include state JSON and reject either reset notice during the pre-restore backup.
-- `her/src/restore.rs` — `writer_gate_shared`, `writer_gate_exclusive` (453–503), `quiesce` (707–743), `stop_and_replace`, `apply_with_staged_memory`, `reconcile_conversations` (1089–1470) and the refusal or rollback handoff in `execute_with` (1580–1655).
-- `her/src/harness/store.rs` — `Store::unfinished` (620–634) and `revocation_sessions` / `read_sessions` (751–776) distinguish the archive generation from the current key and token inventory.
-- `her/src/turn_ledger.rs` — `apply_reset_in_tx`, `clear_held_on_reset` (453–501), `record_reset`, `record_session_reset`, `record_global_reset`, `try_latest_global_reset`, `record_reset_why` (1198–1333), `snapshot_live`, `restore_live_snapshot` (1860, 1970–2220), `Recorder::begin_record_checked`, `try_cancel_revoked`, `end_inner`, `unknown` (2715–2742, 2833–2961) and `blocking_turn_for` (3179–3200).
-- `her/src/harness/store/verbatim.rs` — `clear_epoch` (406), `reset_in_tx` and `global_reset_in_tx` (465–519) supply the history commit boundary.
-- `her/src/inbound.rs` — `pending_for_clear` (1008) and `Journal::settle_for_global_reset_inner` (1588–1642) cover clear preflight and the old inbound event.
-- `her/src/turn_engine.rs` — `run_chat` (1297–1314) and `begin_ledger_turn` (1361–1521) can publish a fresh turn before `her/src/harness.rs` takes its owner lock in `admit_with_delivery` (1874–1889), which matters for `resolve_reset` and `resolve_interrupted` (2166–2187).
+Line numbers are definition starts unless a narrower statement is identified.
 
-## Scope, bounds, and assumptions
+- `her/src/config_tx.rs` — `PendingAccess::prepare` 770, `abort` 795, `store_failed` 823, `published` 834, `commit_access_lists` 930. The interaction gate spans publication and immediate repair. Social is released before repair at 1008.
+- `her/src/social_state.rs` — `check_pending_access` 888, `access_admission` 913, `validate_admission_now` 921, `ensure_or_rotate` 1484, `ensure_or_rotate_admitted` 1495, `rotate_if_epoch` 1571, `rotate_if_epoch_for_repair` 1579, `rotate_if_epoch_inner` 1588, `token_ok` 1690, `authorize_read` 1704.
+- `her/src/social_state.rs` — `clear_history` 2964, `reset_projection` 2968, `finish_clear_locked` 2977, `recover_history_clear` 3003, `reset_session` 3023. Pending access is checked at 3029. The local scan uses `t.begun_order < reset_seq` at 3117 and may skip an owned turn at 3120–3125.
+- `her/src/social_state.rs` — `candidate_keys` 3364, `select_targets` 3426, `cancel_ledger_turns_before` 3513, `cancel_ledger_turns_with_filter` 3522 (sequence check 3533), `begin_checked_access_change` 3709, `forget_access_change` 3742, `repair_batch` 3878 (selection publication 3950 and verified removal 3963–3975).
+- `her/src/social_state/access.rs` — `LedgerObservation::capture` 137, `PriorInventory::parse` 177, `record_prior_inventory` 200, `check_epochs` 251, `observed_epochs` 263, `PendingLedger::parse` 310, `PendingLedger::invalidate` 329, `invalidate_epoch` 369, `restore_source_matches_epoch` 421, `pending_revokes_epoch` 495, `prepare_outage` 591.
+- `her/src/social_state/access.rs` — `ledger_requirements` 747, `Source::capture` 828, `bind_archive` 921, `candidates` 964, `apply` 1234 (prior and fence comparison 1394–1438, destination intersection 1477–1496, frozen publication 1513–1534, commit and settlement 1583–1594), `invalidate_targets` 1625.
+- `her/src/conversation_state.rs` — `Conversation::rotate_token` 1211, `apply_token_rotation_for_repair` 1754, `revoke_agent_token_if_current_for_repair` 1789, `ensure_or_rotate_agent_token` 1823, `published` 2023, `read_document` 2033.
+- `her/src/turn_ledger/access.rs` — `validate_metadata_with` 77, `validate_metadata_snapshot` 115, `restore_metadata` 126, `archived` 163, `destination` 192, `inventory` 203, `read_only_prior` 248, `has_replacement_turn` 267, `commit` 328, `settle` 421.
+- `her/src/turn_ledger.rs` — `apply_reset_in_tx` 455, `clear_held_on_reset` 474, `record_session_reset` 1315, `GlobalResetSnapshot::still_matches` 1350, `record_global_reset` 1357 (older turns 1377), `snapshot_live_validated` 2131, `snapshot_retaining_access` 2139, `restore_live_snapshot` 2278 (metadata 2471), `Recorder::end_checked` 3183 (identity and order 3196–3200).
+- `her/src/restore.rs` — `access_lease` 463, `publish_recovery_intent` 928, `stage_full_restore` 976 (intent 1025), `stop_and_replace` 1113 (snapshot 1124–1135, staging 1233, binding and reinstatement 1314–1326), `reconcile_conversations` 1429 (identity 1479, rotation and pause 1516–1517).
+- `her/src/social_state/global_reset.rs` — `reset_all_v2` 18, `publish` 75, `prepare` 88, `decision` 155, `replacement` 186, `run` 211, `finish` 302 (reverification 350–365 and lost cleanup acknowledgement 374–382).
+- `her/src/inbound.rs` — `global_reset_boundary` 1082, `ResetCutoff::verify` 1218, `verify_pending` 1238, `verify_committed` 1250, `verify_reset_receipt` 1329, `pending_for_clear` 1346, `Journal::open_for_global_reset` 1374, `publish_reset_journal` 1413, `settle_for_global_reset` 1982.
+- `her/src/harness.rs` — `resolve_reset` 2166 and `resolve_global_reset` 2179 probe owner locks. `her/src/turn_recovery.rs` — `single_reset_race` 2448 injects a later ledger admission before the scan at 2472–2480.
 
-- **One key.** Start with an explicitly allowed conversation, a sent first wake and either no turn or one open turn with one held input. The proposed change removes access in a companion mode with implicit admission disabled. A successful mode change between companion modes preserves this access decision. Only its social write is observable here.
-- **One pending entry.** `none`, `intent` and `target` mean absent, saved before/after policies and saved target key respectively. Publication changes `allowed` independently. The attempt's error flag is volatile. Even a failed ledger write can be followed by token rotation and cancellation. An unpublished change can be withdrawn, while an interrupted change can be retried against its saved policies. A later policy edit first finishes outstanding repair.
-- **Epochs.** `e1` denotes the original token, `e2` any fresh successor and `none` an absent conversation after a whole reset. Each rotation mints a fresh token even when both sides display a successor. `retiredReplacement` remembers a revocation against a successor. Only the original turn's conditional rotation tests its epoch. The two initialization fields model the sent first wake and presence of a legacy handover.
-- **Restore.** One state-including archive brings back a target saved by an interrupted pre-publication retry, an allowing policy, both initialization fields and an unfinished turn with a retained ID. The fixture precedes any ledger reset. The retained backend either conflicts or matches the archive's harness backend. In the matching case the social token may already be newer than the archived session. `binding` describes this comparison during reconciliation and disappears on return. The conflict trace ends at the error handed to rollback.
-- **One administrative cutoff.** Choose ordinary session reset, clear with an existing projection, or whole reset. A missing or different SQL nonce is equivalent to no matching commit. A clear publishes and removes its notice in one write. A whole reset publishes the top-level nonce and `wiped: true` together, retaining a fresh conversation only for sticker liabilities. Readers check the bit. The matching nonce follows from the writer in these traces. Global settlement handles one prior inbound event, separate from the held ledger row.
-- **One indivisible step** is one visible file replacement, SQLite commit, failed operation or control decision. Unobserved work inside a gate is folded into the adjacent action. The stopped restore prefix through live ledger replacement is one observation because the participating writers are excluded. Rotation and pause are separate writes. Crashes outside restore lose the caller and its errors, preserving durable facts. An idle state permits a retry, a reset or a sampled successful read. Read success ends that observation.
-- **Concurrency.** The interaction lock serializes policy changes, repair, mode changes and the locked reset paths. The social gate is released between revocation operations and before the local turn scan. A fresh, admitted turn may commit in that gap after local publication or before whole reset cleanup when no earlier turn blocks it. The local scan models an available turn owner lock. Crashing before the scan also covers the unchanged ledger outcome of a skipped cancellation.
-- **Excluded.** Multiple keys or simultaneous reset requests, history-only projections, malformed records, finalization claims, new wake claims, stop callback delivery, affinity state, implicit-policy fences, restore crashes and rollback internals, and failures inside atomic writes. Assume successful preflight, inventory and auxiliary writes except for the modeled failures. This is a safety check with no retry fairness assumption.
+## Model contracts and limits
 
-## Reading results and distinguishing bugs from model drift
+### Access repair
 
-Run `/statechart` and read the shortest trace alongside the covered functions. Check all enum values, both outcomes of a committed whole reset, and each retained-error branch. A clean result covers only the configured properties. Check these stronger expectations separately in the graph.
+One explicit change removes two policy keys. A has an issued epoch, a turn and a hold. B has a hold and no issued token. The prior vector contains A. A complete target vector must include B with a null epoch (zero). The entry ID is fixed. Social and interaction gates protect the prepublication observation. Assume a stable SQLite presence and readable social document at that step. An unavailable prior read can leave the order and holds unknown.
 
-- **Late local cancellation (`ResetCutoff`, TLC-confirmed at `34a298c8`).** Follow `SessionReset` → `PublishLocal` → `BeginFresh` → `SweepLocal`. The local scan runs after releasing the social gate and applies no cutoff sequence, cancelling the newer turn before its handler acquires ownership. The same window follows a normal clear. Pending access alone does not block either reset path.
-- **Replacement retirement (diagnostic witness).** Follow `PrepareAccess` → `Crash` → `RetryAccess` → `RecordTarget` → `Crash` → `ModeRotation` → `RetryAccess` → `RecordTarget` → `FenceAccess` → `InvalidateCurrent`. The saved key can reach a successor and clear its initialization. `retiredReplacement` is intentionally left as a diagnostic witness rather than a hard invariant at `34a298c8` because `her/src/access_pending_tests.rs` (146–166) explicitly expects key-based pre-publication retry before epoch-bound repair exists; promote `~retiredReplacement` once epoch-bound repair lands.
-- **Restored initialization (diagnostic witness).** Follow `RestoreArchive` with an older session → `RotateRestored` → `PauseRestored` → `RetryAccess` → `RecordTarget` → `FenceAccess` → `InvalidateCurrent`. Restore itself preserves the flags during rotation. The subsequent key-only retry can erase both. A key or backend disagreement instead goes to `RefuseRestore`.
+`RecordPriorInventory` persists `priorInventoryV1` before settings publication. Abort withdraws an unpublished change. A crash leaves its saved policies available even when effective access still allows reads. Admission and local reset consult pending obligations. A new global reset drains them before preparation. Read authorization independently checks permission, publication and a current token.
 
-At this revision the access and global reset implementations are in `social_state.rs`. There is no durable outage epoch list, repair completion tag, archive access lease or general pending-access check. Do not infer those protections from a green result.
+`PrepareOutage` represents the fresh branch with unavailable sessions and a required existing ledger. It replaces the prior inventory with `pendingLedgerV1` using the original epochs. Other outages retain the prior evidence. A later retry cannot upgrade a prior marker or adopt a successor as original. A changed prior needs a known order, no new holds, no live session and no later different-epoch turn, including completed work. A changed pending-ledger epoch needs the matching entry ID and current epoch in `revocationFence`, no live session and compatible source turns.
 
-If Rust permits the trace, report the exact steps and harm without weakening the property. If a lock, branch or transaction forbids a step, correct the model and rerun. A tool error leaves the result unknown.
+`InvalidatePending` and matching cancellation in either local marker phase rotate and stamp atomically. Cancellation can run after publication before upgrade. A direct imported match clears initialization while suppressing the stamp. Frozen cancellation grants no stamp. A further independent rotation clears the old stamp. `protectedEpoch` records the successor that repair must spare. `stampDue`, `basis` and `frozenEpoch` are independent checks on the durable result.
 
-## Keeping the sync commit honest
+`Freeze` stands for verified `repairV1` publication. `CommitAccess` groups both key receipts, reset rows and held endings in one transaction. The model tracks A's sequence and B's held row. Replays reuse the receipt. `InvalidateTargets` tries the social gate and one write, clearing its own fence before turn settlement even if the original token has already rotated. Busy or failed work cannot advance to removal. `SettleTurn` represents a checked final row. A changed record or failed final publication retains the obligation.
 
-Before advancing the sync commit, compare every action and guard with the new source, including lock lifetimes, field preservation and the SQL commit points. Rerun `/statechart`, record the measured baseline and enum coverage, then check each fault separately in a scratch copy.
+### Restore
 
-- `RepairBeforeRemoval` — remove `~failed` from `ForgetAccess`.
-- `RestoreChecksIdentity` — remove `binding # "bound_conflict"` from `RotateRestored`.
-- `OnlyPublishedReads` — remove `Published` from `AuthorizeRead`.
-- `ClearFollowsCommit` — change the `UndoMarker` guard to `boundary # "global"` so a committed clear can roll back.
-- `BoundaryDropsHeld` — replace `held' = FALSE` with `UNCHANGED held` in `SessionReset` to defer deletion past commit.
-- `ResetCutoff` — in a scratch copy scoping `ResetCutoff` to `boundary = "global"`, use `turn' = IF Open THEN LocalEnd ELSE turn` in `SweepGlobal` to prove the global arm independently of the baseline local-reset failure.
+The restore controller excludes access leases. The model starts with writers stopped. Both forward snapshot paths validate live ledger identity, row evidence and unique receipt sequences before publishing `RECOVERY_INTENT`. State exclusion additionally checks required SQLite or legacy evidence and destination binding. That profile ends at reinstatement. The intent Boolean records that publication occurred.
+
+With state included, capture the archive source and bind its pending entries to the destination before restoring live metadata. A retained ID with a different key or backend fails before rotation. An ordinary unfinished turn rotates before pause and preserves both initialization fields, including when its archived session is older. A proved pending revocation clears both fields. For historical entries the rotating key must exist at exactly its source epoch. Where applicable require matching observations including sibling B, inventory, stop/session proof and compatible turn epochs. Direct prior and pending-ledger entries compare their own epochs.
+
+The matched archive fixture intersects an exact retained turn and hold after rotation. The token no longer intersects, so this destination duty ends that hold and settles that turn without issuing a new local reset. Mismatch cases stop at the pause observation or refusal. The model excludes restore crashes, rollback internals, memory handoff, absent retained IDs and final outbox classification.
+
+### Reset and recovery
+
+Ledger order 1 precedes reset sequence 2. Order 3 follows it. Both scans use strict less-than and consider open and paused older work. The later turn is a ledger-level interleaving like `single_reset_race`. Ordinary engine admission also takes the interaction gate. A clear uses its SQL nonce to recover the projection. A plain session reset has no clear marker.
+
+**Confirmed finding at `458fa401` (`LocalInterrupted`).** With an older open turn and sample `session`, follow `StartLocal -> CommitLocal -> LocalCrash` (3 steps, 4 states). The SQL cutoff and held deletion survive, but the caller never reaches settlement. With sample `clear`, append `PublishLocal` to recover the committed projection without the scan. A busy owner can also defer settlement on the normal path. These violate the strict idle-state expectation in `ResetCutoff`. They do not establish permanent loss or failure of later turn recovery. The previous fresh-turn cancellation trace requires a filter mutation.
+
+Global preparation binds the prior root, decision, maximum sequence, ledger presence and inbound boundary. An unchanged prior snapshot permits rollback. A matching newer decision permits installation. Conflicting evidence leaves the marker. Global SQL cancels old turns atomically. The new root and wiped bit publish together, retaining a fresh projection only for sticker obligations.
+
+The inbound sequence is independent. Existing journals check file, ID and allocator. First use publishes a complete journal without overwrite and uses cutoff zero. `handled` aggregates the old stamped admission and any eligible unstamped row through the cutoff. Later unstamped input survives. Settlement and the exact sequence, epoch and cutoff receipt commit together. Cleanup checks the receipt and decision again after probing owners. A live owner retains the marker for another pass.
+
+Each sample selects one evidence condition at its point of use. Some represent damaged external evidence. Storage errors with the same durable result share a transition. The model assumes a valid mode, successful auxiliary and affinity checks, one operation, one retained turn identity and no retry fairness. It omits history-only clears, legacy time-based global markers, policy-wide implicit resets, competing administrators and arbitrary file corruption.
+
+## Single-line scratch mutations
+
+Use a fresh scratch copy for each line. Each pair gives the exact original line and replacement, with indentation omitted. Keep the same leading spaces. Use the named focus and isolate the target invariant with `TypeOK` (or test deadlock detection separately). The 15 single-line invariant pairs exercised at `458fa401` were all caught (0 missed); the deadlock probe and remaining variants are listed for manual checks.
+
+- **TypeOK** (Global) `/\ token' \in {0, 2}` -> `/\ token' \in {0, 4}`
+- **RepairBeforeRemoval** (Outage) `/\ phase = "finish" /\ ~failed` -> `/\ phase = "finish"`
+- **RestoreChecksIdentity** (Archive) `/\ phase = "inspect" /\ ~IdentityConflict` -> `/\ phase = "inspect"`
+- **RestoreChecksIdentity** (Archive) `/\ Source("A") = ep` -> `/\ Source("A") \in {0, ep}`
+- **RestoreChecksIdentity** (Archive) `/\ Source("A") = ep` -> `/\ Source("A") # 0`
+- **OnlyPublishedReads** (Local) `/\ Published` -> `/\ TRUE`
+- **ClearFollowsCommit** (Local) `/\ boundary = "none"  \* no matching clear nonce` -> `/\ TRUE  \* ignore clear nonce`
+- **BoundaryDropsHeld** (Local) `/\ held' = FALSE  \* local SQL commit` -> `/\ held' = held  \* local SQL commit`
+- **ResetCutoff** (Local) `/\ freshOpen' = freshOpen /\ ~(NewOrder < ResetSeq)` -> `/\ freshOpen' = FALSE`
+- **ResetCutoff** (Global) `/\ freshOpen' = IF NewOrder < ResetSeq THEN FALSE ELSE freshOpen` -> `/\ freshOpen' = FALSE`
+- **NoSuccessorRetirement** (Outage) `/\ IF epochs[1] = token` -> `/\ IF token \in {1, 2}`
+- **FenceIntegrity** (Outage) `/\ Retire(pending \in {"prior", "ledger"})` -> `/\ Retire(pending = "ledger")`
+- **FenceIntegrity** (Outage) `THEN /\ Retire(TRUE) /\ stampDue' = TRUE /\ protectedEpoch' = 2` -> `THEN /\ Retire(FALSE) /\ stampDue' = TRUE /\ protectedEpoch' = 2`
+- **FenceIntegrity** (Archive) `/\ Retire(~bound) /\ protectedEpoch' = 2` -> `/\ Retire(TRUE) /\ protectedEpoch' = 2`
+- **PendingBlocksAdmission** (Outage) `NoPending == pending = "none"` -> `NoPending == TRUE`
+- **SnapshotBeforeIntent** (Archive) `/\ phase' = IF SnapshotOK THEN "stage" ELSE "refused"` -> `/\ phase' = IF TRUE THEN "stage" ELSE "refused"`
+- **GlobalEvidence** (Global) `/\ IF sample # "decisionChanged" /\ proof = ExpectedProof /\ JournalOK /\ installed /\ marker = "global"` -> `/\ IF sample # "decisionChanged" /\ JournalOK /\ installed /\ marker = "global"`
+- **Deadlock detection** (Archive) `/\ UNCHANGED vars` -> `/\ FALSE /\ UNCHANGED vars`
+
+For any unexpected result, compare the shortest trace with the matching lock lifetime, epoch proof and commit point above. Preserve genuine failures. Correct impossible interleavings in the model and repeat the affected runs before advancing the sync record.

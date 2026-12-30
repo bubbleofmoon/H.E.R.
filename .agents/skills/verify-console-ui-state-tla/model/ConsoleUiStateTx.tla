@@ -1,6 +1,6 @@
 ------------------------- MODULE ConsoleUiStateTx --------------------------
 (* HER console: checked settings, protected writes, login and participation.
- * See SKILL.md for the source map and bounds. Sync commit: 34a298c8.
+ * See SKILL.md for the source map and bounds. Sync commit: 458fa401.
  *)
 EXTENDS Naturals
 

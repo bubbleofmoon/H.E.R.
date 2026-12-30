@@ -18,7 +18,7 @@ Checks two settings drafts across overlapping refreshes, partial writes, conflic
 
 ## Tool choice
 
-Use **TLA+ / TLC** via `/statechart` to explore the order of browser events and asynchronous completions. Give `/statechart` these three files and direct its output to scratch space outside the checkout.
+Use **TLA+ / TLC** to explore the order of browser events and asynchronous completions. Keep generated charts and reports in scratch space outside the checkout.
 
 - Spec `.agents/skills/verify-console-ui-state-tla/model/ConsoleUiStateTx.tla`
 - Config `.agents/skills/verify-console-ui-state-tla/model/ConsoleUiStateTx.cfg`
@@ -26,11 +26,10 @@ Use **TLA+ / TLC** via `/statechart` to explore the order of browser events and 
 
 ## Coverage record
 
-- **Sync commit:** `34a298c8`
-- **Baseline result** — Full `TypeOK` exploration: 18,061 generated, 4,418 distinct, depth 20, `NoDeadlock: PASS`, `TypeOK: PASS`. Via `/statechart`: the generated bug-path chart draws 3 states and 2 arrows (over the chart budget). `NoStalePublication`, `PartialSaveKeepsFailures`, `ConfirmationRequired`, `ConflictKeepsDraft` and `ModeRequiresVerification` pass; 1 strict invariant fails on `34a298c8` code:
-  - `SessionChangePreservesInput` (2 steps): `Edit` → `Unauthorized` redirects to login, unmounting the editor and losing unsaved input.
-- **Reachability result** — 61/64 declared enum, boolean, set and counter probes reachable (including `reqSession="s1"`, `session="s1"`, `session="s2"`, `draftCleared=FALSE`); the only 3 unreachable literals are `staleRows=TRUE`, `draftCleared=TRUE` and `leftDirty=TRUE`, the violation witnesses forbidden by `NoStalePublication` and `ConfirmationRequired`.
-- **Mutation result** — All 5 passing invariants caught: `NoStalePublication` (2 steps; wiping `entries` inside `PublishPoll` also breaks it via `draftCleared`), `PartialSaveKeepsFailures` (6 steps), `ConfirmationRequired` (3 steps), `ConflictKeepsDraft` (4 steps), `ModeRequiresVerification` (4 steps). Dropping `reqSession = session` in `Unauthorized` lets a stale `s1` 401 redirect `s2` (5 steps: `Refresh` → `Unauthorized` → `Reconnect` → `EnterWorkbench` → `Unauthorized`). `SessionChangePreservesInput` is non-vacuous by its 2-step baseline trace.
+- **Sync commit:** `458fa401`
+- Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `SessionChangePreservesInput` (48 generated, 45 distinct, depth 3). Full-graph `TypeOK`-only exploration: 18,061 generated, 4,418 distinct, depth 20, `NoDeadlock` pass, 25/25 active actions fired plus `Done` stuttering (670 transitions), 0 unfired.
+- Holding rules: `TypeOK`, `NoStalePublication`, `PartialSaveKeepsFailures`, `ConfirmationRequired`, `ConflictKeepsDraft`, `ModeRequiresVerification`, `NoDeadlock`. Isolated single-line mutations on holding rules: 5/5 caught, 0 missed (`NoStalePublication`, `PartialSaveKeepsFailures`, `ConfirmationRequired`, `ConflictKeepsDraft`, `ModeRequiresVerification`).
+- Broken rule: `SessionChangePreservesInput` (2 steps: `Edit -> Unauthorized`, unchanged `her-ui/src/` since `34a298c8`).
 
 **Covered files and functions**
 
@@ -39,7 +38,7 @@ Use **TLA+ / TLC** via `/statechart` to explore the order of browser events and 
 - `her-ui/src/App.tsx` — `ConsoleRouter` selects login or the mounted workbench (22–95).
 - `her-ui/src/utils/herHelpers.ts` — `isSettingDraftDirty` (124–150), `haveCurrentSettings` and `formatSettingWriteError` (239–262), `useSettingsDrafts` cleanup, `dirtyKeys`, `setDraft` and `discardAll` (264–403), `executeSaveBatch`, `stillCurrentDraft` and `saveOne` (405–646), `saveAll`, its `onConfirm` and the dirty entry's `onSave` (648–874), `useGuardedTab.handleTabChange` (970–1001).
 - `her-ui/src/pages/SettingsPage.tsx` — `SettingsPage` (14–33) and `her-ui/src/pages/settings/SettingsRegistryTab.tsx` — `SettingsRegistryTab` (19–36, 124, 211–237).
-- `her-ui/src/pages/ModelsPage.tsx` — `ModelsPage` (14–33) and `her-ui/src/pages/models/ModelRoutesTab.tsx` — `ModelRoutesTab` and `onModelSettingSettled` (165–175, 373–396, 872–878).
+- `her-ui/src/pages/ModelsPage.tsx` — `ModelsPage` (14–33) and `her-ui/src/pages/models/ModelRoutesTab.tsx` — `ModelRoutesTab` and `onModelSettingSettled` (64, 165–175, 373–396, 872–878).
 - `her-ui/src/components/Primitives.tsx` — `ConfirmModal.runConfirm`, busy buttons, cancellation and inline errors (876–988).
 - `her-ui/src/pages/SecurityPage.tsx` — `SecurityPage.toggleSecuritySwitch` and its `onConfirm` (786–821), with `her-ui/src/api/security.ts` — `saveSecuritySwitches` (218–225).
 - `her-ui/src/pages/OverviewPage.tsx` — `OverviewPage` registers and submits the mode draft (77–80, 106–113, 607–656).
@@ -57,12 +56,25 @@ Use **TLA+ / TLC** via `/statechart` to explore the order of browser events and 
 
 ## Reading results and distinguishing bugs from model drift
 
-Use `/statechart` to compare the shortest report trace and chart with the handlers above. A clean result covers only these bounds. If the code permits the trace, report the bug and retain the invariant. If a real branch prevents a step, correct the model and rerun.
+Compare the shortest report trace and chart with the handlers above. A clean result covers only these bounds. If the code permits the trace, report the bug and retain the invariant. If a real branch prevents a step, correct the model and rerun.
 
-- **Confirmed TLC counterexample at `34a298c8`.** Edit one row, then receive a current-session 401. Login bypasses the ordinary discard prompt. `ConsoleRouter` unmounts the editor and its cleanup clears the page registration. The mode editor also subscribes to session changes and discards its draft. The return path cannot restore either local value. Keep `SessionChangePreservesInput` enabled.
+- **Session loss at `458fa401`.** `api/client.ts:196,255` compares the request revision with the current session. A current 401 reaches `stores/consoleStore.tsx:882–892`. Navigation to login bypasses the dirty guard at 428–434. `App.tsx:40–47,58–95` replaces the workbench with login. The local drafts at `utils/herHelpers.ts:279` disappear on unmount and cleanup at 306–314 unregisters the editor. `stores/useModeEditor.ts:28,37–38` also discards its draft on session change. Preserve the pre-redirect input witness and both clauses of `SessionChangePreservesInput`.
 - **Protected retry risk.** After one success and one failure, settlement deletes the successful baseline without advancing its revision. The same modal callback still captures both snapshots. The missing baseline short-circuits the next check before the failed row can be retried. Compare this path with canceling and starting a fresh save.
 - If a known failure stops exploration, check the remaining properties individually in scratch copies and record their results separately. Keep the original failing trace and config intact. Inspect both key orders, an old reply after re-entry, all enum values and a matching mode read after rejection.
 
 ## Keeping the sync commit honest
 
-Before advancing the **Sync commit**, compare each guard, callback, wait and unmount with the referenced code and `her-ui/AGENTS.md` browser-session, participation and model-write contracts. Rerun `/statechart`, check deadlocks and reachability, and record measured results including outstanding failures. In separate scratch copies remove one guard at a time, such as the sequence comparison in `PublishPoll` or the matching-read requirement in `ReadMode`. Confirm the intended fault causes a new counterexample before claiming mutation coverage.
+Compare the covered branches and view with the revision before advancing the sync commit. Have the lead run the original configuration first, then check deadlocks and reachability with `TypeOK` alone if a failure stops exploration. Isolate each strict property with `TypeOK` in scratch. Compare its original trace with the mutated trace and record measurements separately.
+
+For the session mutation, retain a delayed first request across login. Look for `Refresh → Unauthorized → Reconnect → EnterWorkbench → Unauthorized` with no edits. The shorter draft-loss path can mask this stale-session failure.
+
+### Single-line scratch mutations
+
+Apply one `find -> replace` pair at a time to the spec. Match the entire line, including indentation. Keep the properties unchanged.
+
+- `NoStalePublication` — `    /\ request = epoch` -> `    /\ TRUE`
+- `PartialSaveKeepsFailures` — `                  ELSE IF k \in batch THEN "failed_dirty" ELSE entries[k]]` -> `                  ELSE IF k \in batch THEN "clean" ELSE entries[k]]`
+- `ConfirmationRequired` — `  /\ phase' = IF Protected THEN "prompt" ELSE "checking"` -> `  /\ phase' = "checking"`
+- `SessionChangePreservesInput` — `  /\ reqSession = session` -> `  /\ TRUE`
+- `ConflictKeepsDraft` — `  /\ entries' = [k \in Keys |-> IF k \in batch THEN "failed_dirty" ELSE entries[k]]` -> `  /\ entries' = Empty`
+- `ModeRequiresVerification` — `  /\ notice' = IF outcome # "conflict_409" /\ seen' = "match" THEN "success" ELSE "failure"` -> `  /\ notice' = IF outcome # "conflict_409" THEN "success" ELSE "failure"`
