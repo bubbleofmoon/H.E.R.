@@ -657,6 +657,11 @@ class InvariantCheckTests(unittest.TestCase):
                 "fn literal_open_text() {",
                 '    let _msg = "Connection::open(\\"inbound.db\\")";',
                 "}",
+                "fn mutable_push(root: &Path) {",
+                "    let mut p = root.to_path_buf();",
+                '    p.push("memory.db");',
+                "    let _ = Connection::open(&p);",
+                "}",
             ]) + "\n",
         )
         findings = sorted(f for f in mod.scan_repository(self.tmp) if ": ratchet-" not in f)
@@ -676,6 +681,7 @@ class InvariantCheckTests(unittest.TestCase):
             "her/src/store_import.rs:20: inbound-db-direct-open:",
             "her/src/store_import.rs:22: conversations-db-direct-open:",
             "her/src/store_import.rs:32: inbound-db-direct-open:",
+            "her/src/store_import.rs:45: memory-db-direct-open:",
             "her/src/unrelated_adj.rs:4: inbound-db-direct-open:",
         ])
         self.assertEqual(len(findings), len(expected_prefixes), "\n".join(findings))

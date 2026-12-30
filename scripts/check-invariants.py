@@ -113,6 +113,9 @@ _ITEM_FN_HEADER_RE = re.compile(
 _LET_BINDING_RE = re.compile(
     r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=;]+)?\s*="
 )
+_PATH_MUT_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(?:push|set_file_name|set_extension)\s*\("
+)
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
@@ -196,18 +199,31 @@ def _scoped_db_context(
     prefix_raw = non_test_code[scope_start:call_start]
     prefix_masked = masked_code[scope_start:call_start]
 
-    bindings: list[tuple[str, str, str]] = []
+    bindings: list[tuple[int, str, str, str]] = []
     for lm in _LET_BINDING_RE.finditer(prefix_masked):
         rhs_start = lm.end()
         rhs_end = _find_stmt_end(prefix_raw, rhs_start)
-        bindings.append((lm.group(1), prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end]))
+        bindings.append((lm.start(), lm.group(1), prefix_raw[rhs_start:rhs_end], prefix_masked[rhs_start:rhs_end]))
 
+    mutations: list[tuple[int, str, str, str]] = []
+    for pm in _PATH_MUT_RE.finditer(prefix_masked):
+        open_idx = pm.end() - 1
+        end_idx = _find_call_args_end(prefix_raw, open_idx)
+        mutations.append((pm.start(), pm.group(1), prefix_raw[open_idx:end_idx], prefix_masked[open_idx:end_idx]))
+
+    events = sorted(
+        [(pos, "let", name, raw_s, mask_s) for pos, name, raw_s, mask_s in bindings]
+        + [(pos, "mut", name, raw_s, mask_s) for pos, name, raw_s, mask_s in mutations],
+        key=lambda item: item[0],
+        reverse=True,
+    )
     needed = set(_IDENT_RE.findall(masked_args))
     chunks = [args_text]
-    for name, rhs_raw, rhs_masked in reversed(bindings):
+    for _, kind, name, rhs_raw, rhs_masked in events:
         if name in needed:
             chunks.append(rhs_raw)
-            needed.discard(name)
+            if kind == "let":
+                needed.discard(name)
             needed.update(_IDENT_RE.findall(rhs_masked))
     return "\n".join(chunks)
 REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")

@@ -177,7 +177,7 @@ fn notify_turn(
         let action = turn.resolution.as_deref().unwrap_or(turn.state.label());
         if action == "retry" && turn.finalization_claim().is_some() {
             format!(
-                "[{}] 回合 {} 的历史重试已跳过（已有终态声明），未重放（{}）",
+                "[{}] 回合 {} 的历史重试记录已结算（回合已有终态声明，当前版本不再重放）（{}）",
                 turn.key,
                 turn.code(),
                 by
@@ -4519,6 +4519,84 @@ mod tests {
                 assert!(body.contains("/ 重试"), "unclaimed pause notice must advertise retry: {body}");
             }
         }
+    }
+
+    #[test]
+    fn notify_turn_uses_neutral_wording_for_legacy_claimed_retry_resolution() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_bg = std::sync::Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if expected_total.is_none() {
+                                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                                            let cl = headers.lines().find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.trim().eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            }).unwrap_or(0);
+                                            expected_total = Some(pos + 4 + cl);
+                                        }
+                                    }
+                                    if expected_total.is_some_and(|t| raw.len() >= t) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        *captured_bg.lock().unwrap() = String::from_utf8_lossy(&raw).to_string();
+                        let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let _fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-claim-res-notice-")),
+            &json!({"consoleToken":"synthetic-claim-token","ownerQQ":42,"allow":{"groups":[1]}}),
+            &json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":format!("http://127.0.0.1:{port}")}),
+        );
+        let context = RuntimeContext::from_root(&_fixture.0).unwrap();
+        let rec = Recorder::begin(&context, "group:1", "harness", "atMention", "epoch", &[], None).unwrap();
+        rec.attempt("rpc-1", "sid").unwrap();
+        rec.verified("cancel-requested", "turnTimeout").unwrap();
+        rec.unknown("send-unresolved", "outbox unreadable").unwrap();
+        rec.resolved("retry").unwrap();
+        let cfg = context.load_config().unwrap();
+        notify_turn(&context, &cfg, &rec.id, true).unwrap();
+        let _ = server.join();
+        let body = captured.lock().unwrap().clone();
+        assert!(body.contains("历史重试记录已结算") && body.contains("当前版本不再重放"), "unexpected resolved notice: {body}");
+        assert!(!body.contains("已处理：retry"), "must not claim retry succeeded: {body}");
     }
 
     #[test]

@@ -83,7 +83,7 @@ function protectedRoots() {
   if (process.platform === 'win32') {
     roots.push('C:\\qqbot', 'C:\\qqbot-rust', 'C:\\her-vault', 'C:\\qqbot-archive', 'C:\\qqbot-quarantine');
   } else {
-    roots.push('/opt/qqbot', '/root/her-vault');
+    roots.push('/qqbot', '/opt/qqbot', '/root/her-vault');
   }
   for (const key of ['HER_INSTALL_ROOT', 'HER_RUNTIME_ROOT']) {
     const val = process.env[key];
@@ -115,6 +115,10 @@ function assertSafePaths(runDir, evidenceDir, statePath, cliPath) {
     throw new Error(`Refusing overlapping --run-dir (${safeRun}) and --evidence-dir (${safeEvidence})`);
   }
   const safeState = assertNotProtected(statePath, '--state');
+  const markerPath = path.join(safeRun, OWNER_MARKER);
+  if (normPath(safeState) === normPath(markerPath)) {
+    throw new Error(`Refusing --state colliding with ownership marker: ${safeState}`);
+  }
   const insideRun = isChildPath(safeState, safeRun);
   const insideEvidence = isChildPath(safeState, safeEvidence);
   if (!insideRun && !insideEvidence) {
@@ -745,6 +749,24 @@ async function driveConversationAdmission(state) {
 
   const beforeSettings = await getSettings();
   const beforeLists = readSettingsLists(beforeSettings.json);
+  if (
+    beforeSettings.status !== 200 ||
+    beforeLists.storeError ||
+    !Array.isArray(beforeLists.allowGroups) ||
+    !Array.isArray(beforeLists.rustGroups) ||
+    beforeLists.allowGroups.includes(targetId) ||
+    beforeLists.rustGroups.includes(target)
+  ) {
+    return {
+      feature: 'conversation-admission',
+      ok: false,
+      target,
+      beforeLists,
+      error: beforeLists.storeError
+        ? `settings store error before admission: ${beforeLists.storeError}`
+        : `invalid or pre-existing admission baseline for ${target}`,
+    };
+  }
   let admitted = false;
   let admit = null;
   let admitParsed = { parsed: null, parseError: null };
@@ -848,7 +870,8 @@ async function driveTurnRecoveryAndPause(state) {
     typeof turns.json === 'object' &&
     typeof turns.json.pausedCount === 'number' &&
     Array.isArray(turns.json.turns) &&
-    Array.isArray(turns.json.paused),
+    Array.isArray(turns.json.paused) &&
+    turns.json.pausedCount === turns.json.paused.length,
   );
   return {
     feature: 'turn-recovery-and-pause',
