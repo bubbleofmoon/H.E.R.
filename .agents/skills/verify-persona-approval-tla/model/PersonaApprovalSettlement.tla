@@ -2,7 +2,7 @@
 (* Manual approval of one pending persona suggestion.
  * her/src/persona_suggestions.rs (approve) and persona_suggestions/manual.rs
  * (check_pending, settle, publish_decision, recover_tx) span two stores.
- * Sync commit: 34a298c8.
+ * Sync commit: 458fa401.
  *)
 EXTENDS Naturals
 
@@ -12,6 +12,7 @@ VARIABLES
   version,         \* Active library version, including an unrelated owner's edit
   authority,       \* Result the console proof would give on recheck
   miss,            \* Matching checkpoint miss in a staged scenario
+  history,         \* CompactionAuditRecovery aborted for missing history
   gate,            \* Final evaluate result, including Err
   sameProposal,    \* Full pending row still matches the evaluated snapshot
   budgetMatches,   \* require_current's recomputed cost budget agrees
@@ -20,7 +21,8 @@ VARIABLES
   ledger,          \* Committed outcome for this suggestion
   applications     \* History count of library replacements applying this edit
 
-vars == << phase, suggestion, version, authority, miss, gate, sameProposal,
+evidence == <<miss, history>>
+vars == << phase, suggestion, version, authority, evidence, gate, sameProposal,
            budgetMatches, receipt, write, ledger, applications >>
 
 Ends == {"denied", "conflict", "error", "retry", "settled"}
@@ -34,6 +36,7 @@ Init ==
   /\ version = "v1"
   /\ authority = "valid"
   /\ miss = "none"
+  /\ history = "none"
   /\ gate = "none"
   /\ sameProposal = TRUE
   /\ budgetMatches = TRUE
@@ -44,7 +47,7 @@ Init ==
 
 MoveTo(p) ==
   /\ phase' = p
-  /\ UNCHANGED << suggestion, version, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << suggestion, version, authority, evidence, gate, sameProposal,
                   budgetMatches, receipt, write, ledger, applications >>
 
 \* --- Offline evaluation and races before with_library_writer ---
@@ -52,15 +55,33 @@ MoveTo(p) ==
 MissCheckpoint ==
   /\ phase = "evaluating"
   /\ miss = "none"
+  /\ history = "none"
+  /\ UNCHANGED history
   /\ miss' \in {"BudgetCompaction", "IdleRotation"}
   /\ UNCHANGED << phase, suggestion, version, authority, gate, sameProposal,
                   budgetMatches, receipt, write, ledger, applications >>
 
+\* A failed turn with RelationshipMiss::History skips the alert poll.
+\* Independent vetoes survive on a shared/candidate run. An incomplete
+\* separately compared baseline cannot be used even with a veto.
+AbortHistory ==
+  /\ phase = "evaluating"
+  /\ evidence = <<"none", "none">>
+  /\ history' \in {"aborted", "baseline_veto", "independent_veto"}
+  /\ UNCHANGED << phase, suggestion, version, authority, miss, gate, sameProposal,
+                  budgetMatches, receipt, write, ledger, applications >>
+
+EvaluationResults ==
+  IF miss # "none" THEN {"gate_unavailable"}
+  ELSE IF history \in {"aborted", "baseline_veto"} THEN {"gate_unavailable"}
+  ELSE IF history = "independent_veto" THEN {"gate_quality_veto"}
+  ELSE Results
+
 Evaluate ==
   /\ phase = "evaluating"
-  /\ gate' \in (IF miss = "none" THEN Results ELSE {"gate_unavailable"})
+  /\ gate' \in EvaluationResults
   /\ phase' = "evaluated"
-  /\ UNCHANGED << suggestion, version, authority, miss, sameProposal,
+  /\ UNCHANGED << suggestion, version, authority, evidence, sameProposal,
                   budgetMatches, receipt, write, ledger, applications >>
 
 \* A change during scoring is first observed on return. A crash drops both locks.
@@ -70,7 +91,7 @@ Revoke ==
   /\ Unlocked
   /\ authority = "valid"
   /\ authority' = "revoked"
-  /\ UNCHANGED << phase, suggestion, version, miss, gate, sameProposal,
+  /\ UNCHANGED << phase, suggestion, version, evidence, gate, sameProposal,
                   budgetMatches, receipt, write, ledger, applications >>
 
 \* Another edit activates v2, or the owner switches back after our publication.
@@ -78,14 +99,14 @@ ChangeActive ==
   /\ Unlocked
   /\ version = (IF applications = 0 THEN "v1" ELSE "v2")
   /\ version' = IF applications = 0 THEN "v2" ELSE "v1"
-  /\ UNCHANGED << phase, suggestion, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << phase, suggestion, authority, evidence, gate, sameProposal,
                   budgetMatches, receipt, write, ledger, applications >>
 
 ReplacePending ==
   /\ phase \in {"evaluated", "opening"}
   /\ sameProposal
   /\ sameProposal' = FALSE
-  /\ UNCHANGED << phase, suggestion, version, authority, miss, gate,
+  /\ UNCHANGED << phase, suggestion, version, authority, evidence, gate,
                   budgetMatches, receipt, write, ledger, applications >>
 
 Deny ==
@@ -121,7 +142,7 @@ TakeWriter ==
   /\ phase' = "guarded"
   \* Sample the comparison used inside require_current, not a new budget policy.
   /\ budgetMatches' \in BOOLEAN
-  /\ UNCHANGED << suggestion, version, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << suggestion, version, authority, evidence, gate, sameProposal,
                   receipt, write, ledger, applications >>
 
 StaleBase ==
@@ -146,7 +167,7 @@ RecordVeto ==
   /\ suggestion' = "rejected"
   /\ ledger' = "rejected"
   /\ phase' = "conflict"
-  /\ UNCHANGED << version, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << version, authority, evidence, gate, sameProposal,
                   budgetMatches, receipt, write, applications >>
 
 \* First use checks the row before seeding. An existing receipt needs sync only.
@@ -157,7 +178,7 @@ PrepareReceipt ==
   /\ (receipt = "previous" \/ Current)
   /\ receipt' = "previous"
   /\ phase' = "ready"
-  /\ UNCHANGED << suggestion, version, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << suggestion, version, authority, evidence, gate, sameProposal,
                   budgetMatches, write, ledger, applications >>
 
 \* Failed veto transaction or failed receipt sync before reservation.
@@ -173,7 +194,7 @@ Reserve ==
   /\ write' \in {"reserved_ok", "reserved_zero_row"}
   /\ suggestion' = IF write' = "reserved_ok" THEN "publishing" ELSE suggestion
   /\ phase' = IF write' = "reserved_ok" THEN "reserved" ELSE "retry"
-  /\ UNCHANGED << version, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << version, authority, evidence, gate, sameProposal,
                   budgetMatches, receipt, ledger, applications >>
 
 \* append_candidate only prepared memory. This is the actual file replacement.
@@ -183,7 +204,7 @@ Publish ==
   /\ receipt' = "token"
   /\ applications' = applications + 1
   /\ phase' = "published"
-  /\ UNCHANGED << suggestion, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << suggestion, authority, evidence, gate, sameProposal,
                   budgetMatches, write, ledger >>
 
 \* Either side of replacement, including an error after visibility but before sync.
@@ -197,7 +218,7 @@ StripReceipt ==
   /\ phase = "interrupted"
   /\ receipt # "missing"
   /\ receipt' = "missing"
-  /\ UNCHANGED << phase, suggestion, version, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << phase, suggestion, version, authority, evidence, gate, sameProposal,
                   budgetMatches, write, ledger, applications >>
 
 Reopen ==
@@ -221,7 +242,7 @@ RestorePending ==
   /\ receipt = "previous"
   /\ suggestion' = "pending"
   /\ phase' = "restored"
-  /\ UNCHANGED << version, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << version, authority, evidence, gate, sameProposal,
                   budgetMatches, receipt, write, ledger, applications >>
 
 CheckRestoredBase ==
@@ -229,7 +250,7 @@ CheckRestoredBase ==
   /\ phase' = IF version = "v1" THEN "evaluating" ELSE "conflict"
   /\ gate' = "none"
   /\ write' = "none"
-  /\ UNCHANGED << suggestion, version, authority, miss, sameProposal,
+  /\ UNCHANGED << suggestion, version, authority, evidence, sameProposal,
                   budgetMatches, receipt, ledger, applications >>
 
 \* Both paths use finalize in one immediate transaction. A zero-row save
@@ -241,7 +262,7 @@ Finalize ==
   /\ ledger' = IF write' = "final_ok" THEN "accepted" ELSE ledger
   /\ phase' = IF write' = "final_zero_row" THEN "interrupted"
               ELSE IF version = "v2" THEN "settled" ELSE "conflict"
-  /\ UNCHANGED << version, authority, miss, gate, sameProposal,
+  /\ UNCHANGED << version, authority, evidence, gate, sameProposal,
                   budgetMatches, receipt, applications >>
 
 Done ==
@@ -250,6 +271,7 @@ Done ==
 
 Next ==
   \/ MissCheckpoint
+  \/ AbortHistory
   \/ Evaluate
   \/ Revoke
   \/ ChangeActive
@@ -287,6 +309,8 @@ TypeOK ==
   /\ version \in {"v1", "v2"}
   /\ authority \in {"valid", "revoked"}
   /\ miss \in {"none", "BudgetCompaction", "IdleRotation"}
+  /\ history \in {"none", "aborted", "baseline_veto", "independent_veto"}
+  /\ (history # "none" => miss = "none")
   /\ gate \in ({"none"} \cup Results)
   /\ sameProposal \in BOOLEAN
   /\ budgetMatches \in BOOLEAN
@@ -296,6 +320,8 @@ TypeOK ==
   /\ applications \in Nat
 
 UnavailableHasNoVerdict ==
+  /\ (history \in {"aborted", "baseline_veto"} => gate \in {"none", "gate_unavailable"})
+  /\ (history = "independent_veto" => gate \in {"none", "gate_quality_veto"})
   /\ (miss # "none" => gate \in {"none", "gate_unavailable"})
   /\ (gate = "gate_unavailable" =>
        /\ suggestion = "pending"

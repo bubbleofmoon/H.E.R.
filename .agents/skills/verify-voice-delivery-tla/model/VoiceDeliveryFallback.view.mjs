@@ -22,9 +22,14 @@ const stages = {
   begin: "ready to record the plan",
   check: "checking before the attempt",
   log: "ready to record the attempt",
-  dispatchCheck: "checking permission again",
-  dispatch: "ready to call the gateway",
-  wire: "waiting for the gateway",
+  acquire: "waiting for transport authority",
+  dispatchCheck: "authority held for the final guard",
+  dispatch: "authority held after the guard",
+  cancel: "authority released or unavailable, cancellation due",
+  wire: "request write started under authority",
+  pending: "authority released, waiting for the reply",
+  connectFailed: "authority released, no request written",
+  writeUnknown: "authority released, write outcome uncertain",
   history: "checking recent messages",
   decide: "choosing how to finish",
   textAdmission: "checking the replacement text",
@@ -48,6 +53,8 @@ const speech = {
 const access = {
   allowed: "permission current",
   withdrawn: "permission withdrawn",
+  uncovered: "outside Mimic service coverage",
+  media_stopped: "media deadline expired",
   suspended: "conversation paused",
   secret_refused: "sensitive content blocked",
 };
@@ -131,6 +138,7 @@ export function step(action, from, to) {
   if (action === "ObserveListener") return service[to.sidecar];
   if (action === "RecordMute") return restrictions[to.mute];
   if (action === "LosePermission") return access[to.authority];
+  if (action === "ExpireMedia") return "media deadline expires";
   if (action === "DisableVoice") return "operator disables the voice tool";
   if (action === "Admit") return refusals[to.refusal] ?? "initial checks pass";
   if (action === "Synthesize") return speech[to.synth];
@@ -140,15 +148,21 @@ export function step(action, from, to) {
   if (action === "CancelItem") return "cancel before recording an attempt";
   if (action === "SupersedeItem") return "new arrival calls for a revised reply";
   if (action === "WriteAttempt") return "save the attempt";
-  if (action === "CheckDispatch") return to.phase === "finish" ? "cancel after recording the attempt" : "chat permission still holds";
+  if (action === "AcquireAuthority") return to.phase === "cancel" ? "transport authority unavailable" : "acquire transport authority";
+  if (action === "CheckDispatch") return refusals[to.refusal] ?? "final guard passes under authority";
+  if (action === "RecordCancellation") return "record cancellation without transmitting";
+  if (action === "ConnectFailed") return "release authority after failure before writing";
   if (action === "Dispatch") {
     if (from.onText) return "submit the replacement text";
     return from.route === "voice" ? "submit the audio" : "submit the forwarded messages";
   }
+  if (action === "ReleaseAuthority") return to.phase === "pending" ? "finish writing and release authority" : "write fails after starting, release authority";
   if (action === "SettleReply") {
+    if (from.phase === "connectFailed") return "record definite pre-write failure";
+    if (from.phase === "writeUnknown") return "record uncertain transmission before checking history";
     if (!to.onText && to.recordError) return "cannot save the gateway rejection";
     if (!to.onText && to.formatRejected) return "gateway rejects the forward format";
-    return receipts[to.onText ? to.textItem : to.primary];
+    return "read reply and record outcome — " + receipts[to.onText ? to.textItem : to.primary];
   }
   if (action === "CheckHistory") {
     const result = to.onText ? to.textItem : to.primary;

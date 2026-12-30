@@ -36,6 +36,12 @@ const position = {
   settled: "Success returned",
 };
 
+const historyResult = {
+  aborted: "history unavailable without a measured veto",
+  baseline_veto: "incomplete comparison baseline despite a veto",
+  independent_veto: "history unavailable with an independent quality veto",
+};
+
 const review = {
   gate_pass: "checks passed",
   gate_quality_veto: "quality objection",
@@ -76,6 +82,7 @@ export function state(v) {
   const parts = [position[v.phase]];
   if (v.miss === "BudgetCompaction") parts.push("budget checkpoint missed");
   if (v.miss === "IdleRotation") parts.push("idle checkpoint missed");
+  if (historyResult[v.history]) parts.push(historyResult[v.history]);
   if (review[v.gate]) parts.push(review[v.gate]);
   if (v.authority === "revoked") parts.push("access withdrawn");
   if (changed(v.sameProposal)) parts.push("proposal replaced");
@@ -96,6 +103,7 @@ export function step(action, from, to) {
       ? "idle rotation could not check policy"
       : "budget compaction could not check policy";
   }
+  if (action === "AbortHistory") return "abort compaction recovery and skip the alert check";
   if (action === "Evaluate") return review[to.gate];
   if (action === "Revoke") return "owner access is withdrawn";
   if (action === "ChangeActive") {

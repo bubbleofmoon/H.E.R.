@@ -1,6 +1,6 @@
 ----------------------- MODULE MemoryMigrationAffinity -----------------------
 (* HER memory schema, detached embedding publication, scope fencing and
- * read-only recall publication. Sync commit: 34a298c8.
+ * read-only recall publication. Sync commit: 458fa401.
  * The strict return-time and reader properties are questions for TLC.
  * Do not turn them into guards. See SKILL.md for the bounded schedules.
  *)
@@ -9,12 +9,12 @@ EXTENDS Naturals
 VARIABLES
   phase, version, tables, legacyTag, metadata, incarnation,
   batch, cached, cursor,
-  scope, generation, rotated, score, eligible, projection,
+  scope, generation, rotated, policy, repair, score, eligible, projection,
   preview, change, clipped, plan, planChecked, lease, checked
 
 schema == <<phase, version, tables, legacyTag, metadata>>
 embedding == <<batch, cached, cursor>>
-access == <<scope, generation, rotated>>
+access == <<scope, generation, rotated, policy, repair>>
 affinity == <<score, eligible, projection>>
 source == <<change, clipped, plan>>
 checks == <<planChecked, lease, checked>>
@@ -33,6 +33,8 @@ Init ==
   /\ scope = "none"
   /\ generation = 0
   /\ rotated = FALSE
+  /\ policy = "mimic"
+  /\ repair = "clear"
   /\ score = "untried"
   /\ eligible = FALSE
   /\ projection = "unread"
@@ -47,7 +49,18 @@ Init ==
 OpenPreview == preview \in {"selected", "confirmed"}
 Finished == preview \in {"published", "invalidated_409", "denied_403", "busy_503"}
 Fencing == scope = "revoking_g1" /\ change = "unchanged"
+Restoring == repair \in {"preparing", "rollback_match", "rollback_mismatch"}
+RestoreBlocked == Restoring \/ repair = "restore_pending"
 Active == scope \in {"active_g1", "active_g2"}
+
+\* Selected, normalized policy classes. Chat allows an empty-list fallback,
+\* Mimic requires an explicit entry, and ClosedAgent admits only its owner.
+Participates == policy \in {"mimic", "chat_fallback", "chat", "closed_owner"}
+PreviewAllowed == Participates /\ policy # "closed_owner"
+ViewFailure ==
+  IF policy = "unavailable" \/ repair = "restore_pending" THEN "busy_503"
+  ELSE IF ~PreviewAllowed THEN "denied_403"
+  ELSE "none"
 
 \* One interfering event or access cycle per selection. Stop changing the
 \* row after settling the one batch so its two durable effects stay observable.
@@ -55,6 +68,8 @@ CanChange ==
   /\ OpenPreview
   /\ phase = "migrated"
   /\ incarnation = "inc1"
+  /\ policy \in {"mimic", "chat_fallback"}
+  /\ repair = "clear"
   /\ change = "unchanged"
   /\ plan = "original"
   /\ scope \in {"none", "active_g1"}
@@ -112,6 +127,7 @@ SelectBatch ==
   /\ preview = "none"
   /\ scope = "none"
   /\ batch = "idle"
+  /\ policy = "mimic"
   /\ batch' = "pending"
   /\ UNCHANGED <<schema, incarnation, cached, cursor, access, affinity, preview, source, checks>>
 
@@ -134,43 +150,160 @@ SettleBatch ==
              /\ cursor' = IF change = "row_changed" THEN 0 ELSE 1
   /\ UNCHANGED <<schema, incarnation, access, affinity, preview, source, checks>>
 
-\* --- One implicit registration and one access change ---
+\* current_policy_now under the config gate. The default is a served,
+\* explicitly granted Mimic key. Other initial samples need no batch.
+SamplePolicy ==
+  /\ phase = "migrated"
+  /\ preview = "none"
+  /\ batch = "idle"
+  /\ scope = "none"
+  /\ policy = "mimic"
+  /\ policy' \in {"chat_fallback", "mimic_unlisted", "unserved", "closed_owner", "closed_other", "unavailable"}
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, rotated, repair,
+                 affinity, preview, source, checks>>
+
 RegisterScope ==
   /\ phase = "migrated"
   /\ preview = "none"
   /\ batch = "idle"
   /\ scope = "none"
+  /\ Participates
   /\ scope' = "active_g1"
   /\ generation' = 1
-  /\ UNCHANGED <<schema, incarnation, embedding, rotated, affinity, preview, source, checks>>
+  /\ UNCHANGED <<schema, incarnation, embedding, rotated, policy, repair, affinity, preview, source, checks>>
 
+\* The old participant loses access. Fence before publishing the new list
+\* or mode. The implicit row also starts revoking at generation 2.
 FenceScope ==
   /\ CanChange
+  /\ Participates
   /\ scope' = "revoking_g1"
   /\ generation' = IF scope = "none" THEN 2 ELSE generation + 1
-  /\ UNCHANGED <<schema, incarnation, embedding, rotated, affinity, preview, source, checks>>
+  /\ UNCHANGED <<schema, incarnation, embedding, rotated, policy, repair, affinity, preview, source, checks>>
+
+\* participation_lost also retires an independent grant when the same
+\* companion mode had already lost service. No preview was admitted here.
+FenceIndependent ==
+  /\ preview = "none"
+  /\ policy = "unserved"
+  /\ scope = "none"
+  /\ scope' = "revoking_g1"
+  /\ generation' = 2
+  /\ policy' = "denied"
+  /\ change' = "scope_revoked"
+  /\ UNCHANGED <<schema, incarnation, embedding, rotated, repair, affinity, preview, clipped, plan, checks>>
 
 RemoveAccess ==
   /\ OpenPreview
   /\ Fencing
+  /\ policy' \in (IF policy = "mimic" THEN {"mimic_unlisted", "unserved", "denied"}
+                  ELSE {"unserved", "denied"})
   /\ change' = "scope_revoked"
-  /\ UNCHANGED <<schema, incarnation, embedding, access, affinity, preview, clipped, plan, checks>>
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, rotated, repair,
+                 affinity, preview, clipped, plan, checks>>
+
+\* A mode switch retires tokens before publishing. A surviving participant
+\* keeps its affinity generation, even when the new mode forbids previews.
+SwitchMode ==
+  /\ OpenPreview
+  /\ (Fencing \/ CanChange)
+  /\ policy' \in (IF Fencing THEN
+                     IF policy = "chat_fallback" THEN {"mimic_unlisted", "closed_other"} ELSE {"closed_other"}
+                  ELSE IF policy = "mimic" THEN {"chat", "closed_owner"} ELSE {"closed_owner"})
+  /\ rotated' = TRUE
+  /\ change' = "mode_changed"
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, repair,
+                 affinity, preview, clipped, plan, checks>>
+
+\* A publication that cannot be verified leaves the old scope fenced.
+UnverifiedMode ==
+  /\ OpenPreview
+  /\ Fencing
+  /\ rotated' = TRUE
+  /\ policy' = "unavailable"
+  /\ change' = "mode_changed"
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, repair,
+                 affinity, preview, clipped, plan, checks>>
+
+\* A failed inventory read retains a pending operation and its fence.
+DeferRepair ==
+  /\ OpenPreview
+  /\ change = "scope_revoked"
+  /\ ~rotated
+  /\ repair = "clear"
+  /\ repair' = "outage"
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, rotated, policy,
+                 affinity, preview, source, checks>>
+
+RetryInventory ==
+  /\ OpenPreview
+  /\ repair = "outage"
+  /\ repair' = "clear"
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, rotated, policy,
+                 affinity, preview, source, checks>>
+
+\* One frozen operation in a memory-only restore. Assume the same revoking
+\* row in each image. A full restore intent independently blocks readers.
+PrepareMemory ==
+  /\ OpenPreview
+  /\ ~lease
+  /\ repair = "outage"
+  /\ batch = "idle"
+  /\ score = "untried"
+  /\ repair' = "preparing"
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, rotated, policy,
+                 affinity, preview, source, checks>>
+
+CheckRollback ==
+  /\ OpenPreview
+  /\ repair = "preparing"
+  /\ repair' \in {"rollback_match", "rollback_mismatch"}
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, rotated, policy,
+                 affinity, preview, source, checks>>
+
+\* Validate rollback against the installed member BEFORE rotating its tag.
+\* Forward uses the destination baseline. A mismatch keeps the prior binding.
+FinishMemory ==
+  /\ OpenPreview
+  /\ Restoring
+  /\ incarnation' = "inc2"
+  /\ metadata' = "inc2"
+  /\ repair' = CASE repair = "preparing" -> "rebound"
+                 [] repair = "rollback_match" -> "verified_rollback"
+                 [] OTHER -> "identity_conflict"
+  /\ UNCHANGED <<phase, version, tables, legacyTag, embedding, scope, generation,
+                 rotated, policy, affinity, preview, source, checks>>
+
+RestorePending ==
+  /\ CanChange
+  /\ ~lease
+  /\ batch = "idle"
+  /\ score = "untried"
+  /\ repair' = "restore_pending"
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, rotated, policy,
+                 affinity, preview, source, checks>>
 
 RetireToken ==
   /\ OpenPreview
   /\ change = "scope_revoked"
   /\ ~rotated
+  /\ repair \in {"clear", "rebound", "verified_rollback"}
   /\ rotated' = TRUE
-  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, affinity, preview, source, checks>>
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, policy, repair,
+                 affinity, preview, source, checks>>
 
-\* Same SQL upsert after definite policy failure or a subsequent grant.
+\* Definite failure can roll back the fence. A mode write can fail after
+\* retiring tokens. A later grant activates only after publication.
 ActivateAgain ==
   /\ OpenPreview
   /\ scope = "revoking_g1"
   /\ (Fencing \/ rotated)
+  /\ policy # "unavailable"
   /\ scope' = "active_g2"
   /\ generation' = generation + 1
-  /\ UNCHANGED <<schema, incarnation, embedding, rotated, affinity, preview, source, checks>>
+  /\ rotated' \in (IF Fencing THEN BOOLEAN ELSE {TRUE})
+  /\ policy' = IF Fencing THEN policy ELSE "mimic"
+  /\ UNCHANGED <<schema, incarnation, embedding, repair, affinity, preview, source, checks>>
 
 \* Direct store call with expected_generation = 1, expected_version = 0.
 \* Save authorization at the instant of the attempt, not at the end of the run.
@@ -179,6 +312,8 @@ TryScore ==
   /\ phase = "migrated"
   /\ batch = "idle"
   /\ score = "untried"
+  /\ ~RestoreBlocked
+  /\ incarnation = "inc1"
   /\ eligible' = (scope = "active_g1" /\ generation = 1)
   /\ score' = IF Active /\ generation = 1 THEN "applied" ELSE "rejected"
   /\ UNCHANGED <<schema, incarnation, embedding, access, projection, preview, source, checks>>
@@ -197,7 +332,7 @@ SelectRecall ==
   /\ preview = "none"
   /\ phase \in {"previewed", "migrated"}
   /\ metadata # "none"
-  /\ preview' = "selected"
+  /\ preview' = IF ViewFailure = "none" THEN "selected" ELSE ViewFailure
   /\ UNCHANGED <<schema, incarnation, embedding, access, affinity, source, checks>>
 
 ArchiveRow ==
@@ -210,6 +345,13 @@ EditClippedTail ==
   /\ change' = "row_changed"
   /\ clipped' = TRUE
   /\ UNCHANGED <<schema, incarnation, embedding, access, affinity, preview, plan, checks>>
+
+LosePolicyRead ==
+  /\ CanChange
+  /\ preview = "selected"
+  /\ policy' = "unavailable"
+  /\ UNCHANGED <<schema, incarnation, embedding, scope, generation, rotated, repair,
+                 affinity, preview, source, checks>>
 
 ChangeSettings ==
   /\ CanChange
@@ -225,7 +367,8 @@ AdvanceWake ==
 \* The fresh view checks access before comparing the entire settings value.
 ConfirmView ==
   /\ preview = "selected"
-  /\ preview' = IF change = "scope_revoked" THEN "denied_403"
+  /\ preview' = IF ViewFailure # "none" THEN ViewFailure
+                ELSE IF change = "mode_changed" THEN "denied_403"
                 ELSE IF change = "settings_changed" THEN "invalidated_409"
                 ELSE "confirmed"
   /\ UNCHANGED <<schema, incarnation, embedding, access, affinity, source, checks>>
@@ -242,8 +385,8 @@ CheckConversation ==
   /\ preview = "confirmed"
   /\ planChecked
   /\ ~lease
-  /\ preview' = IF Fencing THEN "busy_503" ELSE IF rotated THEN "denied_403" ELSE preview
-  /\ lease' = (~Fencing /\ ~rotated)
+  /\ preview' = IF Fencing \/ RestoreBlocked THEN "busy_503" ELSE IF rotated THEN "denied_403" ELSE preview
+  /\ lease' = (~Fencing /\ ~RestoreBlocked /\ ~rotated)
   /\ UNCHANGED <<schema, incarnation, embedding, access, affinity, source, planChecked, checked>>
 
 \* classify_preview_validity: one read transaction for tag, rows and hint.
@@ -279,9 +422,19 @@ Next ==
   \/ SelectBatch
   \/ EncodeBatch
   \/ SettleBatch
+  \/ SamplePolicy
   \/ RegisterScope
   \/ FenceScope
+  \/ FenceIndependent
   \/ RemoveAccess
+  \/ SwitchMode
+  \/ UnverifiedMode
+  \/ DeferRepair
+  \/ RetryInventory
+  \/ PrepareMemory
+  \/ CheckRollback
+  \/ FinishMemory
+  \/ RestorePending
   \/ RetireToken
   \/ ActivateAgain
   \/ TryScore
@@ -289,6 +442,7 @@ Next ==
   \/ SelectRecall
   \/ ArchiveRow
   \/ EditClippedTail
+  \/ LosePolicyRead
   \/ ChangeSettings
   \/ AdvanceWake
   \/ ConfirmView
@@ -314,17 +468,26 @@ TypeOK ==
   /\ scope \in {"none", "active_g1", "revoking_g1", "active_g2"}
   /\ generation \in 0..3
   /\ rotated \in BOOLEAN
+  /\ policy \in {"mimic", "chat_fallback", "chat", "mimic_unlisted", "unserved",
+                "denied", "closed_owner", "closed_other", "unavailable"}
+  /\ repair \in {"clear", "outage", "preparing", "rollback_match", "rollback_mismatch",
+                "rebound", "verified_rollback", "identity_conflict", "restore_pending"}
   /\ score \in {"untried", "applied", "rejected"}
   /\ eligible \in BOOLEAN
   /\ projection \in {"unread", "admitted", "fenced"}
   /\ preview \in {"none", "selected", "confirmed", "published", "invalidated_409",
                  "denied_403", "busy_503"}
-  /\ change \in {"unchanged", "row_changed", "settings_changed", "scope_revoked"}
+  /\ change \in {"unchanged", "row_changed", "settings_changed", "scope_revoked", "mode_changed"}
   /\ clipped \in BOOLEAN
   /\ plan \in {"original", "new_generation", "held"}
   /\ planChecked \in BOOLEAN
   /\ lease \in BOOLEAN
   /\ checked \in BOOLEAN
+
+VerifiedRepair ==
+  /\ (rotated => repair \in {"clear", "rebound", "verified_rollback"})
+  /\ (lease => ~RestoreBlocked)
+  /\ (repair \in {"rebound", "verified_rollback", "identity_conflict"} => incarnation = "inc2")
 
 WholeUpgrade ==
   /\ (phase = "migrating" => incarnation = "inc1")

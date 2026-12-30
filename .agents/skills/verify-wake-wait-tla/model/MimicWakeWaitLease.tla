@@ -1,25 +1,29 @@
 -------------------------- MODULE MimicWakeWaitLease --------------------------
-(* One conversation. Cut points are the inbound read, dispatch, snapshot
- * replacement, wait handler and saved rollback in her/src. See SKILL.md
- * for the Rust branches. Sync commit: 34a298c8.
- *)
+(* One conversation at 458fa401. See SKILL.md for the bounds and gate order. *)
 EXTENDS Naturals
 
 VARIABLES
-  phase, revision, grant, epoch, mode, handover,
-  proof, peerWon, manual, bootstrapSent, reason, sameDeadline,
+  phase, revision, grant, paused, epoch, mode, handover, resetEpoch, resetCount,
+  proof, peerWon, sample, manual, bootstrapSent, reason, sameDeadline,
   counted, reachOutPending, pendingWakeRollback, cached,
   requestRevision, receipts,
   booked, waitLen, waits, running, owners, witness, observed
 
-Policy == <<revision, grant>>
-Session == <<epoch, mode, handover>>
-Read == <<proof, peerWon>>
+Policy == <<revision, grant, paused>>
+Session == <<epoch, mode, handover, resetEpoch, resetCount>>
+Read == <<proof, peerWon, sample>>
 Job == <<manual, bootstrapSent, reason, sameDeadline>>
 Books == <<counted, reachOutPending, pendingWakeRollback, cached>>
 Packet == <<requestRevision, receipts>>
 Leases == <<booked, waitLen, waits, running, owners, witness, observed>>
 vars == <<phase, Policy, Session, Read, Job, Books, Packet, Leases>>
+
+\* Ghost values distinguish writes that truncate the marker. Rust compares
+\* the marker bytes and config stamp, not a sampled conversation token.
+Stamp == [rev |-> revision, token |-> epoch, pause |-> paused,
+          count |-> resetCount, deadline |-> sameDeadline]
+InitialStamp == [rev |-> "p1", token |-> "e1", pause |-> FALSE,
+                 count |-> 0, deadline |-> TRUE]
 
 BookedCount ==
   (IF "agent_e1" \in booked THEN 1 ELSE 0) +
@@ -28,17 +32,22 @@ BookedCount ==
 \* Independent entry points avoid crossing two concurrent Hub::tick calls.
 \* The saved rollback is an existing record, never fabricated by a failed write.
 Init ==
-  /\ phase \in {"inbound", "manual", "timer", "request", "waiting", "repair"}
+  /\ phase \in {"inbound", "manual", "timer", "reminder", "request", "waiting", "repair"}
   /\ revision = "p1"
   /\ grant = "granted"
+  /\ paused = FALSE
   /\ epoch = "e1"
+  /\ resetEpoch = 0
+  /\ resetCount = 0
   /\ mode = "mimic"
   /\ handover = (phase = "waiting")
   /\ proof = "none"
   /\ peerWon = FALSE
+  /\ sample = InitialStamp
   /\ manual = "empty"
   /\ bootstrapSent \in (IF phase = "manual" THEN BOOLEAN ELSE {phase # "inbound"})
   /\ reason \in (CASE phase = "timer" -> {"timeout", "proactiveCheck"}
+                   [] phase = "reminder" -> {"reminder"}
                    [] phase = "repair" -> {"atMention"}
                    [] OTHER -> {"none"})
   /\ sameDeadline = TRUE
@@ -56,105 +65,118 @@ Init ==
   /\ witness = 0
   /\ observed = 0
 
-\* --- Writers between the sampled reads and their use ---
-\* Both policy writes take the social gate. Access publication precedes
-\* revoke_key_with. The other edit reduces the inline limit from two to one.
+\* --- One settings edit or pause, one generation change ---
+\* A verified reader retains the social gate until the protected action.
 Window ==
-  \/ phase = "inbound" /\ proof = "reading_p1"
-  \/ phase \in {"voice", "patch", "patched", "first", "ready", "request", "offer"}
-  \/ phase = "queued" /\ mode = "mimic"
-  \/ phase = "waiting" /\ (waitLen < 2 \/ running # {})
+  /\ proof # "verified"
+  /\ \/ phase = "inbound" /\ proof = "reading"
+     \/ phase \in {"voice", "patch", "patched", "first", "ready", "request", "reminder", "queued"}
+     \/ phase = "waiting" /\ (waitLen < 2 \/ running # {})
 
 EditPolicy ==
   /\ Window
-  /\ revision = "p1"
+  /\ revision = "p1" /\ ~paused
   /\ revision' = "p2"
-  /\ grant' \in {"granted", "withdrawn"}
-  /\ UNCHANGED <<phase, Session, Read, Job, Books, Packet, Leases>>
+  /\ grant' \in {"granted", "withdrawn", "uncovered", "disabled"}
+  /\ UNCHANGED <<phase, paused, Session, Read, Job, Books, Packet, Leases>>
 
-\* rotate_if_epoch replaces only the token. A successful mode switch
-\* also rotates it. Neither operation deletes the process wait map.
+Pause ==
+  /\ Window
+  /\ revision = "p1" /\ ~paused
+  /\ paused' = TRUE
+  /\ UNCHANGED <<phase, revision, grant, Session, Read, Job, Books, Packet, Leases>>
+
 Rotate ==
   /\ Window
-  /\ epoch = "e1"
+  /\ epoch = "e1" /\ resetCount = 0
   /\ grant = "granted"
   /\ epoch' = "e2"
   /\ mode' \in {"mimic", "chatonly"}
-  /\ UNCHANGED <<phase, Policy, handover, Read, Job, Books, Packet, Leases>>
+  /\ UNCHANGED <<phase, Policy, handover, resetEpoch, resetCount, Read, Job, Books, Packet, Leases>>
 
-\* A fresh projection replaces the old one on reset. Revocation clears
-\* bootstrap and handover but leaves the queue and any wait marker on disk.
+\* A per-key reset records its ledger row before publishing the projection.
+\* Include a failed publication with the old token and a new count.
+VoiceWindow == phase \in {"inbound", "voice", "patch", "patched", "first"}
+
 ResetSession ==
-  /\ Window
-  /\ epoch = "e1"
-  /\ phase \in {"inbound", "voice", "patch", "patched", "first", "waiting"}
-  /\ epoch' = "e2"
+  /\ Window /\ (VoiceWindow \/ phase = "waiting")
+  /\ epoch = "e1" /\ resetCount = 0 /\ grant = "granted"
+  /\ resetCount' = 1
+  /\ epoch' \in (IF VoiceWindow THEN {"e1", "e2"} ELSE {"e2"})
   /\ handover' = FALSE
   /\ bootstrapSent' = FALSE
   /\ witness' = 0
-  /\ UNCHANGED <<phase, Policy, mode, Read, manual, reason, sameDeadline,
+  /\ UNCHANGED <<phase, Policy, mode, resetEpoch, Read, manual, reason, sameDeadline,
                   Books, Packet, booked, waitLen, waits, running, owners, observed>>
+
+\* A new reset root replaces the old projection. e2 includes absence of
+\* the original conversation here. No wait or new token is minted on this path.
+GlobalReset ==
+  /\ Window /\ VoiceWindow
+  /\ epoch = "e1" /\ resetCount = 0 /\ grant = "granted" /\ ~paused
+  /\ resetEpoch' = 1
+  /\ epoch' = "e2"
+  /\ UNCHANGED <<phase, Policy, mode, handover, resetCount, Read, Job, Books, Packet, Leases>>
 
 RevokeSession ==
   /\ Window
-  /\ grant = "withdrawn"
-  /\ epoch = "e1"
+  /\ grant \in {"withdrawn", "uncovered"}
+  /\ epoch = "e1" /\ resetCount = 0
   /\ epoch' = "e2"
   /\ handover' = FALSE
   /\ bootstrapSent' = FALSE
-  /\ UNCHANGED <<phase, Policy, mode, Read, manual, reason, sameDeadline,
+  /\ UNCHANGED <<phase, Policy, mode, resetEpoch, resetCount, Read, manual, reason, sameDeadline,
                   Books, Packet, Leases>>
 
-\* --- PolicyRead protects inbound_credentials, not the snapshot route ---
+\* --- PolicyRead in inbound_credentials and acquire_wake_policy ---
 BeginRead ==
-  /\ phase = "inbound"
+  /\ phase \in {"inbound", "first", "queued", "reminder", "ready", "request"}
   /\ proof = "none"
-  /\ proof' = "reading_p1"
+  /\ proof' = "reading"
+  /\ sample' = Stamp
   /\ UNCHANGED <<phase, Policy, Session, peerWon, Job, Books, Packet, Leases>>
 
-\* A second PolicyRead::begin shares the bytes. Its try_finish truncates
-\* them. Every modeled writer also truncates them via acquire_after.
 PeerFinishes ==
-  /\ phase = "inbound"
-  /\ proof = "reading_p1"
-  /\ ~peerWon
-  /\ revision = "p1" /\ epoch = "e1"
+  /\ proof = "reading"
+  /\ ~peerWon /\ sample = Stamp
   /\ peerWon' = TRUE
-  /\ UNCHANGED <<phase, Policy, Session, proof, Job, Books, Packet, Leases>>
+  /\ UNCHANGED <<phase, Policy, Session, proof, sample, Job, Books, Packet, Leases>>
 
 MarkerMatches ==
   /\ ~peerWon
-  /\ revision = "p1"
-  /\ epoch = "e1"
+  /\ sample = Stamp
 
 VerifyRead ==
-  /\ phase = "inbound"
-  /\ proof = "reading_p1"
+  /\ proof = "reading"
   /\ MarkerMatches
-  /\ proof' = "verified_p1"
-  /\ UNCHANGED <<phase, Policy, Session, peerWon, Job, Books, Packet, Leases>>
+  /\ proof' = "verified"
+  /\ UNCHANGED <<phase, Policy, Session, peerWon, sample, Job, Books, Packet, Leases>>
+
+EndRead ==
+  /\ proof' = "none"
+  /\ peerWon' = FALSE
+  /\ sample' = InitialStamp
 
 RetryRead ==
-  /\ phase = "inbound"
-  /\ proof = "reading_p1"
-  /\ ~MarkerMatches
-  /\ phase' = "retry"
-  /\ proof' = "none"
-  /\ UNCHANGED <<Policy, Session, peerWon, Job, Books, Packet, Leases>>
+  /\ proof = "reading" /\ ~MarkerMatches
+  /\ phase' = IF phase = "reminder" THEN "dueHeld" ELSE "retry"
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, Job, Books, Packet, Leases>>
 
-\* Successful record_mimic_incoming_admitted retains the gate through
-\* publication. Follow one uncached voice item bound to the original token.
+\* --- Stamped, idle voice input. Admission and the submitted token are
+\* fixed at Mimic, root 0, count 0 and e1. The tick may outlive its cfg.
 RecordVoice ==
-  /\ phase = "inbound"
-  /\ proof = "verified_p1"
+  /\ phase = "inbound" /\ proof = "verified"
   /\ phase' = "voice"
-  /\ proof' = "none"
-  /\ UNCHANGED <<Policy, Session, peerWon, Job, Books, Packet, Leases>>
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, Job, Books, Packet, Leases>>
 
 RecheckVoice ==
   /\ phase = "voice"
-  /\ phase' = IF epoch = "e1" /\ mode = "mimic" /\ grant = "granted"
-              THEN "patch" ELSE "skipped"
+  /\ phase' = IF grant \in {"withdrawn", "uncovered"} /\ epoch = "e1" THEN "retry"
+              ELSE IF mode # "mimic" \/ resetEpoch # 0 \/ resetCount # 0 THEN "skipped"
+              ELSE IF epoch # "e1" \/ grant # "granted" \/ paused THEN "skipped"
+              ELSE "patch"
   /\ UNCHANGED <<Policy, Session, Read, Job, Books, Packet, Leases>>
 
 PatchVoice ==
@@ -162,21 +184,27 @@ PatchVoice ==
   /\ phase' = IF epoch = "e1" THEN "patched" ELSE "skipped"
   /\ UNCHANGED <<Policy, Session, Read, Job, Books, Packet, Leases>>
 
-CheckFirst ==
+RecheckToken ==
   /\ phase = "patched"
-  /\ phase' = IF mode = "mimic" /\ ~bootstrapSent THEN "first" ELSE "skipped"
+  /\ phase' = IF epoch = "e1" THEN "first" ELSE "skipped"
   /\ UNCHANGED <<Policy, Session, Read, Job, Books, Packet, Leases>>
 
-\* claim_first_wake checks pending(doc) again, without an expected token.
+\* The tick's positive precheck cannot replace the final locked checks.
+\* One possible switch means Mimic also matches both original mode stamps.
+InboundCurrent ==
+  /\ mode = "mimic" /\ grant = "granted"
+  /\ epoch = "e1" /\ ~paused
+  /\ resetEpoch = 0 /\ resetCount = 0
+
 ClaimFirst ==
-  /\ phase = "first"
-  /\ ~bootstrapSent
-  /\ bootstrapSent' = TRUE
-  /\ phase' = "firstClaimed"
-  /\ UNCHANGED <<Policy, Session, Read, manual, reason, sameDeadline,
-                  Books, Packet, Leases>>
+  /\ phase = "first" /\ proof = "verified"
+  /\ phase' = IF InboundCurrent /\ ~bootstrapSent THEN "firstClaimed" ELSE "skipped"
+  /\ bootstrapSent' = (bootstrapSent \/ InboundCurrent)
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, manual, reason, sameDeadline, Books, Packet, Leases>>
 
 \* --- Manual queue and the scheduler ---
+\* Start at a successful, authorized queue_admin_wake write under the gate.
 QueueManual ==
   /\ phase = "manual"
   /\ manual' = "queued_e1"
@@ -185,22 +213,32 @@ QueueManual ==
   /\ phase' = "queued"
   /\ UNCHANGED <<Policy, Session, Read, sameDeadline, Books, Packet, Leases>>
 
-\* A stale tick leaves the head in place. A stale token discards it.
+\* A changed mode leaves the head in place. Other refusals consume it.
 TakeManual ==
-  /\ phase = "queued"
-  /\ mode = "mimic"
-  /\ manual' = IF epoch = "e1" THEN "settled" ELSE "discarded"
-  /\ phase' = IF epoch = "e1" THEN "taken" ELSE "skipped"
-  /\ UNCHANGED <<Policy, Session, Read, bootstrapSent, reason, sameDeadline,
-                  Books, Packet, Leases>>
+  /\ phase = "queued" /\ proof = "verified"
+  /\ manual' = IF mode # "mimic" THEN manual
+               ELSE IF epoch # "e1" THEN "discarded"
+               ELSE IF grant # "granted" \/ paused THEN "blocked" ELSE "settled"
+  /\ phase' = IF manual' = "settled" THEN "taken" ELSE "skipped"
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, bootstrapSent, reason, sameDeadline, Books, Packet, Leases>>
+
+\* Idle driver, one due one-shot. The schedule write has no token check.
+\* Even a consumed reminder must pass a separate dispatch claim.
+SyncSchedule ==
+  /\ phase = "reminder" /\ proof = "verified"
+  /\ phase' = IF mode = "mimic" /\ grant = "granted" /\ ~paused THEN "scheduled" ELSE "dueHeld"
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, Job, Books, Packet, Leases>>
 
 \* Free driver, no throttling. The tick sampled admission before the race.
 FireDue ==
-  /\ phase \in {"timer", "taken"}
+  /\ phase \in {"timer", "taken", "scheduled"}
   /\ phase' = "ready"
   /\ UNCHANGED <<Policy, Session, Read, Job, Books, Packet, Leases>>
 
 EditSleep ==
+  /\ Window
   /\ phase = "ready"
   /\ reason = "timeout"
   /\ sameDeadline
@@ -208,32 +246,33 @@ EditSleep ==
   /\ UNCHANGED <<phase, Policy, Session, Read, manual, bootstrapSent, reason,
                   Books, Packet, Leases>>
 
-\* RuntimeWakeStore::update_for_claim reloads policy inside update_document.
-\* No comparison with the inbound marker is made here.
+\* RuntimeWakeStore::update_for_claim uses acquire_wake_policy and the
+\* same gate for update_wake_locked. Assume a nonempty expected token.
 CanClaim ==
-  /\ grant = "granted"
+  /\ grant = "granted" /\ ~paused
   /\ mode = "mimic"
   /\ epoch = "e1"
   /\ reason # "timeout" \/ sameDeadline
 
 ClaimWake ==
-  /\ phase = "ready"
+  /\ phase = "ready" /\ proof = "verified"
   /\ CanClaim
   /\ phase' = "preparing"
   /\ proof' = "claimed"
   /\ counted' = TRUE
   /\ reachOutPending' = (reason = "proactiveCheck")
-  /\ UNCHANGED <<Policy, Session, peerWon, Job, pendingWakeRollback, cached,
+  /\ UNCHANGED <<Policy, Session, peerWon, sample, Job, pendingWakeRollback, cached,
                   Packet, Leases>>
 
 RefuseWake ==
-  /\ phase = "ready"
+  /\ phase = "ready" /\ proof = "verified"
   /\ ~CanClaim
-  /\ phase' = IF grant = "withdrawn" THEN "refused"
-              ELSE IF mode # "mimic" THEN "suspended"
+  /\ phase' = IF grant \in {"withdrawn", "uncovered"} THEN "refused"
+              ELSE IF mode # "mimic" \/ paused \/ grant = "disabled" THEN "suspended"
               ELSE IF epoch # "e1" THEN "invalidated"
               ELSE "rescheduled"
-  /\ UNCHANGED <<Policy, Session, Read, Job, Books, Packet, Leases>>
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, Job, Books, Packet, Leases>>
 
 Launch ==
   /\ phase = "preparing"
@@ -262,48 +301,45 @@ Rollback ==
   /\ cached' = FALSE
   /\ UNCHANGED <<Policy, Session, Read, Job, reachOutPending, Packet, Leases>>
 
-\* --- Live snapshot retry, with one previous receipt ---
-ReadOffer ==
-  /\ phase = "request"
-  /\ requestRevision' = revision
-  /\ phase' = "offer"
-  /\ UNCHANGED <<Policy, Session, Read, Job, Books, receipts, Leases>>
-
-\* p1 always admitted this key. With only one edit, a p2 request sees
-\* exactly the p2 grant. The handler checks the caller's copy of config.
+\* --- Normal snapshot replacement with one physical grant for e1 ---
+\* No front-end settings survive into this decision. Assume a matching
+\* open turn, both messages fit, and the packet is non-null.
 OfferAllowed ==
-  /\ mode = "mimic"
-  /\ epoch = "e1"
-  /\ requestRevision = "p1" \/ grant = "granted"
+  /\ mode = "mimic" /\ ~paused
+  /\ grant = "granted" /\ epoch = "e1"
 
 GrantOffer ==
-  /\ phase = "offer"
+  /\ phase = "request" /\ proof = "verified"
   /\ OfferAllowed
   /\ phase' = "offered"
-  /\ receipts' = IF requestRevision = "p1" THEN {1, 2} ELSE {1}
-  /\ UNCHANGED <<Policy, Session, Read, Job, Books, requestRevision, Leases>>
+  /\ requestRevision' = sample.rev
+  /\ receipts' = IF sample.rev = "p1" THEN {1, 2} ELSE {1}
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, Job, Books, Leases>>
 
 DenyOffer ==
-  /\ phase = "offer"
+  /\ phase = "request" /\ proof = "verified"
   /\ ~OfferAllowed
   /\ phase' = "denied"
   /\ receipts' = receipts
-  /\ UNCHANGED <<Policy, Session, Read, Job, Books, requestRevision, Leases>>
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, Job, Books, requestRevision, Leases>>
 
-\* Expiry is checked after clear_snapshot_grant and packet assembly.
+\* console_agent.rs:53 clears before assembly and the expiry test at 59.
 ExpireOffer ==
-  /\ phase = "offer"
+  /\ phase = "request" /\ proof = "verified"
   /\ OfferAllowed
   /\ phase' = "expired"
   /\ receipts' = {}
-  /\ UNCHANGED <<Policy, Session, Read, Job, Books, requestRevision, Leases>>
+  /\ EndRead
+  /\ UNCHANGED <<Policy, Session, Job, Books, requestRevision, Leases>>
 
 \* --- WaitLease generations, distinct from token epochs ---
 Agent == IF epoch = "e1" THEN "agent_e1" ELSE "agent_e2"
 Holder == IF owners = {} THEN "none" ELSE waits[CHOOSE i \in owners : TRUE]
 Authorized(i) ==
   \/ waits[i] = "console"
-  \/ waits[i] = Agent /\ mode = "mimic" /\ grant = "granted"
+  \/ waits[i] = Agent /\ mode = "mimic" /\ grant = "granted" /\ ~paused
 
 \* Bounded generations index the handler sequence. Map insertion replaces
 \* the owner even if the previous handler has not returned.
@@ -326,6 +362,7 @@ ReserveAgent ==
   /\ Agent \notin booked
   /\ mode = "mimic"
   /\ grant = "granted"
+  /\ ~paused
   /\ booked' = booked \cup {Agent}
   /\ UNCHANGED <<phase, Policy, Session, Read, Job, Books, Packet,
                   waitLen, waits, running, owners, witness, observed>>
@@ -381,19 +418,20 @@ RefuseWait ==
   /\ \E i \in owners : ~Authorized(i) /\ Release(i)
 
 Terminal ==
-  {"retry", "skipped", "firstClaimed", "refused", "suspended", "invalidated",
+  {"dueHeld", "retry", "skipped", "firstClaimed", "refused", "suspended", "invalidated",
    "rescheduled", "launched", "rolledBack", "offered", "denied", "expired", "observed"}
 
 Done ==
   /\ \/ phase \in Terminal
-     \/ phase = "queued" /\ mode # "mimic"
      \/ phase = "waiting" /\ waitLen = 2 /\ running = {}
   /\ UNCHANGED vars
 
 Next ==
   \/ EditPolicy
+  \/ Pause
   \/ Rotate
   \/ ResetSession
+  \/ GlobalReset
   \/ RevokeSession
   \/ BeginRead
   \/ PeerFinishes
@@ -402,7 +440,7 @@ Next ==
   \/ RecordVoice
   \/ RecheckVoice
   \/ PatchVoice
-  \/ CheckFirst
+  \/ RecheckToken
   \/ ClaimFirst
   \/ QueueManual
   \/ TakeManual
@@ -414,7 +452,7 @@ Next ==
   \/ FailPreparation
   \/ DeferRollback
   \/ Rollback
-  \/ ReadOffer
+  \/ SyncSchedule
   \/ GrantOffer
   \/ DenyOffer
   \/ ExpireOffer
@@ -432,25 +470,30 @@ Spec == Init /\ [][Next]_vars
 \* --- Safety invariants ---
 TypeOK ==
   /\ phase \in (Terminal \cup {"inbound", "voice", "patch", "patched", "first",
-       "manual", "queued", "taken", "timer", "ready", "preparing", "failed",
-       "deferred", "repair", "request", "offer", "waiting"})
+       "manual", "queued", "taken", "timer", "scheduled", "ready", "preparing", "failed",
+       "deferred", "repair", "request", "reminder", "waiting"})
   /\ revision \in {"p1", "p2"}
-  /\ grant \in {"granted", "withdrawn"}
+  /\ grant \in {"granted", "withdrawn", "uncovered", "disabled"}
+  /\ paused \in BOOLEAN
+  /\ resetEpoch \in 0..1
+  /\ resetCount \in 0..1
   /\ epoch \in {"e1", "e2"}
   /\ mode \in {"mimic", "chatonly"}
   /\ handover \in BOOLEAN
-  /\ proof \in {"none", "reading_p1", "verified_p1", "claimed"}
+  /\ proof \in {"none", "reading", "verified", "claimed"}
   /\ peerWon \in BOOLEAN
-  /\ manual \in {"empty", "queued_e1", "settled", "discarded"}
+  /\ sample \in [rev : {"p1", "p2"}, token : {"e1", "e2"}, pause : BOOLEAN,
+                 count : 0..1, deadline : BOOLEAN]
+  /\ manual \in {"empty", "queued_e1", "settled", "discarded", "blocked"}
   /\ bootstrapSent \in BOOLEAN
-  /\ reason \in {"none", "bootstrap", "admin", "timeout", "proactiveCheck", "atMention"}
+  /\ reason \in {"none", "bootstrap", "admin", "timeout", "proactiveCheck", "reminder", "atMention"}
   /\ sameDeadline \in BOOLEAN
   /\ counted \in BOOLEAN
   /\ reachOutPending \in BOOLEAN
   /\ pendingWakeRollback \in BOOLEAN
   /\ cached \in BOOLEAN
   /\ requestRevision \in {"none", "p1", "p2"}
-  /\ receipts \subseteq {1, 2}
+  /\ receipts \in {{}, {1}, {1, 2}}
   /\ booked \subseteq {"agent_e1", "agent_e2"}
   /\ waitLen \in 0..2
   /\ waitLen + BookedCount \in 0..2
@@ -462,17 +505,21 @@ TypeOK ==
   /\ observed \in (running \cup {0})
 
 PolicyProofCurrent ==
-  proof = "verified_p1" =>
+  proof = "verified" =>
     /\ ~peerWon
-    /\ revision = "p1"
-    /\ epoch = "e1"
+    /\ sample = Stamp
+    /\ (phase = "inbound" => revision = "p1" /\ epoch = "e1")
 
 WakeAuthorityCurrent ==
   /\ ((proof = "claimed" \/ phase = "offered") =>
        /\ grant = "granted"
        /\ mode = "mimic"
+       /\ ~paused
        /\ epoch = "e1")
-  /\ (phase = "offered" => requestRevision = revision)
+  /\ (phase = "scheduled" => mode = "mimic" /\ grant = "granted" /\ ~paused)
+  /\ (phase = "offered" =>
+       /\ requestRevision = revision
+       /\ (revision = "p2" => receipts \subseteq {1}))
   /\ (proof = "claimed" /\ reason = "timeout" => sameDeadline)
 
 DenialPreservesReceipts ==
@@ -490,7 +537,7 @@ SingleCurrentWait ==
   /\ (observed # 0 =>
        /\ observed \in owners
        /\ waits[observed] = "console" \/
-            (waits[observed] = Agent /\ grant = "granted" /\ mode = "mimic"))
+            (waits[observed] = Agent /\ grant = "granted" /\ mode = "mimic" /\ ~paused))
 
 FreshBootstrap ==
   /\ (epoch = "e2" => ~VisibleHandover)
@@ -498,8 +545,13 @@ FreshBootstrap ==
        /\ epoch = "e1"
        /\ mode = "mimic"
        /\ grant = "granted"
+       /\ ~paused
+       /\ resetEpoch = 0
+       /\ resetCount = 0
        /\ bootstrapSent)
-  /\ (phase = "taken" => epoch = "e1" /\ manual = "settled")
+  /\ (phase = "taken" =>
+       /\ epoch = "e1" /\ manual = "settled"
+       /\ grant = "granted" /\ ~paused /\ mode = "mimic")
   /\ (manual = "discarded" => epoch = "e2")
 
 LaunchSettlementClean ==

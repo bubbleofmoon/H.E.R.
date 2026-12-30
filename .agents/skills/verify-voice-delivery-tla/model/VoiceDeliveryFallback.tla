@@ -1,8 +1,7 @@
 ----------------------- MODULE VoiceDeliveryFallback -----------------------
-(* One group reply at 34a298c8. The transcription listener is independent
- * of say_voice. The two forward callers share Recorded, not their guards.
- * Keep attempt writes separate from OneBot calls: neither send_chain nor
- * a successful append excludes a concurrent mute or permission change.
+(* One group reply at 458fa401. Each durable attempt precedes transport
+ * authority. The final check and transmit share that gate. Mute publication,
+ * ordinary tool settings and the media deadline have independent ordering.
  *)
 EXTENDS Naturals
 
@@ -42,7 +41,7 @@ Init ==
   /\ phase = "admit"
   /\ sidecar = "listening"
   /\ synth = "none"
-  /\ authority \in (IF Voice THEN {"allowed", "withdrawn", "suspended", "secret_refused"}
+  /\ authority \in (IF Voice THEN {"allowed", "withdrawn", "suspended", "uncovered", "secret_refused"}
                      ELSE {"allowed", "secret_refused"})
   /\ voiceTool = TRUE
   /\ mute = "unmuted"
@@ -67,11 +66,13 @@ ObserveListener ==
   /\ UNCHANGED <<route, room, policy, items, reply, outputs, phase, synth,
                  textRoom, charged, onText, refusal>>
 
-\* One effective mute and one loss of permission, with no lift or regrant.
-\* Changes after dispatch can be deferred to the next decision.
+\* Phase encodes exclusive ownership. "wire" observes the first request
+\* write, before releasing the gate. Later changes cannot revise this sample.
+TransportHeld == phase \in {"dispatchCheck", "dispatch", "wire"}
 CanChange ==
-  phase \in {"voiceGuard", "begin", "check", "log", "dispatchCheck",
-             "dispatch", "decide", "textAdmission"}
+  phase \in {"voiceGuard", "begin", "check", "log", "acquire",
+             "dispatchCheck", "dispatch", "pending", "writeUnknown",
+             "connectFailed", "history", "decide", "textAdmission"}
 
 RecordMute ==
   /\ (phase = "admit" \/ CanChange)
@@ -82,14 +83,22 @@ RecordMute ==
 
 LosePermission ==
   /\ CanChange
+  /\ ~TransportHeld
   /\ authority = "allowed"
-  /\ authority' \in (IF Chat THEN {"withdrawn"} ELSE {"withdrawn", "suspended"})
+  /\ authority' \in (IF Chat THEN {"withdrawn"} ELSE {"withdrawn", "suspended", "uncovered"})
+  /\ UNCHANGED <<inputs, voiceTool, mute, items, reply, outputs, phase,
+                 synth, textRoom, charged, onText, refusal>>
+
+\* A media deadline can expire even with all policy files held stable.
+ExpireMedia ==
+  /\ route = "media" /\ CanChange
+  /\ authority = "allowed"
+  /\ authority' = "media_stopped"
   /\ UNCHANGED <<inputs, voiceTool, mute, items, reply, outputs, phase,
                  synth, textRoom, charged, onText, refusal>>
 
 DisableVoice ==
-  /\ Voice
-  /\ phase \in {"voiceGuard", "begin", "log", "dispatch"}
+  /\ Voice /\ CanChange
   /\ voiceTool
   /\ voiceTool' = FALSE
   /\ UNCHANGED <<inputs, authority, mute, items, reply, outputs, phase,
@@ -98,7 +107,7 @@ DisableVoice ==
 \* The Chat caller checks the group at Recorded::begin. Mimic also checks
 \* before the initial content audit. A failed voice budget never calls TTS.
 AdmissionError ==
-  IF authority \in {"withdrawn", "suspended"} THEN "policy"
+  IF authority \in {"withdrawn", "suspended", "uncovered"} THEN "policy"
   ELSE IF ~Chat /\ mute # "unmuted" THEN "mute"
   ELSE IF authority = "secret_refused" THEN "secret"
   ELSE IF ~room THEN "quota"
@@ -121,20 +130,21 @@ Synthesize ==
   /\ UNCHANGED <<inputs, policy, items, reply, outputs, textRoom, charged,
                  onText, refusal>>
 
-\* send_processed maps 409 to Plain and 403 to Refused. say_voice routes
-\* Plain to tts_fallback_to_text even when the original reason was policy.
+\* Both reserved2_voice_guard failures are Cancelled, including a 409
+\* withdrawal or a 403 service denial. Fallback reuses the same guard.
+VoiceError ==
+  IF authority # "allowed" \/ ~voiceTool THEN "policy"
+  ELSE IF mute # "unmuted" THEN "mute" ELSE "none"
+
 VoiceGuard ==
   /\ phase = "voiceGuard"
-  /\ refusal' = IF authority # "allowed" \/ ~voiceTool THEN "policy"
-                ELSE IF mute # "unmuted" THEN "mute" ELSE "none"
-  /\ phase' = CASE refusal' = "policy" -> "decide"
-                 [] refusal' = "mute" -> "finish"
-                 [] OTHER -> "begin"
+  /\ refusal' = VoiceError
+  /\ phase' = IF VoiceError = "none" THEN "begin" ELSE "finish"
   /\ UNCHANGED <<inputs, policy, items, reply, outputs, synth, textRoom,
                  charged, onText>>
 
-\* Recorded::begin checks active before writing intent. Only voice has
-\* its last caller guard before begin. Other callers guard after intent.
+\* Recorded::begin checks active before writing intent. Voice has already
+\* checked under the chain. Every path checks again after the attempt.
 BeginItem ==
   /\ phase = "begin"
   /\ IF mute # "unmuted"
@@ -176,20 +186,46 @@ SupersedeItem ==
 WriteAttempt ==
   /\ phase = "log"
   /\ SetItem("attempted")
-  /\ phase' = IF Chat THEN "dispatchCheck" ELSE "dispatch"
+  /\ phase' = "acquire"
   /\ UNCHANGED <<inputs, policy, reply, outputs, synth, textRoom,
                  charged, onText, refusal>>
 
-\* chat::send_recorded_inline calls the reply guard again after syncing.
-\* send_chat_text_probe checks authority and media Stop, not group_mute.
+\* guarded_submission returns an outer error on lock failure. A busy
+\* gate is an infrastructure error, distinct from a policy refusal.
+AcquireAuthority ==
+  /\ phase = "acquire"
+  /\ phase' \in {"dispatchCheck", "cancel"}
+  /\ UNCHANGED <<inputs, policy, items, reply, outputs, synth, textRoom,
+                 charged, onText, refusal>>
+
+\* Chat's final probe checks authority and media Stop. Its separate
+\* group_mute::active read was BEFORE the durable attempt.
+DispatchError ==
+  IF Voice /\ ~onText THEN VoiceError
+  ELSE IF authority # "allowed" THEN "policy"
+  ELSE IF ~Chat /\ mute # "unmuted" THEN "mute"
+  ELSE "none"
+
 CheckDispatch ==
   /\ phase = "dispatchCheck"
-  /\ IF authority # "allowed"
-        THEN StopItem("policy", "cancelled")
-        ELSE /\ phase' = "dispatch"
-             /\ UNCHANGED <<inputs, policy, items, reply, outputs, synth,
-                            textRoom, charged, onText, refusal>>
+  /\ refusal' = DispatchError
+  /\ phase' = IF DispatchError = "none" THEN "dispatch" ELSE "cancel"
+  /\ UNCHANGED <<inputs, policy, items, reply, outputs, synth, textRoom,
+                 charged, onText>>
 
+\* An outer error releases authority before the cancellation append.
+RecordCancellation ==
+  /\ phase = "cancel"
+  /\ StopItem(refusal, "cancelled")
+
+\* A failure before the first write has no pending response or format bit.
+ConnectFailed ==
+  /\ phase = "dispatch"
+  /\ phase' = "connectFailed"
+  /\ UNCHANGED <<inputs, policy, items, reply, outputs, synth, textRoom,
+                 charged, onText, refusal>>
+
+\* transmit_payload / transmit_record starts writing with authority held.
 Dispatch ==
   /\ phase = "dispatch"
   /\ phase' = "wire"
@@ -197,18 +233,31 @@ Dispatch ==
   /\ UNCHANGED <<inputs, policy, items, reply, alert, synth, textRoom,
                  charged, onText, refusal>>
 
-\* Classify one request. A missing forward outcome append is material to
-\* fallback even though the caller knows that QQ refused the request.
-SettleReply ==
+\* Returning from transmit drops the gate. An attempted write can already
+\* be uncertain. Only a complete request yields a PendingResponse to read.
+ReleaseAuthority ==
   /\ phase = "wire"
-  /\ \E result \in {"confirmed", "not_committed_tech", "not_committed_policy",
-                    "not_committed_mute", "unknown"} :
+  /\ phase' \in {"pending", "writeUnknown"}
+  /\ UNCHANGED <<inputs, policy, items, reply, outputs, synth, textRoom,
+                 charged, onText, refusal>>
+
+Outcomes ==
+  CASE phase = "connectFailed" -> {"not_committed_tech"}
+    [] phase = "writeUnknown" -> {"unknown"}
+    [] OTHER -> {"confirmed", "not_committed_tech", "not_committed_policy",
+                 "not_committed_mute", "unknown"}
+
+\* Read a pending reply or use the returned transmit error, then append
+\* the outcome. An unknown must reach a separate history decision.
+SettleReply ==
+  /\ phase \in {"pending", "connectFailed", "writeUnknown"}
+  /\ \E result \in Outcomes :
        /\ SetItem(result)
        /\ phase' = IF result = "unknown" THEN "history" ELSE "decide"
        /\ mute' = IF result = "not_committed_mute" /\ mute = "unmuted"
                   THEN "personal_muted" ELSE mute
        /\ IF ~Voice /\ ~onText /\ result = "not_committed_tech"
-             THEN /\ formatRejected' \in BOOLEAN
+             THEN /\ formatRejected' \in (IF phase = "pending" THEN BOOLEAN ELSE {FALSE})
                   /\ recordError' \in BOOLEAN
              ELSE UNCHANGED <<formatRejected, recordError>>
        /\ IF result = "unknown"
@@ -235,9 +284,11 @@ ForwardEligible ==
   /\ ~recordError
   /\ mute = "unmuted"
 
-\* No primary outbox exists on synthesis failure or late Plain failure.
-\* Voice ignores the forward-only format bit on non-mute gateway refusals.
-VoiceEligible == primary \in {"none", "not_committed_tech", "not_committed_policy"}
+\* Only synthesis failure reaches this decision without a primary item.
+\* say_voice also sends non-mute gateway denials to tts_fallback_to_text.
+VoiceEligible ==
+  (primary = "none" /\ synth \in {"synth_failed", "auth_rejected"}) \/
+  primary \in {"not_committed_tech", "not_committed_policy"}
 
 DecideFallback ==
   /\ phase = "decide"
@@ -252,7 +303,7 @@ DecideFallback ==
 \* Chat keeps the chain and enters a fresh Recorded batch directly.
 TextError ==
   IF Chat THEN "none"
-  ELSE IF Voice /\ mute # "unmuted" THEN "mute"
+  ELSE IF Voice /\ VoiceError # "none" THEN VoiceError
   ELSE IF authority = "withdrawn" THEN "policy"
   ELSE IF ~textRoom THEN "quota"
   ELSE "none"
@@ -272,7 +323,8 @@ BridgeFailure ==
   /\ Chat
   /\ ~MediaCancelled
   /\ ~recordError
-  /\ (refusal \in {"policy", "mute"} \/
+  /\ ((Item = "cancelled" /\ refusal = "none") \/
+      refusal \in {"policy", "mute"} \/
       Item \in {"not_committed_tech", "not_committed_policy", "not_committed_mute"})
 
 Finish ==
@@ -291,6 +343,7 @@ Next ==
   \/ ObserveListener
   \/ RecordMute
   \/ LosePermission
+  \/ ExpireMedia
   \/ DisableVoice
   \/ Admit
   \/ Synthesize
@@ -300,8 +353,12 @@ Next ==
   \/ CancelItem
   \/ SupersedeItem
   \/ WriteAttempt
+  \/ AcquireAuthority
   \/ CheckDispatch
+  \/ RecordCancellation
+  \/ ConnectFailed
   \/ Dispatch
+  \/ ReleaseAuthority
   \/ SettleReply
   \/ CheckHistory
   \/ DecideFallback
@@ -320,11 +377,13 @@ ItemStates == {"none", "intent", "attempted", "confirmed", "not_committed_tech",
 TypeOK ==
   /\ route \in {"voice", "tool", "chat", "media"}
   /\ phase \in {"admit", "synth", "voiceGuard", "begin", "check", "log",
-                "dispatchCheck", "dispatch", "wire", "history", "decide",
+                "acquire", "dispatchCheck", "dispatch", "cancel", "wire",
+                "pending", "connectFailed", "writeUnknown", "history", "decide",
                 "textAdmission", "finish", "done"}
+  /\ (TransportHeld => Item = "attempted")
   /\ sidecar \in {"listening", "ready", "busy", "stopped"}
   /\ synth \in {"none", "ready", "synth_failed", "auth_rejected"}
-  /\ authority \in {"allowed", "withdrawn", "suspended", "secret_refused"}
+  /\ authority \in {"allowed", "withdrawn", "suspended", "uncovered", "media_stopped", "secret_refused"}
   /\ voiceTool \in BOOLEAN
   /\ mute \in {"unmuted", "personal_muted", "whole_group_muted"}
   /\ room \in BOOLEAN
