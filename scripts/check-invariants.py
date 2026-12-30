@@ -341,11 +341,12 @@ def _loop_end_per_pos(masked: str) -> list[int]:
     """Return outermost enclosing loop close-brace index (or len(masked) if unclosed) per index, else -1."""
     n = len(masked)
     out = [-1] * (n + 1)
-    stack: list[tuple[int, bool]] = []
-    # pending_mode: None | "loop" | "for_wait_in" | "while_wait_eq" | "ready"
+    # Stack entries: (open_idx, is_loop_body, saved_pdepth, saved_pending_mode)
+    stack: list[tuple[int, bool, int, str | None]] = []
+    # pending_mode: None | "for_wait_in" | "while_wait_eq" | "ready"
     pending_mode: str | None = None
     pdepth = 0
-    prev_sig_ch = ""
+    prev_sig = ""
     prev_word = ""
     i = 0
     while i < n:
@@ -364,24 +365,31 @@ def _loop_end_per_pos(masked: str) -> list[int]:
             next_ch = masked[k] if k < n else ""
             if pending_mode == "for_wait_in" and pdepth == 0 and word == "in":
                 pending_mode = "ready"
-            elif pending_mode == "while_wait_eq" and pdepth == 0 and word == "let":
-                pass
             elif word in ("for", "while", "loop"):
                 at_stmt_start = (
-                    prev_sig_ch in ("", ";", "{", "}", "=", "(", ",", "!", ":")
+                    prev_sig in ("", ";", "{", "}", "=", "=>", "|", "(", ",", "!", ":")
                     or prev_word in ("else", "return", "break", "async", "unsafe", "move")
                 )
                 is_hrtb = word == "for" and next_ch == "<"
-                if at_stmt_start and not is_hrtb and pdepth == 0:
+                if at_stmt_start and not is_hrtb:
                     if word == "loop":
                         pending_mode = "ready"
                     elif word == "for":
                         pending_mode = "for_wait_in"
                     else:
-                        pending_mode = "while_wait_eq" if (k < n and masked[k : k + 3] == "let" and (k + 3 >= n or not masked[k + 3].isalnum())) else "ready"
+                        is_while_let = (
+                            masked[k : k + 3] == "let"
+                            and (k + 3 >= n or not (masked[k + 3].isalnum() or masked[k + 3] == "_"))
+                        )
+                        pending_mode = "while_wait_eq" if is_while_let else "ready"
             prev_word = word
-            prev_sig_ch = word[-1]
+            prev_sig = word[-1]
             i = j
+            continue
+        if i + 1 < n and masked[i : i + 2] == "=>":
+            prev_sig = "=>"
+            prev_word = ""
+            i += 2
             continue
         if ch in ("(", "["):
             pdepth += 1
@@ -394,19 +402,21 @@ def _loop_end_per_pos(masked: str) -> list[int]:
                 pending_mode = "ready"
         elif ch == "{":
             is_loop_body = pending_mode == "ready" and pdepth == 0
-            stack.append((i, is_loop_body))
-            if is_loop_body:
-                pending_mode = None
+            stack.append((i, is_loop_body, pdepth, None if is_loop_body else pending_mode))
+            pdepth = 0
+            pending_mode = None
         elif ch == "}" and stack:
-            open_idx, is_loop = stack.pop()
+            open_idx, is_loop, saved_pdepth, saved_pending = stack.pop()
             if is_loop:
                 for k in range(open_idx, i + 1):
                     if out[k] == -1 or i + 1 > out[k]:
                         out[k] = i + 1
-        prev_sig_ch = ch
+            pdepth = saved_pdepth
+            pending_mode = saved_pending
+        prev_sig = ch
         prev_word = ""
         i += 1
-    for open_idx, is_loop in stack:
+    for open_idx, is_loop, _, _ in stack:
         if is_loop:
             for k in range(open_idx, n + 1):
                 out[k] = n
@@ -648,7 +658,9 @@ def _scoped_db_context(
                         bound = ev.pos
                     elif in_loop_end != -1 and in_loop_end > ev.end_pos:
                         bound = in_loop_end
-                        loop_extended.add(ref)
+                        if ref not in loop_extended:
+                            loop_extended.add(ref)
+                            changed = True
                     else:
                         bound = ev.end_pos
                     if bound > max_pos.get(ref, -1):
