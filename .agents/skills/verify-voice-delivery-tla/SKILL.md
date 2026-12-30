@@ -27,7 +27,7 @@ Use **TLA+ / TLC** to explore the order of guard checks, independent state chang
 ## Coverage record
 
 - **Sync commit:** `458fa401`
-- Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `GuardRefusalPreserved` (1,131 generated, 860 distinct, depth 5). Full-graph `TypeOK`-only exploration: 64,432 generated, 32,388 distinct, depth 28 (above the 25,000 target budget, still completes in seconds), `NoDeadlock` pass, 25/25 active actions fired plus `Done` stuttering (8,104 transitions), 0 unfired.
+- Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `GuardRefusalPreserved` (1,131 generated, 860 distinct, depth 5). Full-graph `TypeOK`-only exploration: 64,432 generated, 32,388 distinct, depth 28 (above the 25,000 target budget, still completes in seconds), `NoDeadlock` pass, 24/24 non-`Done` `Next` actions fired plus `Done` stuttering (8,104 transitions), 0 unfired.
 - Holding rules: `TypeOK`, `LostReplyNeedsProof`, `AdmissionAndBudget`, `NoDeadlock`. Isolated single-line mutations on holding rules: 2/2 caught, 0 missed (`LostReplyNeedsProof`, `AdmissionAndBudget`).
 - Broken rules (shortest traces):
   - `GuardRefusalPreserved` (4 steps: `RecordMute -> Admit -> BeginItem -> Finish`).

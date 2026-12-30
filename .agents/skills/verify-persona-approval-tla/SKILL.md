@@ -29,7 +29,7 @@ Keep generated charts, reports and mutation copies in a scratch directory outsid
 ## Coverage record
 
 - **Sync commit:** `458fa401`
-- Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `ZeroRowsNeverPublish` (730 generated, 425 distinct, depth 7). Full-graph `TypeOK`-only exploration: 956 generated, 503 distinct, depth 11, `NoDeadlock` pass, 26/26 active actions fired (`UnknownReceipt` returns to visited states with 6 transitions; `Done` stutters 215 transitions), 0 unfired.
+- Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `ZeroRowsNeverPublish` (730 generated, 425 distinct, depth 7). Full-graph `TypeOK`-only exploration: 956 generated, 503 distinct, depth 11, `NoDeadlock` pass, 27/27 `Next` actions fired (25 distinct-producing; `UnknownReceipt` revisits existing states with 6 transitions; `Done` stutters 215 transitions), 0 unfired.
 - Holding rules: `TypeOK`, `UnavailableHasNoVerdict`, `FreshDecision`, `DecisionAndLedgerAgree`, `PublicationTrackedOnce`, `ZeroRowsKeepEvidence`, `NoDeadlock`. Isolated single-line mutations on holding rules: 5/5 caught, 0 missed (`UnavailableHasNoVerdict`, `FreshDecision`, `DecisionAndLedgerAgree`, `PublicationTrackedOnce`, `ZeroRowsKeepEvidence`).
 - Broken rule: `ZeroRowsNeverPublish` (6 steps: `Evaluate -> TakeWriter -> PrepareReceipt -> Reserve -> Publish -> Finalize` when the last write affects zero rows).
 

@@ -17,21 +17,21 @@ Use `/statechart` with `model/AccessRevocationReset.tla` and `model/AccessRevoca
 | --- | --- |
 | `AccessRevocationReset.cfg` | Outage. Compare a cancellation before upgrade, early invalidation after upgrade, later replacement, failed writes and receipt reuse. |
 | `AccessRevocationReset.Archive.cfg` | Archive. Cover both snapshot routes, conflicting IDs, source and sibling evidence, imported cancellations and destination duties. |
-| `AccessRevocationReset.Local.cfg` | Local. Check both successful scans, precommit interruptions and postcommit interruptions with no older work. |
+| `AccessRevocationReset.Local.cfg` | Local. Check both successful scans, an uninterrupted paused turn carrying an incompatible finalization claim, precommit interruptions and postcommit interruptions with no older work. Expect a strict counterexample. |
 | `AccessRevocationReset.LocalInterrupted.cfg` | LocalInterrupted. Include all local interruptions, older open or paused work and a busy handler. Expect a strict counterexample. |
 | `AccessRevocationReset.Global.cfg` | Global. Check rollback, conflicting decisions, both projections, first use, journal replacement, lost receipt and owner retry. |
 
-Measured baseline at `458fa401` (WSL TLC 2.19, deadlock detection on, `TypeOK`-only full-graph coverage also run separately for `LocalInterrupted`):
+Measured baseline at `458fa401` (WSL TLC 2.19, deadlock detection on, `TypeOK`-only full-graph coverage also run separately for `Local` and `LocalInterrupted`):
 
 | Profile (`model/`) | Generated | Distinct | Depth | `NoDeadlock` | Strict result |
 | --- | ---: | ---: | ---: | --- | --- |
 | `AccessRevocationReset.cfg` | 4,056 | 1,558 | 15 | pass | 13/13 hold |
 | `AccessRevocationReset.Archive.cfg` | 316 | 200 | 13 | pass | 13/13 hold |
-| `AccessRevocationReset.Local.cfg` | 105 | 64 | 7 | pass | 13/13 hold |
-| `AccessRevocationReset.LocalInterrupted.cfg` | 34 (165 `TypeOK`) | 26 (86 `TypeOK`) | 4 (7 `TypeOK`) | pass | `ResetCutoff` breaks (3 steps: `StartLocal -> CommitLocal -> LocalCrash`); other 12 hold |
-| `AccessRevocationReset.Global.cfg` | 1,306 | 669 | 16 | pass | 13/13 hold |
+| `AccessRevocationReset.Local.cfg` | 64 (140 `TypeOK`) | 55 (87 `TypeOK`) | 5 (7 `TypeOK`) | pass | `ResetCutoff` breaks (4 steps: `StartLocal -> CommitLocal -> PublishLocal -> SweepLocal`); other 12 hold |
+| `AccessRevocationReset.LocalInterrupted.cfg` | 44 (212 `TypeOK`) | 34 (112 `TypeOK`) | 4 (7 `TypeOK`) | pass | `ResetCutoff` breaks (3 steps: `StartLocal -> CommitLocal -> LocalCrash`); other 12 hold |
+| `AccessRevocationReset.Global.cfg` | 1,300 | 666 | 16 | pass | 13/13 hold |
 
-Full-graph `TypeOK` union action coverage: 49/49 actions fired across the five profiles (`KeepPending` and `SkipOwner` return to previously visited states with 265/12 and 4 total transitions respectively; `Done` stutters across all profiles). Isolated single-line mutation check: 15/15 caught, 0 missed (`TypeOK`, `RepairBeforeRemoval`, `RestoreChecksIdentity` x2, `OnlyPublishedReads`, `ClearFollowsCommit`, `BoundaryDropsHeld`, `ResetCutoff` x2, `NoSuccessorRetirement`, `FenceIntegrity` x2, `PendingBlocksAdmission`, `SnapshotBeforeIntent`, `GlobalEvidence`). Note: the remaining 3 listed pairs were not re-run in this batch.
+Full-graph `TypeOK` union action coverage: 48/48 `Next` actions fired across the five profiles (45 distinct-producing; `KeepPending` and `SkipOwner` revisit existing states with 265/12 and 4 total transitions respectively; `Done` stutters across all five profiles: 328, 44, 186, 42, 64), 0 unfired. Isolated single-line mutation check on holding invariants: 14/14 caught, 0 missed (`TypeOK`, `RepairBeforeRemoval`, `RestoreChecksIdentity` x2, `OnlyPublishedReads`, `ClearFollowsCommit`, `BoundaryDropsHeld`, `ResetCutoff` on `Global`, `NoSuccessorRetirement`, `FenceIntegrity` x2, `PendingBlocksAdmission`, `SnapshotBeforeIntent`, `GlobalEvidence`). Note: `Local` `ResetCutoff` already breaks on `pausedClaimed` (so testing the fresh-turn filter mutation requires excluding `pausedClaimed` in scratch); the deadlock probe and 2 remaining variants were not re-run in this batch.
 
 Check enum coverage across the union of profiles. Each `sample` is an initial choice. Check both values of each Boolean, all phases, all four epoch vectors, both fence values, both receipt cutoffs and every freeze basis. In particular, reach `priorRotated` by cancelling then freezing directly, `ledgerRotated` by cancelling then upgrading and retrying, and `frozenEpoch = 3` by replacing again on the known prior path. Chart labels include the whole valuation, including false and empty evidence.
 
@@ -79,9 +79,9 @@ The matched archive fixture intersects an exact retained turn and hold after rot
 
 Ledger order 1 precedes reset sequence 2. Order 3 follows it. Both scans use strict less-than and consider open and paused older work. The later turn is a ledger-level interleaving like `single_reset_race`. Ordinary engine admission also takes the interaction gate. A clear uses its SQL nonce to recover the projection. A plain session reset has no clear marker.
 
-**Confirmed finding at `458fa401` (`LocalInterrupted`).** With an older open turn and sample `session`, follow `StartLocal -> CommitLocal -> LocalCrash` (3 steps, 4 states). The SQL cutoff and held deletion survive, but the caller never reaches settlement. With sample `clear`, append `PublishLocal` to recover the committed projection without the scan. A busy owner can also defer settlement on the normal path. These violate the strict idle-state expectation in `ResetCutoff`. They do not establish permanent loss or failure of later turn recovery. The previous fresh-turn cancellation trace requires a filter mutation.
+**Confirmed findings at `458fa401` (`Local` and `LocalInterrupted`).** On an uninterrupted local reset (`Local`), with an older paused turn carrying an incompatible finalization claim (`pausedClaimed`), follow `StartLocal -> CommitLocal -> PublishLocal -> SweepLocal` (4 steps, 5 states): `Recorder::end("cancelled", "session-reset")` returns `Ok(())` without ending the row (`her/src/social_state.rs:3126–3127`, `her/src/turn_ledger.rs:3262–3277`, reachable fixture `her/src/turn_recovery.rs:5344–5382`), violating `ResetCutoff`. On `LocalInterrupted`, with an older open turn and sample `session`, follow `StartLocal -> CommitLocal -> LocalCrash` (3 steps, 4 states): the SQL cutoff and held deletion survive, but the caller never reaches settlement. With sample `clear`, append `PublishLocal` to recover the committed projection without the scan. A busy owner can also defer settlement on the normal path.
 
-Global preparation binds the prior root, decision, maximum sequence, ledger presence and inbound boundary. An unchanged prior snapshot permits rollback. A matching newer decision permits installation. Conflicting evidence leaves the marker. Global SQL cancels old turns atomically. The new root and wiped bit publish together, retaining a fresh projection only for sticker obligations.
+Global preparation binds the prior root, decision, maximum sequence, ledger presence and inbound boundary. Both matching prior root and ledger evidence are required to roll back (`her/src/social_state/global_reset.rs:172–183`), so `rootConflict` cannot clear the marker even before SQL commit. A matching newer decision permits installation. Conflicting evidence leaves the marker. Global SQL cancels old turns atomically, including paused turns (`her/src/turn_ledger.rs:1374–1391`). The new root and wiped bit publish together, retaining a fresh projection only for sticker obligations.
 
 The inbound sequence is independent. Existing journals check file, ID and allocator. First use publishes a complete journal without overwrite and uses cutoff zero. `handled` aggregates the old stamped admission and any eligible unstamped row through the cutoff. Later unstamped input survives. Settlement and the exact sequence, epoch and cutoff receipt commit together. Cleanup checks the receipt and decision again after probing owners. A live owner retains the marker for another pass.
 
@@ -89,14 +89,14 @@ Each sample selects one evidence condition at its point of use. Some represent d
 
 ## Single-line scratch mutations
 
-Use a fresh scratch copy for each line. Each pair gives the exact original line and replacement, with indentation omitted. Keep the same leading spaces. Use the named focus and isolate the target invariant with `TypeOK` (or test deadlock detection separately). The 15 single-line invariant pairs exercised at `458fa401` were all caught (0 missed); the deadlock probe and remaining variants are listed for manual checks.
+Use a fresh scratch copy for each line. Each pair gives the exact original line and replacement, with indentation omitted. Keep the same leading spaces. Use the named focus and isolate the target invariant with `TypeOK` (or test deadlock detection separately). The 14 single-line holding-invariant pairs exercised at `458fa401` were all caught (0 missed); the `Local` `ResetCutoff` pair requires excluding `pausedClaimed` in scratch, and the deadlock probe and 2 remaining variants are listed for manual checks.
 
 - **TypeOK** (Global) `/\ token' \in {0, 2}` -> `/\ token' \in {0, 4}`
 - **RepairBeforeRemoval** (Outage) `/\ phase = "finish" /\ ~failed` -> `/\ phase = "finish"`
 - **RestoreChecksIdentity** (Archive) `/\ phase = "inspect" /\ ~IdentityConflict` -> `/\ phase = "inspect"`
 - **RestoreChecksIdentity** (Archive) `/\ Source("A") = ep` -> `/\ Source("A") \in {0, ep}`
 - **RestoreChecksIdentity** (Archive) `/\ Source("A") = ep` -> `/\ Source("A") # 0`
-- **OnlyPublishedReads** (Local) `/\ Published` -> `/\ TRUE`
+- **OnlyPublishedReads** (Local, inside `AuthorizeRead`) `/\ Published` -> `/\ TRUE`
 - **ClearFollowsCommit** (Local) `/\ boundary = "none"  \* no matching clear nonce` -> `/\ TRUE  \* ignore clear nonce`
 - **BoundaryDropsHeld** (Local) `/\ held' = FALSE  \* local SQL commit` -> `/\ held' = held  \* local SQL commit`
 - **ResetCutoff** (Local) `/\ freshOpen' = freshOpen /\ ~(NewOrder < ResetSeq)` -> `/\ freshOpen' = FALSE`

@@ -46,7 +46,7 @@ Samples == CASE Outage -> Outages
 OldOrder == 1
 ResetSeq == 2
 NewOrder == 3
-Open == old \in {"open", "paused"}
+Open == old \in {"open", "paused", "pausedClaimed"}
 Published == marker # "clear" /\ (marker # "global" \/ wiped)
 NoFence == <<>>
 LocalStamp == <<"entry", 2>>
@@ -69,7 +69,9 @@ Init ==
     /\ fence = NoFence
     /\ stampDue = FALSE
     /\ protectedEpoch = 0
-    /\ old \in (IF Local \/ Global THEN {"open", "paused", "none"} ELSE {"open"})
+    /\ old \in (IF Local THEN {"open", "paused", "pausedClaimed", "none"}
+                ELSE IF Global THEN {"open", "paused", "none"}
+                ELSE {"open"})
     /\ held = Open
     /\ siblingHeld = Outage
     /\ admitted = FALSE
@@ -393,7 +395,7 @@ BeginFresh ==
 
 SweepLocal ==
     /\ phase = "sweep"
-    /\ old' = IF Open /\ OldOrder < ResetSeq THEN "ended" ELSE old
+    /\ old' = IF old \in {"open", "paused"} /\ OldOrder < ResetSeq THEN "ended" ELSE old
     /\ freshOpen' = freshOpen /\ ~(NewOrder < ResetSeq)
     /\ phase' = "idle"
     /\ UNCHANGED <<sample, policy, social, held, siblingHeld, admitted, restore, notice, inbox>>
@@ -407,7 +409,8 @@ SkipOwner ==
 \* allocator, journal identity and file. One new decision can follow it.
 ReceiptCutoff == IF sample = "firstUse" THEN 0 ELSE 1
 ExpectedProof == <<ResetSeq, "new", ReceiptCutoff>>
-PriorMatches == sample # "lostLedger"
+LedgerPriorMatches == sample # "lostLedger"
+RollbackMatches == sample \notin {"lostLedger", "rootConflict"}
 DecisionSeq == IF sample = "staleSeq" THEN 1 ELSE ResetSeq
 DecisionMatches ==
     /\ boundary = "global" /\ DecisionSeq > 1
@@ -420,7 +423,7 @@ PrepareGlobal ==
     /\ UNCHANGED <<sample, policy, social, work, restore, boundary, installed, wiped, inbox>>
 
 CommitGlobal ==
-    /\ phase = "globalSql" /\ PriorMatches
+    /\ phase = "globalSql" /\ LedgerPriorMatches
     /\ boundary' = "global" /\ held' = FALSE
     /\ old' = IF Open /\ OldOrder < ResetSeq THEN "ended" ELSE old
     /\ phase' = "decide"
@@ -438,7 +441,7 @@ Decision ==
     /\ IF DecisionMatches
           THEN /\ phase' = IF wiped THEN "cleanup" ELSE "publish"
                /\ UNCHANGED marker
-          ELSE IF boundary = "none" /\ PriorMatches /\ ~installed /\ ~wiped
+          ELSE IF boundary = "none" /\ RollbackMatches /\ ~installed /\ ~wiped
                THEN /\ phase' = "idle" /\ marker' = "none"
                ELSE /\ phase' = "blocked" /\ UNCHANGED marker
     /\ UNCHANGED <<sample, policy, social, work, restore, boundary, installed, wiped, inbox>>
@@ -543,7 +546,7 @@ TypeOK ==
     /\ frozenEpoch \in 0..3
     /\ fence \in {NoFence, LocalStamp}
     /\ protectedEpoch \in {0, 2, 3}
-    /\ old \in {"none", "open", "paused", "ended"}
+    /\ old \in {"none", "open", "paused", "pausedClaimed", "ended"}
     /\ marker \in {"none", "clear", "global"}
     /\ boundary \in {"none", "session", "clear", "global"}
     /\ proof \in {<<>>, <<ResetSeq, "new", 0>>, <<ResetSeq, "new", 1>>}
@@ -617,7 +620,7 @@ GlobalEvidence ==
                      /\ (marker = "global" => wiped))
     /\ (Global => newerPending)
     /\ (handled => installed /\ journal /\ sample \notin {"wrongId", "changedFile", "shortJournal"})
-    /\ (sample = "lostLedger" /\ phase # "start" => marker = "global")
+    /\ (sample \in {"lostLedger", "rootConflict"} /\ phase # "start" => marker = "global")
     /\ (boundary = "global" /\ marker = "none" =>
           /\ journal /\ proof = ExpectedProof /\ ~liveOwner
           /\ sample \notin {"decisionChanged", "wrongReceipt", "wrongId", "changedFile", "shortJournal"})

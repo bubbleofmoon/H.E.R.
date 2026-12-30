@@ -15,7 +15,7 @@ Use TLA+ and TLC through `/statechart` to explore transaction, policy, restore a
 
 Sync commit: 458fa401
 
-Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `AffinityAccess` (973 generated, 630 distinct, depth 9). Full-graph `TypeOK`-only exploration: 8,532 generated, 3,971 distinct, depth 17, `NoDeadlock` pass, 36/36 active actions fired (`RetryInventory` returns to visited states with 240 transitions; `Done` stutters 1,228 transitions), 0 unfired.
+Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `AffinityAccess` (973 generated, 630 distinct, depth 9). Full-graph `TypeOK`-only exploration: 8,532 generated, 3,971 distinct, depth 17, `NoDeadlock` pass, 37/37 `Next` actions fired (35 distinct-producing; `RetryInventory` revisits existing states with 240 transitions; `Done` stutters 1,228 transitions), 0 unfired.
 
 Holding rules: `TypeOK`, `WholeUpgrade`, `BatchBoundToSource`, `FreshAdmission`, `VerifiedRepair`, `NoDeadlock`. Isolated single-line mutations on holding rules: 5/5 caught, 0 missed (`TypeOK`, `WholeUpgrade`, `BatchBoundToSource`, `FreshAdmission`, `VerifiedRepair`).
 

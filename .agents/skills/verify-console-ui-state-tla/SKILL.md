@@ -27,7 +27,7 @@ Use **TLA+ / TLC** to explore the order of browser events and asynchronous compl
 ## Coverage record
 
 - **Sync commit:** `458fa401`
-- Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `SessionChangePreservesInput` (48 generated, 45 distinct, depth 3). Full-graph `TypeOK`-only exploration: 18,061 generated, 4,418 distinct, depth 20, `NoDeadlock` pass, 25/25 active actions fired plus `Done` stuttering (670 transitions), 0 unfired.
+- Measured baseline at `458fa401` (WSL TLC 2.19): strict run stopped on `SessionChangePreservesInput` (48 generated, 45 distinct, depth 3). Full-graph `TypeOK`-only exploration: 18,061 generated, 4,418 distinct, depth 20, `NoDeadlock` pass, 24/24 non-`Done` `Next` actions fired plus `Done` stuttering (670 transitions), 0 unfired.
 - Holding rules: `TypeOK`, `NoStalePublication`, `PartialSaveKeepsFailures`, `ConfirmationRequired`, `ConflictKeepsDraft`, `ModeRequiresVerification`, `NoDeadlock`. Isolated single-line mutations on holding rules: 5/5 caught, 0 missed (`NoStalePublication`, `PartialSaveKeepsFailures`, `ConfirmationRequired`, `ConflictKeepsDraft`, `ModeRequiresVerification`).
 - Broken rule: `SessionChangePreservesInput` (2 steps: `Edit -> Unauthorized`, unchanged `her-ui/src/` since `34a298c8`).
 
