@@ -9,13 +9,13 @@ Sync commit: 6e2795e2
 
 Use this skill when a scheduler, reminder writer, mode publisher or replay reader changes. Each stem in `model/` pairs a TLA+ module with its own `.cfg` and `.view.mjs`. Use /statechart for the matching model. Read the shortest counterexample from the first durable change, then compare it with the source map below.
 
-Measured baseline at `6e2795e2` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, all 3 models deadlock-free with 0 unfired `Next` actions; 18/18 isolated holding-invariant mutations caught, 0 missed):
+Measured baseline at `6e2795e2` (WSL TLC 2.19, `CHECK_DEADLOCK TRUE`, all 3 models deadlock-free with 0 unfired `Next` actions; 16/16 isolated holding-invariant mutations caught, 0 missed):
 
 | Model | Strict gen / dist / depth | Full `TypeOK` gen / dist / depth | `NoDeadlock` | `Next` coverage (excl. `Init`) | Holding | Broken (shortest steps) | Mutations |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `TaskSchedulerRecovery` | 29,076 / 6,959 / 23 | 29,076 / 6,959 / 23 | pass | 17/17 `Next` (15 distinct-producing; `Refresh` 1; `Done` 1,329) | 7/7 hold | none | 6/6 caught |
-| `ReminderScheduleRecovery` | 109 / 83 / 4 | 18,480 / 6,333 / 23 | pass | 22/22 `Next` (20 distinct-producing; `Retry` 155; `Done` 906) | `TypeOK`, `CurrentRetirementOnly`, `OwnerPausePreserved`, `CapacityIncludesPending`, `OneDueClaim`, `FreshDeliveryAuthority`, `NoDeadlock` | `ClaimHasDisposition` (3) | 6/6 caught |
-| `ParticipationModePublication` | 2,715 / 2,340 / 16 | 6,816 / 5,332 / 36 | pass | 25/25 non-`Done` + `Done` (931) | `TypeOK`, `EffectiveChangeCreatesRevision`, `OldAuthorityRetiredFirst`, `UnverifiedDoesNotReadmit`, `RetirementMarkerPersists`, `ConfirmedFileOutranksLateFailure`, `NoDeadlock` | `OldInboxCannotCrossMode` (15) | 6/6 caught |
+| `TaskSchedulerRecovery` | 3,202 / 1,064 / 9 | 40,080 / 10,691 / 25 | pass | 17/17 TLC counters (19 named `Next` disjuncts; 15 distinct-producing; `Refresh` 1; `Done` 2,073) | `TypeOK`, `OneActiveExecutor`, `AccurateRecovery`, `TerminalCancellationOrder`, `NoDeadlock` | `OneRunPerSlot` (8), `ManualIdempotency` (11) | 4/4 caught |
+| `ReminderScheduleRecovery` | 109 / 83 / 4 | 18,480 / 6,333 / 23 | pass | 22/22 TLC counters (23 named `Next` disjuncts; 20 distinct-producing; `Retry` 155; `Done` 906) | `TypeOK`, `CurrentRetirementOnly`, `OwnerPausePreserved`, `CapacityIncludesPending`, `OneDueClaim`, `FreshDeliveryAuthority`, `NoDeadlock` | `ClaimHasDisposition` (3) | 6/6 caught |
+| `ParticipationModePublication` | 2,715 / 2,340 / 16 | 6,816 / 5,332 / 36 | pass | 26/26 TLC counters (27 named `Next` disjuncts; 25 distinct-producing; `Done` 931) | `TypeOK`, `EffectiveChangeCreatesRevision`, `OldAuthorityRetiredFirst`, `UnverifiedDoesNotReadmit`, `RetirementMarkerPersists`, `ConfirmedFileOutranksLateFailure`, `NoDeadlock` | `OldInboxCannotCrossMode` (15) | 6/6 caught |
 
 A first violation can stop exploration early. For complete coverage, check the remaining properties individually in scratch copies and retain the strict shipped configurations.
 
@@ -28,13 +28,15 @@ Use this for system jobs, the run log and cancellation. Conversation reminders h
 | Invariant | Expected property and harm |
 | --- | --- |
 | TypeOK | Run keys, phases, owners, observations and the three-record budget stay in range. Invalid log or lock states would make recovery evidence unreliable. |
-| OneRunPerSlot | At most one retained run covers a task and resolved slot, including a missed-slot record. A second start could repeat a scheduled side effect. |
-| ManualIdempotency | Reusing a retained request ID returns the first run for that task or conflicts for a different task. A second accepted run or a wrong reply can repeat work or point at someone else's job. |
+| OneRunPerSlot | At most one run across the cumulative execution history (`allRuns`) covers a task and resolved slot, including a missed-slot record. A second start can repeat a scheduled side effect. **Expected violation after compaction.** |
+| ManualIdempotency | Reusing a request ID across the cumulative execution history (`allRuns`) returns the first run for that task or conflicts for a different task. A second accepted run or a wrong reply can repeat work or point at someone else's job. **Expected violation after compaction.** |
 | OneActiveExecutor | At most one dispatcher or surviving ordinary group owns the task. Overlap can corrupt shared output. |
 | AccurateRecovery | Recovery may append terminal unknown only with a free task lock and no surviving recorded group. Premature settlement makes live work appear safe to replace. |
 | TerminalCancellationOrder | A cancellation accepted under the local mutex must precede terminal publication. A late acceptance falsely promises to stop completed work. |
 
-All six are expected to hold. **Retention matters.** Try request A, finish, request B, finish, compact to B and submit A again. The third claim can succeed. No permanent key index exists in this path.
+The other four checks are expected to hold. **Expected witnesses.** Because `compact_locked` prunes finished records and `claim` / `record_missed` inspect retained history only, no permanent key index prevents replay after compaction:
+- **OneRunPerSlot** (8 steps): `TickFold → TickNext → RecordMissed (fold) → Release → RecordMissed (next) → Compact (drops fold) → Release → Claim (fold)`.
+- **ManualIdempotency** (11 steps): `TickFold → Claim (requestA) → Register → Admit → MarkRunning → Finish → Release → RecordMissed (fold) → Compact (drops requestA) → Release → Claim (requestA)`.
 
 ### Bounds and source map
 
@@ -102,8 +104,8 @@ Use a fresh scratch copy per line. Replace the literal substring on the left onc
 ### TaskSchedulerRecovery
 
 - **TypeOK** `issued = Len(history)` -> `issued = 4`
-- **OneRunPerSlot** `(k \in Civil => ~Retained(k))` -> `TRUE`
-- **ManualIdempotency** `(k \in Ids => ~Retained(k))` -> `TRUE`
+- **OneRunPerSlot** already has the 8-step baseline witness above.
+- **ManualIdempotency** already has the 11-step baseline witness above.
 - **OneActiveExecutor** `CanAttempt /\ holders = {}` -> `CanAttempt`
 - **AccurateRecovery** `survivor = FALSE` -> `TRUE`
 - **TerminalCancellationOrder** `phase \in {"registered", "admitted", "running", "refused"}` -> `phase \in {"registered", "admitted", "running", "refused", "terminal"}`

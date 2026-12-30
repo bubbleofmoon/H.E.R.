@@ -86,8 +86,8 @@ One old and one new version, a SnowLuma feed or local CLI transaction, or the in
 
 Covered calls
 
-- `her/src/dependency_upgrade.rs` — checkpoint 78, save 107, name 114, source 121, discover 182, approve 352, valid 448, stop_selected 466, change_pin 519, ready_and_healthy 566, install_snow 670, transaction_barrier 805 (fixture), transaction 837, rollback 926, recover 1014, apply_pending 1064, run_transaction_and_finish 1157, blocked 1182, finish 1188, execute_cli_upgrade 1671. The CLI checks the digest at 1688 and installation checks again at 709. Local archives omit the feed policy check. The folder rename at 789 precedes the old process stop. Pin updates use the social gate and one atomic config write. Optional auxiliary paths change only if still matching. Rollback passes no expected desired read at 950 and still rejects unreadable state.
-- `her/src/supervisor_dependencies.rs` — pinned_version 95, configuration 508, start 1307, reconcile 1717. Configuration and status reads at 1724–1733 precede the launch gate at 1740 and blocked-name check at 1777. A relay has no installer in transaction 853–859.
+- `her/src/dependency_upgrade.rs` — checkpoint 78, save 107, name 114, source 121, discover 182, approve 352, valid 448, stop_selected 466, change_pin 519, ready_and_healthy 566, install_snow 670, transaction_barrier 805 (fixture), transaction 837, rollback 926, recover 1014, apply_pending 1064, run_transaction_and_finish 1157, blocked 1182, finish 1188, execute_cli_upgrade 1671. The CLI checks the digest at 1688 and installation checks again at 709. Local archives omit the feed policy check. The folder rename at 789 precedes the old process stop. Pin updates use the social gate and one atomic config write. Optional auxiliary paths change only if still matching. Rollback passes no expected desired read at 950 and still rejects unreadable state. A relay has no installer in transaction 853–859.
+- `her/src/supervisor_dependencies.rs` — pinned_version 95, configuration 508, start 1307, reconcile 1717. Configuration and status reads at 1724–1733 precede the launch gate at 1740 and blocked-name check at 1777.
 - `scripts/voice/install-voice-helper.ps1` — Assert-Sha256 37, staging from 60, executable copy 68, archive verification 98, manifest 165 and separate directory moves 169 and 171. The voice path assumes a valid license and omits optional VAD. It never enters the Rust upgrade journal.
 
 ## GatewayRecovery
@@ -109,7 +109,7 @@ Covered calls
 
 ## AlertDeliveryClaims
 
-Use `AlertDeliveryClaims.cfg` for all channels. Pair the same module and view with `AlertDeliveryClaims.AtMostOnce.cfg` for backup, route and dependency or `AlertDeliveryClaims.Confirmed.cfg` for login and update. Predictions refer to the combined configuration. Only the confirmed configuration checks a nonvacuous confirmation rule.
+Use `AlertDeliveryClaims.cfg` for all channels. Pair the same module and view with `AlertDeliveryClaims.AtMostOnce.cfg` for backup, route and dependency or `AlertDeliveryClaims.Confirmed.cfg` for login and update. Predictions refer to the combined configuration. Both the combined and confirmed configurations exercise a nonvacuous confirmation rule; only the at-most-once configuration makes it vacuous.
 
 Two incident IDs, two workers, two recipients, one later claim and one hourly slot per process budget class. A second runtime can share the same process. Restrict the second worker to claiming while the first job is outstanding. Continue tracking the first job to settlement. Assume distinct incident IDs, intact records and a successful dependency gateway preflight. Transport results are sent, definitely refused and unknown. Domain incident detection, remote deduplication and queue throughput are excluded.
 

@@ -102,7 +102,7 @@ Ack(i) ==
     /\ unread' = Remaining(AckSeq(i))
     /\ seen' = seen \ Prefix(AckSeq(i))
     /\ badAck' = (badAck \/ ~(Prefix(AckSeq(i)) \subseteq offered))
-    /\ lost' = (lost \/ ~({j \in unread : j > AckSeq(i)} \subseteq Remaining(AckSeq(i))))
+    /\ lost' = (lost \/ ~({j \in unread : j > AckSeq(i)} \subseteq unread'))
     /\ UNCHANGED <<flow, epoch, last, offered, reads, packet, request, second, urgent, coverage, proof, plan, superseded, sent, omitted>>
 
 Deny(i) ==
