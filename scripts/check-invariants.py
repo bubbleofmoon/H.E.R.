@@ -212,8 +212,18 @@ def _scoped_db_context(
         end_idx = _find_call_args_end(prefix_raw, open_idx)
         mutations.append((pm.start(), pm.group(1), pm.group(2), prefix_raw[open_idx:end_idx], prefix_masked[open_idx:end_idx]))
 
-    # Track the latest let-binding RHS and any subsequent path mutations in forward order
-    # so set_file_name / set_extension replace overwritten filenames instead of accumulating them.
+    def _brace_depth(pos: int) -> int:
+        depth = 0
+        for ch in prefix_masked[:pos]:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+        return depth
+
+    # Track the latest let-binding RHS and any subsequent path mutations in forward order.
+    # Only unconditional (same brace depth as the let binding) replacements clear prior filenames;
+    # conditional mutations and unsupported Rust path shapes keep conservative fallback evidence.
     events = sorted(
         [(pos, "let", name, "", raw_s, mask_s) for pos, name, raw_s, mask_s in bindings]
         + [(pos, "mut", name, method, raw_s, mask_s) for pos, name, method, raw_s, mask_s in mutations],
@@ -221,10 +231,10 @@ def _scoped_db_context(
         reverse=True,
     )
     needed = set(_IDENT_RE.findall(masked_args))
-    per_var_events: dict[str, list[tuple[str, str, str, str]]] = {}
-    for _, kind, name, method, rhs_raw, rhs_masked in events:
+    per_var_events: dict[str, list[tuple[int, str, str, str, str]]] = {}
+    for pos, kind, name, method, rhs_raw, rhs_masked in events:
         if name in needed:
-            per_var_events.setdefault(name, []).append((kind, method, rhs_raw, rhs_masked))
+            per_var_events.setdefault(name, []).append((pos, kind, method, rhs_raw, rhs_masked))
             if kind == "let":
                 needed.discard(name)
             needed.update(_IDENT_RE.findall(rhs_masked))
@@ -232,35 +242,65 @@ def _scoped_db_context(
     chunks = [args_text]
     for _, rev_list in per_var_events.items():
         fwd = list(reversed(rev_list))
-        simulated: PurePosixPath | None = None
-        has_mutation = any(k == "mut" for k, _, _, _ in fwd)
+        has_mutation = any(k == "mut" for _, k, _, _, _ in fwd)
         if not has_mutation:
-            for _, _, rhs_raw, _ in fwd:
+            for _, _, _, rhs_raw, _ in fwd:
                 chunks.append(rhs_raw)
             continue
+        base_depth: int | None = None
+        simulated: PurePosixPath | None = None
         fallback_raw: list[str] = []
-        for kind, method, rhs_raw, _ in fwd:
+        for pos, kind, method, rhs_raw, _ in fwd:
+            depth = _brace_depth(pos)
             if kind == "let":
-                lit = re.search(r'"([^"]*)"', rhs_raw)
-                simulated = PurePosixPath(lit.group(1)) if lit else PurePosixPath("_")
-                if not lit:
+                base_depth = depth
+                lits = re.findall(r'"([^"]*)"', rhs_raw)
+                if lits:
+                    cur = PurePosixPath(lits[0])
+                    for seg in lits[1:]:
+                        cur = cur / seg
+                    simulated = cur
+                else:
+                    simulated = PurePosixPath("_")
                     fallback_raw.append(rhs_raw)
                 continue
+            conditional = base_depth is not None and depth != base_depth
             am = _QUOTED_ARG_RE.match(rhs_raw)
             if not am:
                 fallback_raw.append(rhs_raw)
                 continue
             arg = am.group(1)
             base = simulated if simulated is not None else PurePosixPath("_")
-            if method == "push":
-                simulated = base / arg
-            elif method == "set_file_name":
-                simulated = base.with_name(arg)
-            elif method == "set_extension":
-                if not arg:
-                    simulated = base.with_suffix("")
+            if conditional:
+                # Keep pre-mutation path conservatively when mutation is inside a branch.
+                if simulated is not None:
+                    fallback_raw.append(f'"{simulated.as_posix()}"')
+            try:
+                if method == "push":
+                    next_path = base / arg
+                elif method == "set_file_name":
+                    if not arg or arg in (".", ".."):
+                        fallback_raw.append(rhs_raw)
+                        continue
+                    next_path = (base.parent / arg) if "/" in arg else base.with_name(arg)
+                elif method == "set_extension":
+                    if not arg:
+                        next_path = base.with_suffix("")
+                    elif arg.startswith(".") or "/" in arg:
+                        fallback_raw.append(rhs_raw)
+                        continue
+                    else:
+                        next_path = base.with_suffix("." + arg)
                 else:
-                    simulated = base.with_suffix("." + arg.lstrip("."))
+                    fallback_raw.append(rhs_raw)
+                    continue
+            except ValueError:
+                fallback_raw.append(rhs_raw)
+                continue
+            if conditional:
+                fallback_raw.append(f'"{next_path.as_posix()}"')
+            else:
+                simulated = next_path
         if simulated is not None:
             chunks.append(f'"{simulated.as_posix()}"')
         chunks.extend(fallback_raw)

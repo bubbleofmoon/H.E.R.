@@ -109,7 +109,15 @@ function assertSafePaths(runDir, evidenceDir, statePath, cliPath) {
     throw new Error(`Refusing overlapping --run-dir (${safeRun}) and --evidence-dir (${safeEvidence})`);
   }
   const safeState = assertNotProtected(statePath, '--state');
-  const reservedNames = new Set([OWNER_MARKER.toLowerCase(), 'console.stderr.log', 'proof.json']);
+  const reservedNames = new Set([
+    OWNER_MARKER.toLowerCase(),
+    'console.stderr.log',
+    'proof.json',
+    'console-status-and-mode',
+    'conversation-admission',
+    'turn-recovery-and-pause',
+    'backup-and-settings',
+  ]);
   const stateDir = normPath(path.dirname(safeState));
   const stateBase = path.basename(safeState).toLowerCase();
   const inDirectRun = stateDir === normPath(safeRun);

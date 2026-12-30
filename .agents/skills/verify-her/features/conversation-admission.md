@@ -18,7 +18,7 @@ Conversation admission adds or removes a single conversation key (`group:<id>` o
 Preconditions:
 
 - `verify-her.mjs doctor --state <state.json>` exits `0`.
-- `group:4202` is absent from both `allow.groups` and `rollout.rustGroups`.
+- `4202` is absent from `allow.groups` and `group:4202` is absent from `rollout.rustGroups`.
 
 - **Admit and remove.** Run `node .agents/skills/verify-her/scripts/verify-her.mjs drive --state <state.json> --feature conversation-admission`. Captures `admitExit`, `removeExit`, structured JSON outputs (`changed`, `revoked`, `liveRestart`, `scope`), and console `/api/status` HTTP checks after each step.
 - **Proof.** Inspect `<evidence-dir>/conversation-admission/proof.json`.
