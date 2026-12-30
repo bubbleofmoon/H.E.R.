@@ -1768,6 +1768,29 @@ fn historical_repair_ledger_outage_keeps_conflicting_replacement_work_intact() {
 }
 
 #[test]
+fn historical_repair_ledger_outage_rotation_only_replacement_hold_conflicts() {
+    use crate::turn_ledger as ledger;
+    let (root, context) = admitted("rotation-only replacement hold after outage");
+    let (db, saved) = obstruct_ledger(&root);
+    conversation_scope_change(&context, GROUP, "remove").unwrap_err();
+    std::fs::remove_dir(&db).unwrap();
+    std::fs::rename(saved, db).unwrap();
+    let replacement = ensure_or_rotate_agent_token(&context, GROUP, true).unwrap();
+    ledger::record_held(&context, GROUP, &["replacement-held".into()]).unwrap();
+    for _ in 0..2 {
+        let reopened = RuntimeContext::from_root(&root.0).unwrap();
+        let (_, errors) = crate::social_state::finish_pending_revocations(&reopened).unwrap();
+        assert!(!errors.is_empty(), "replacement hold after rotation must conflict");
+        assert_eq!(conversation_token(&reopened, GROUP).unwrap().unwrap(), replacement);
+        assert_eq!(ledger::held_events_of(&reopened, GROUP).unwrap(), ["replacement-held"]);
+        assert!(!ledger::has_ended_hold(&reopened, GROUP, "replacement-held").unwrap());
+        assert_eq!(ledger::reset_count(&reopened, GROUP).unwrap(), 0);
+        assert!(!pending(&root).is_empty());
+        assert!(crate::social_state::check_pending_access(&reopened, GROUP).is_err());
+    }
+}
+
+#[test]
 fn historical_repair_ledger_outage_requires_durable_evidence_before_rotation() {
     let (root, context) = admitted("uncertain outage marker");
     obstruct_ledger(&root);
@@ -3762,6 +3785,115 @@ fn historical_repair_a12_joint_restore_source_epochs_clears_revoked_init_state()
 }
 
 #[test]
+fn historical_repair_a12_joint_restore_source_observed_epochs_checks_epoch_match() {
+    use crate::social_state::{generation, revoke_if_current_for_repair, PENDING_REVOCATIONS};
+    use crate::turn_ledger as ledger;
+
+    // Positive: matching restored observedEpochsV1 clears init state and skips wake repair.
+    let (root, context) = admitted("restore observedEpochsV1 matches");
+    let old_turn = ledger::Recorder::begin(
+        &context,
+        GROUP,
+        "harness",
+        "mention",
+        &generation(OLD_TOKEN),
+        &[],
+        None,
+    )
+    .unwrap();
+    mutate_social_state_for(&context, |doc| {
+        doc["conversations"][GROUP]["bootstrapSent"] = json!(true);
+        doc["conversations"][GROUP]["engineHandover"] = json!({"reason": "restored"});
+        Ok(())
+    })
+    .unwrap();
+    let inv = ledger::access::inventory(&context, false).unwrap();
+    let file = root.0.join("data").join(PENDING_REVOCATIONS);
+    std::fs::write(
+        &file,
+        json!({
+            "pending": [{
+                "id": ledger::mint_id("revoke-"),
+                "why": "access-revoked",
+                "mode": "reserved2",
+                "before": {"allow": {"groups": [420042]}},
+                "after": {"allow": {"groups": []}},
+                "targets": [GROUP],
+                "requiresExistingLedger": true,
+                "observedEpochsV1": {GROUP: generation(OLD_TOKEN)}
+            }],
+            "restoreAccessV1": {
+                "binding": ledger::mint_id("restore-"),
+                "destinationLedger": inv.ledger,
+                "source": {"inventory": inv, "epochs": {GROUP: generation(OLD_TOKEN)}},
+                "duties": {}
+            },
+            "stops": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = revoke_if_current_for_repair(&context, GROUP, OLD_TOKEN, Some(&old_turn.id)).unwrap();
+    let social = crate::conversation_state::read_document(&context).unwrap();
+    let conv = &social["conversations"][GROUP];
+    assert_eq!(conv["bootstrapSent"], json!(false), "{conv}");
+    assert!(conv.get("engineHandover").is_none(), "{conv}");
+    assert!(conv.get("pendingWakeRepair").is_none(), "{conv}");
+
+    // Negative: mismatched restored observedEpochsV1 preserves init state and sets pendingWakeRepair.
+    let (root, context) = admitted("restore observedEpochsV1 mismatches");
+    let e2 = ensure_or_rotate_agent_token(&context, GROUP, true).unwrap();
+    let t2 = ledger::Recorder::begin(
+        &context,
+        GROUP,
+        "harness",
+        "mention",
+        &generation(&e2),
+        &[],
+        None,
+    )
+    .unwrap();
+    mutate_social_state_for(&context, |doc| {
+        doc["conversations"][GROUP]["bootstrapSent"] = json!(true);
+        doc["conversations"][GROUP]["engineHandover"] = json!({"reason": "replacement"});
+        Ok(())
+    })
+    .unwrap();
+    let inv = ledger::access::inventory(&context, false).unwrap();
+    let file = root.0.join("data").join(PENDING_REVOCATIONS);
+    std::fs::write(
+        &file,
+        json!({
+            "pending": [{
+                "id": ledger::mint_id("revoke-"),
+                "why": "access-revoked",
+                "mode": "reserved2",
+                "before": {"allow": {"groups": [420042]}},
+                "after": {"allow": {"groups": []}},
+                "targets": [GROUP],
+                "requiresExistingLedger": true,
+                "observedEpochsV1": {GROUP: generation(OLD_TOKEN)}
+            }],
+            "restoreAccessV1": {
+                "binding": ledger::mint_id("restore-"),
+                "destinationLedger": inv.ledger,
+                "source": {"inventory": inv, "epochs": {GROUP: generation(&e2)}},
+                "duties": {}
+            },
+            "stops": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = revoke_if_current_for_repair(&context, GROUP, &e2, Some(&t2.id)).unwrap();
+    let social = crate::conversation_state::read_document(&context).unwrap();
+    let conv = &social["conversations"][GROUP];
+    assert_eq!(conv["bootstrapSent"], json!(true), "{conv}");
+    assert!(conv.get("engineHandover").is_some(), "{conv}");
+    assert!(conv.get("pendingWakeRepair").is_some(), "{conv}");
+}
+
+#[test]
 fn historical_repair_a12_joint_busy_ledger_pause_unknown_epoch_update_allows_repair() {
     use crate::social_state::{finish_pending_revocations, generation};
     use crate::turn_ledger as ledger;
@@ -3848,6 +3980,52 @@ fn historical_repair_a12_joint_busy_ledger_allows_preexisting_hold_but_blocks_la
     assert!(!failures.is_empty(), "later hold after rotation must conflict");
     assert!(!ledger::has_ended_hold(&context, GROUP, "later-held").unwrap());
     assert!(!pending(&root).is_empty());
+}
+
+#[test]
+fn historical_repair_a12_joint_busy_ledger_second_outage_preserves_prior_inventory() {
+    use crate::social_state::{finish_pending_revocations, generation, revoke};
+    use crate::turn_ledger as ledger;
+
+    let (root, context) = admitted("busy ledger second outage");
+    let old_turn = ledger::Recorder::begin(
+        &context,
+        GROUP,
+        "harness",
+        "mention",
+        &generation(OLD_TOKEN),
+        &[],
+        None,
+    )
+    .unwrap();
+    let writer = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(conversation_scope_change(&context, GROUP, "remove").unwrap_err().0, 500);
+    assert!(pending(&root)[0].get("priorInventoryV1").is_some());
+    let rotated = revoke(&context, GROUP, OLD_TOKEN).unwrap().unwrap();
+    assert!(!rotated.is_empty());
+    writer.execute_batch("ROLLBACK").unwrap();
+    drop(writer);
+
+    let (db, saved) = obstruct_ledger(&root);
+    let (_, failures) = finish_pending_revocations(&context).unwrap();
+    assert!(!failures.is_empty(), "{failures:?}");
+    assert!(
+        pending(&root)[0].get("priorInventoryV1").is_some(),
+        "second outage must keep priorInventoryV1: {}",
+        pending(&root)[0]
+    );
+    assert!(pending(&root)[0].get("observedEpochsV1").is_none());
+
+    std::fs::remove_dir(&db).unwrap();
+    std::fs::rename(saved, db).unwrap();
+    let (_, failures) = finish_pending_revocations(&context).unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(
+        ledger::read_turn(&context, &old_turn.id).unwrap().unwrap().state,
+        ledger::State::Cancelled
+    );
+    assert!(pending(&root).is_empty());
 }
 
 #[test]

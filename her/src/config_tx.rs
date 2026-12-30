@@ -775,7 +775,7 @@ impl PendingAccess {
         extra: &[&str],
         observation: social_state::access::LedgerObservation,
     ) -> Result<Self, CommitError> {
-        let mode = social_state::mode_checked(context)?;
+        let mode = social_state::mode_stamp_now(context)?.mode;
         let affinity = AffinityScopeSync::prepare(context, before, mode, before, after, extra)
             .map_err(SocialError::Unavailable)?;
         let record = begin_checked_access_change(context, before, after, reason, observation)?;

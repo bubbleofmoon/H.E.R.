@@ -1212,12 +1212,14 @@ impl Conversation {
         let token = fresh_agent_token();
         self.token_raw = Some(Value::String(token.clone()));
         self.clear_pending_wake_repair();
+        self.remove_field("revocationFence");
         token
     }
 
     #[cfg(test)]
     pub(crate) fn set_token(&mut self, token: impl Into<String>) {
         self.token_raw = Some(Value::String(token.into()));
+        self.remove_field("revocationFence");
     }
 
     pub(crate) fn ensure_token(&mut self) -> String {

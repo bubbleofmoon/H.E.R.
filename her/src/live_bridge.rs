@@ -2965,6 +2965,18 @@ pub(crate) async fn run(
                         })
                         .await
                         .map_err(|e| e.to_string())?;
+                        if matches!(outcome, crate::schedule::OwnerApprovalOutcome::Pending(_)) {
+                            let deferred_key = replayed_event_key.unwrap_or(inbound_key);
+                            let _ = journal
+                                .requeue_unsubmitted(
+                                    vec![deferred_key.clone()],
+                                    now_ms() as i64,
+                                )
+                                .await;
+                            hold_state.remember_admission(&deferred_key, orig_adm.as_ref());
+                            hold_state.retry_history(deferred_key, routed.clone());
+                            continue;
+                        }
                         // A rejected Admin command cannot be retried as a mailbox
                         // answer with the event's older owner configuration.
                         if routed.mode == crate::config::Mode::ClosedAgent

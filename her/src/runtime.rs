@@ -1252,6 +1252,55 @@ impl RuntimeContext {
         })
     }
 
+    pub(crate) fn write_feedback_once(&self, contents: &[u8]) -> Result<(), OnceWriteError> {
+        let file = crate::feedback::FILE;
+        let resolve_err = |error: String| {
+            if transient_read_resolve(cfg!(windows), &error) {
+                OnceWriteError::Retry
+            } else {
+                OnceWriteError::Fatal
+            }
+        };
+        let target = self
+            .resolve_path_detailed(RuntimeArea::Data, file, PathIntent::WriteFile)
+            .map_err(resolve_err)?;
+        self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            .map_err(resolve_err)?;
+        let staged = crate::guarded_file::stage_once(&target, &mut &contents[..]).map_err(|e| {
+            match e {
+                crate::guarded_file::Failure::Io { error, .. }
+                    if transient_read_io(cfg!(windows), &error) =>
+                {
+                    OnceWriteError::Retry
+                }
+                _ => OnceWriteError::Fatal,
+            }
+        })?;
+        self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            .map_err(resolve_err)?;
+        Self::validate_atomic_temp(&staged).map_err(|_| OnceWriteError::Fatal)?;
+        staged
+            .commit(&mut || {
+                self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            })
+            .map_err(|e| match e {
+                crate::guarded_file::Failure::Io { class, error }
+                    if class != "dir/sync" && transient_read_io(cfg!(windows), &error) =>
+                {
+                    OnceWriteError::Retry
+                }
+                crate::guarded_file::Failure::Refused(msg)
+                    if transient_read_resolve(cfg!(windows), &msg) =>
+                {
+                    OnceWriteError::Retry
+                }
+                _ => OnceWriteError::Fatal,
+            })?;
+        self.resolve_path_detailed(RuntimeArea::Data, file, PathIntent::ReadFile)
+            .map_err(resolve_err)?;
+        Ok(())
+    }
+
     fn write_data_once_with(
         &self,
         file: &str,
@@ -1407,6 +1456,50 @@ impl RuntimeContext {
         crate::guarded_fs::remove_protected_file_with(&path, || {
             self.remove_file(RuntimeArea::Data, name)
         })
+    }
+
+    pub(crate) fn rename_file_once(
+        &self,
+        area: RuntimeArea,
+        from: &str,
+        to: &str,
+    ) -> Result<(), OnceRenameError> {
+        let resolve = |relative: &str, intent: PathIntent| -> Result<PathBuf, OnceRenameError> {
+            self.resolve_path_detailed(area, relative, intent)
+                .map_err(|error| {
+                    if transient_read_resolve(cfg!(windows), &error) {
+                        OnceRenameError::Retry
+                    } else {
+                        OnceRenameError::Fatal
+                    }
+                })
+        };
+        let source = resolve(from, PathIntent::ReadFile)?;
+        let target = resolve(to, PathIntent::WriteFile)?;
+        let recheck_source = resolve(from, PathIntent::ReadFile)?;
+        let recheck_target = resolve(to, PathIntent::WriteFile)?;
+        if recheck_source != source || recheck_target != target {
+            return Err(OnceRenameError::Fatal);
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(_) => return Err(OnceRenameError::AlreadyExists),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if transient_read_io(cfg!(windows), &error) => {
+                return Err(OnceRenameError::Retry);
+            }
+            Err(_) => return Err(OnceRenameError::Fatal),
+        }
+        match rename_no_replace(&source, &target) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && error.raw_os_error() == Some(183)) =>
+            {
+                Err(OnceRenameError::AlreadyExists)
+            }
+            Err(error) if transient_read_io(cfg!(windows), &error) => Err(OnceRenameError::Retry),
+            Err(_) => Err(OnceRenameError::Fatal),
+        }
     }
 
     pub fn rename_file(
@@ -2096,6 +2189,17 @@ enum ReadAttemptError {
 pub(crate) enum OptionalTextNoWaitError {
     Retry(&'static str),
     Fatal(&'static str),
+}
+
+pub(crate) enum OnceWriteError {
+    Retry,
+    Fatal,
+}
+
+pub(crate) enum OnceRenameError {
+    AlreadyExists,
+    Retry,
+    Fatal,
 }
 
 const READ_CONFLICT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);

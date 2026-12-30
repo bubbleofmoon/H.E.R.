@@ -598,8 +598,8 @@ pub(crate) fn capture_affinity_generation(
 ) -> Result<Option<i64>, String> {
     let _gate = acquire_config_gate(context).map_err(|e| e.into_http().1)?;
     let cfg = context.load_config().map_err(|e| e.to_string())?;
-    let mode = mode_checked(context).map_err(|e| e.into_http().1)?;
-    if !scope_admitted(&cfg, mode, key) {
+    let mode = mode_stamp_now(context).map_err(|e| e.into_http().1)?.mode;
+    if !participation_admitted(&cfg, mode, key) {
         return Ok(None);
     }
     store
@@ -3599,16 +3599,6 @@ fn read_record(context: &RuntimeContext) -> Result<Value, String> {
         })
 }
 
-fn write_record_field(context: &RuntimeContext, field: &str, value: Value) -> Result<(), String> {
-    let mut record = read_record(context)?;
-    record[field] = value;
-    publish_record(context, &record)
-}
-
-fn write_pending_revocations(context: &RuntimeContext, pending: &[Value]) -> Result<(), String> {
-    write_record_field(context, "pending", Value::Array(pending.to_vec()))
-}
-
 fn canonical_targets(targets: &Value) -> bool {
     targets.as_array().is_some_and(|keys| {
         keys.iter().all(|key| {
@@ -3648,6 +3638,7 @@ fn entry_targets(entry: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn pending_revocations(context: &RuntimeContext) -> Result<Vec<Value>, String> {
     pending_entries(&read_record(context)?)
 }
@@ -3721,8 +3712,8 @@ pub(crate) fn begin_checked_access_change(
     why: &str,
     observation: access::LedgerObservation,
 ) -> Result<Option<String>, SocialError> {
-    let current_mode = mode_checked(context)?;
-    let record = read_record(&context.without_read_retries()).map_err(SocialError::Unavailable)?;
+    let current_mode = mode_stamp_now(context)?.mode;
+    let mut record = read_record(&context.without_read_retries()).map_err(SocialError::Unavailable)?;
     let mut pending = pending_entries(&record).map_err(SocialError::Unavailable)?;
     if !pending.is_empty() || record.get("restoreAccessV1").is_some() || record.get("memoryRestoreV1").is_some() {
         return Err(SocialError::Unavailable("pending access repair must finish first".into()));
@@ -3738,7 +3729,8 @@ pub(crate) fn begin_checked_access_change(
     });
     access::record_prior_inventory(context, &mut entry, current_mode, observation)?;
     pending.push(entry);
-    write_pending_revocations(context, &pending).map_err(|e| {
+    record["pending"] = Value::Array(pending);
+    publish_record(context, &record).map_err(|e| {
         SocialError::Unavailable(format!(
             "the access change was not recorded, nothing was written: {e}"
         ))
@@ -3751,9 +3743,11 @@ pub(crate) fn forget_access_change(
     id: &Option<String>,
 ) -> Result<(), String> {
     let Some(id) = id else { return Ok(()) };
-    let mut pending = pending_revocations(context)?;
+    let mut record = read_record(&context.without_read_retries())?;
+    let mut pending = pending_entries(&record)?;
     pending.retain(|entry| entry["id"].as_str() != Some(id.as_str()));
-    write_pending_revocations(context, &pending)
+    record["pending"] = Value::Array(pending);
+    publish_record(context, &record)
 }
 
 pub(crate) fn finish_access_change(
@@ -5362,7 +5356,7 @@ mod tests {
             assert!(saved.item(&first.id).unwrap().unwrap().paused_by_mode);
             assert_eq!(saved.item(&resume.id).unwrap().unwrap().status, ItemStatus::Active);
             assert_eq!(saved.item(&later.id).unwrap().unwrap(), later);
-            assert_eq!(saved.pending_approvals().unwrap(), [new.clone()]);
+            assert_eq!(saved.pending_approvals().unwrap(), std::slice::from_ref(&new));
         }
         set_mode(&reopened, "mimic", None, None).unwrap();
         crate::turn_recovery::recover_history_pass(&reopened).unwrap();

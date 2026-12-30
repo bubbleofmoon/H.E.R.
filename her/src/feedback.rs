@@ -50,34 +50,66 @@ fn acquire(context: &RuntimeContext) -> Result<Gate, Failure> {
     }
 }
 
-/// Moves a damaged store aside (same directory, atomic rename) and returns the backup name. A
-/// backup that cannot be made is an error: the damaged bytes are never overwritten unsaved.
-fn quarantine(context: &RuntimeContext) -> Result<(), Failure> {
-    let stamp = crate::local_time::utc_stamp();
-    for attempt in 0..100 {
-        let name = if attempt == 0 { format!("{FILE}.corrupt-{stamp}") } else { format!("{FILE}.corrupt-{stamp}-{attempt}") };
-        let renamed = context.rename_file(RuntimeArea::Data, FILE, &name);
-        match renamed {
-            Ok(()) => return Ok(()),
-            Err(error) if error == "runtime destination already exists" => continue,
-            Err(_) => break,
+enum AttemptError {
+    Retry,
+    Fail(Failure),
+}
+
+fn retry_feedback<T>(mut op: impl FnMut() -> Result<T, AttemptError>) -> Result<T, Failure> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(AttemptError::Fail(error)) => return Err(error),
+            Err(AttemptError::Retry) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(AttemptError::Retry) => return Err(unavailable()),
         }
     }
-    Err((503, "feedback store is damaged and could not be backed up; it was left unchanged".to_string()))
+}
+
+/// Moves a damaged store aside (same directory, atomic rename) without sleeping under gates.
+fn quarantine_once(context: &RuntimeContext) -> Result<(), AttemptError> {
+    let stamp = crate::local_time::utc_stamp();
+    for attempt in 0..100 {
+        let name = if attempt == 0 {
+            format!("{FILE}.corrupt-{stamp}")
+        } else {
+            format!("{FILE}.corrupt-{stamp}-{attempt}")
+        };
+        match context.rename_file_once(RuntimeArea::Data, FILE, &name) {
+            Ok(()) => return Ok(()),
+            Err(crate::runtime::OnceRenameError::AlreadyExists) => continue,
+            Err(crate::runtime::OnceRenameError::Retry) => return Err(AttemptError::Retry),
+            Err(crate::runtime::OnceRenameError::Fatal) => break,
+        }
+    }
+    Err(AttemptError::Fail((
+        503,
+        "feedback store is damaged and could not be backed up; it was left unchanged".to_string(),
+    )))
 }
 
 /// Entries of the store, JS `readFeedbackEntries`: a missing file is an empty list; a file that is
-/// not a JSON array is moved aside as a backup and also reads as empty. An I/O error other than
-/// "not found" is refused rather than guessed at.
-fn read_locked(context: &RuntimeContext) -> Result<Vec<Value>, Failure> {
-    let text = match context.read_optional_text(RuntimeArea::Data, FILE) {
+/// not a JSON array is moved aside as a backup and also reads as empty. One-shot I/O only.
+fn read_locked_once(context: &RuntimeContext) -> Result<Vec<Value>, AttemptError> {
+    let text = match context.read_optional_text_no_wait(RuntimeArea::Data, FILE) {
         Ok(Some(text)) => Some(text),
         Ok(None) => return Ok(Vec::new()),
+        Err(crate::runtime::OptionalTextNoWaitError::Retry(_)) => {
+            return Err(AttemptError::Retry);
+        }
         // Unreadable as text: damaged (not UTF-8) only if the bytes themselves can be read.
-        Err(_) => match context.read_file(RuntimeArea::Data, FILE) {
-            Ok(_) => None,
-            Err(_) => return Err(unavailable()),
-        },
+        Err(crate::runtime::OptionalTextNoWaitError::Fatal("runtime file is invalid")) => {
+            match context.without_read_retries().read_file(RuntimeArea::Data, FILE) {
+                Ok(_) => None,
+                Err(_) => return Err(AttemptError::Fail(unavailable())),
+            }
+        }
+        Err(crate::runtime::OptionalTextNoWaitError::Fatal(_)) => {
+            return Err(AttemptError::Fail(unavailable()));
+        }
     };
     if let Some(text) = &text {
         let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
@@ -85,50 +117,62 @@ fn read_locked(context: &RuntimeContext) -> Result<Vec<Value>, Failure> {
             return Ok(list);
         }
     }
-    quarantine(context)?;
+    quarantine_once(context)?;
     Ok(Vec::new())
 }
 
-fn write_locked(context: &RuntimeContext, list: &[Value]) -> Result<(), Failure> {
+fn write_locked_once(context: &RuntimeContext, list: &[Value]) -> Result<(), AttemptError> {
     let mut text = serde_json::to_string_pretty(&Value::Array(list.to_vec()))
-        .map_err(|e| (500, format!("serialize feedback: {e}")))?;
+        .map_err(|e| AttemptError::Fail((500, format!("serialize feedback: {e}"))))?;
     text.push('\n');
     context
-        .write_atomic(RuntimeArea::Data, FILE, text.as_bytes())
-        .map_err(|_| (500, "feedback store write failed; the entry was not saved".to_string()))
+        .write_feedback_once(text.as_bytes())
+        .map_err(|error| match error {
+            crate::runtime::OnceWriteError::Retry => AttemptError::Retry,
+            crate::runtime::OnceWriteError::Fatal => AttemptError::Fail((
+                500,
+                "feedback store write failed; the entry was not saved".to_string(),
+            )),
+        })
 }
 
 /// `GET /api/socialV2/feedback`.
 pub fn read(context: &RuntimeContext) -> Result<Vec<Value>, Failure> {
-    let _gate = acquire(context)?;
-    read_locked(context)
+    retry_feedback(|| {
+        let _gate = acquire(context).map_err(AttemptError::Fail)?;
+        read_locked_once(context)
+    })
 }
 
 /// Take the feedback gate before the nonblocking authority check. The returned guard
-/// protects publication and drops before the caller logs or notifies the owner.
+/// protects publication and drops before the caller logs, sleeps for retry, or notifies the owner.
 pub(crate) fn append<'a>(
     context: &'a RuntimeContext,
     mut entry: Value,
-    authorize: impl FnOnce() -> Result<Option<crate::runtime::AuthorityGuard<'a>>, Failure>,
+    mut authorize: impl FnMut() -> Result<Option<crate::runtime::AuthorityGuard<'a>>, Failure>,
 ) -> Result<(), Failure> {
     if let Some(message) = entry.get("message").and_then(Value::as_str).map(str::to_string) {
         entry["message"] = json!(crate::activity::redact(context, &message));
     }
-    let _gate = acquire(context)?;
-    let _authority = authorize()?;
-    let mut list = read_locked(context)?;
-    list.push(entry);
-    if list.len() > MAX_ENTRIES {
-        let excess = list.len() - MAX_ENTRIES;
-        list.drain(0..excess);
-    }
-    write_locked(context, &list)
+    retry_feedback(|| {
+        let _gate = acquire(context).map_err(AttemptError::Fail)?;
+        let _authority = authorize().map_err(AttemptError::Fail)?;
+        let mut list = read_locked_once(context)?;
+        list.push(entry.clone());
+        if list.len() > MAX_ENTRIES {
+            let excess = list.len() - MAX_ENTRIES;
+            list.drain(0..excess);
+        }
+        write_locked_once(context, &list)
+    })
 }
 
 /// `POST /api/socialV2/feedback-clear`: the operator's reset.
 pub fn clear(context: &RuntimeContext) -> Result<(), Failure> {
-    let _gate = acquire(context)?;
-    write_locked(context, &[])
+    retry_feedback(|| {
+        let _gate = acquire(context).map_err(AttemptError::Fail)?;
+        write_locked_once(context, &[])
+    })
 }
 
 /// JS `Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)`.

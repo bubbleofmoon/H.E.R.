@@ -1755,8 +1755,13 @@ pub(crate) fn resolve_owner_approval_command(
     let Ok(_gate) = crate::social_state::acquire_config_gate(context) else {
         return OwnerApprovalOutcome::Reply("⚠️ 系统繁忙，请稍后再试。".to_string());
     };
-    let Ok(current) = crate::social_state::mode_stamp_now(context) else {
-        return OwnerApprovalOutcome::NotCommand;
+    let current = match crate::social_state::mode_stamp_now(context) {
+        Ok(current) => current,
+        Err(
+            crate::social_state::SocialError::Storage(_)
+            | crate::social_state::SocialError::Unavailable(_),
+        ) => return OwnerApprovalOutcome::Pending("owner mode is unavailable".to_string()),
+        Err(_) => return OwnerApprovalOutcome::NotCommand,
     };
     if &current != admitted {
         return OwnerApprovalOutcome::NotCommand;
@@ -2734,6 +2739,39 @@ mod tests {
         drop(busy);
         assert!(matches!(result, Err(StoreError::Unavailable(_))));
         assert!(elapsed < Duration::from_secs(1), "approval retried under the outer lock: {elapsed:?}");
+    }
+
+    #[test]
+    fn owner_approval_command_returns_pending_on_unreadable_mode_and_not_command_on_retired() {
+        let fixture = Fixture::new();
+        let context = fixture.context();
+        let admitted = crate::social_state::mode_stamp_now(&context).unwrap();
+        let cfg = serde_json::json!({ "ownerQQ": "42", "allow": { "private": [42] } });
+        let mode_path = fixture.0.join("data/mode.json");
+        std::fs::create_dir(&mode_path).unwrap();
+        let outcome = resolve_owner_approval_command(
+            &context,
+            &cfg,
+            &admitted,
+            "private:42",
+            "42",
+            "/approve req-1",
+        );
+        std::fs::remove_dir(&mode_path).unwrap();
+        assert!(
+            matches!(outcome, OwnerApprovalOutcome::Pending(_)),
+            "unreadable mode.json must return Pending, got {outcome:?}"
+        );
+        std::fs::write(&mode_path, r#"{"mode":"reserved"}"#).unwrap();
+        let retired = resolve_owner_approval_command(
+            &context,
+            &cfg,
+            &admitted,
+            "private:42",
+            "42",
+            "/approve req-1",
+        );
+        assert_eq!(retired, OwnerApprovalOutcome::NotCommand);
     }
 
     #[test]

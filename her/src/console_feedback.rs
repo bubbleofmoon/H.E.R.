@@ -79,6 +79,7 @@ fn post_inner(
     // cutting the copy retained in feedback, diagnostics or owner notices.
     let safe_message = crate::text_util::truncate_text(&crate::activity::redact(context, &raw), max_length as i64);
     let mut approved = None;
+    let mut rate_checked = false;
     crate::feedback::append(
         context,
         json!({
@@ -108,8 +109,11 @@ fn post_inner(
             } else {
                 None
             };
-            if !crate::feedback::allow(&scope_of(context), &key, now_ms()) {
-                return Err((429, "触发反馈频率上限，请稍后再试".to_string()));
+            if !rate_checked {
+                if !crate::feedback::allow(&scope_of(context), &key, now_ms()) {
+                    return Err((429, "触发反馈频率上限，请稍后再试".to_string()));
+                }
+                rate_checked = true;
             }
             Ok(authority)
         },

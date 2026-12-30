@@ -326,7 +326,7 @@ impl PendingLedger {
 
     /// Only a durable local marker can authorize this step. Keep the
     /// interaction lock, take social then transport authority without waits.
-    fn invalidate(&self, context: &RuntimeContext) -> Result<(), String> {
+    fn invalidate(&self, context: &RuntimeContext, entry_id: &str) -> Result<(), String> {
         let unavailable = "session invalidation unavailable";
         let gate = crate::conversation_state::try_acquire(context).map_err(|_| unavailable)?;
         let mut doc = ConversationState::for_runtime(&context.without_read_retries())
@@ -338,6 +338,12 @@ impl PendingLedger {
                 continue;
             };
             if invalidate_epoch(&mut conv, epoch) {
+                if let Some(new_epoch) = conv.generation() {
+                    conv.set_field(
+                        "revocationFence",
+                        json!({ "id": entry_id, "epoch": new_epoch }),
+                    );
+                }
                 doc.set_conversation(key, conv);
                 changed = true;
             }
@@ -350,9 +356,12 @@ impl PendingLedger {
         Ok(())
     }
 
-    fn unavailable(&self, context: &RuntimeContext) -> String {
+    fn unavailable(&self, context: &RuntimeContext, entry_id: &str) -> String {
         let keys = self.original_epochs.keys().cloned().collect::<Vec<_>>().join(", ");
-        let detail = self.invalidate(context).err().unwrap_or_else(|| "access ledger unavailable".into());
+        let detail = self
+            .invalidate(context, entry_id)
+            .err()
+            .unwrap_or_else(|| "access ledger unavailable".into());
         if keys.is_empty() { detail } else { format!("{keys}: {detail}") }
     }
 }
@@ -422,19 +431,31 @@ fn restore_source_matches_epoch(
     let Some(source) = restored.source.inventory.as_ref() else {
         return false;
     };
-    if awaiting_target(entry, key) {
+    let Ok(observed) = observed_epochs(entry) else {
+        return false;
+    };
+    if let Some(obs) = &observed {
+        if obs
+            .iter()
+            .any(|(k, ep)| restored.source.epochs.get(k) != ep.as_ref())
+        {
+            return false;
+        }
+    }
+    let deferred = entry.get("deferredEpochsV1").is_some();
+    let delayed = awaiting_target(entry, key);
+    if deferred || delayed {
         let has_stop = stops.iter().any(|(k, _)| k == key);
         let live_matches = restored.source.live.get(key).is_some_and(|proof| {
             proof.epoch == rotating_epoch
                 && stops.iter().any(|(k, session)| k == key && session == &proof.session)
         });
-        if (has_stop && !live_matches)
-            || source.turns.iter().any(|(k, _, ep)| k == key && ep != rotating_epoch)
-        {
+        if has_stop && !live_matches {
             return false;
         }
     }
-    true
+    !((delayed || deferred || observed.is_some())
+        && source.turns.iter().any(|(k, _, ep)| k == key && ep != rotating_epoch))
 }
 
 fn entry_mode_no_wait(
@@ -533,21 +554,14 @@ pub(crate) fn pending_revokes_epoch(
             continue;
         }
         if let Some(r) = &restored {
-            if entry.get("observedEpochsV1").is_none()
-                && entry.get("deferredEpochsV1").is_none()
-                && entry.get("requiresExistingLedger").is_none()
-                && entry.get("requiresLegacyLedger").is_none()
-            {
-                let targeted = if entry_targets(entry).iter().any(|t| t == &key) {
-                    true
-                } else {
-                    entry_mode_no_wait(context, entry)?
-                        .is_some_and(|mode| losing_access(entry, mode, &key))
-                };
-                if targeted && restore_source_matches_epoch(entry, r, &stops, &key, rotating_epoch)
-                {
-                    return Ok(true);
-                }
+            let targeted = if entry_targets(entry).iter().any(|t| t == &key) {
+                true
+            } else {
+                entry_mode_no_wait(context, entry)?
+                    .is_some_and(|mode| losing_access(entry, mode, &key))
+            };
+            if targeted && restore_source_matches_epoch(entry, r, &stops, &key, rotating_epoch) {
+                return Ok(true);
             }
         }
     }
@@ -563,24 +577,56 @@ pub(super) fn prepare_outage(
         return Ok(());
     }
     let prior = PriorInventory::parse(entry)?;
-    if let Some(hint) = &prior {
-        let mut selected = BTreeSet::from_iter(entry_targets(entry));
-        selected.extend(hint.epochs.keys().cloned());
-        entry["targets"] = json!(selected);
-    }
     let first = entry.get("pendingLedgerV1").is_none()
         && entry.get("requiresExistingLedger").is_none()
         && entry.get("requiresLegacyLedger").is_none();
+    if let Some(mut hint) = prior {
+        let mut selected = BTreeSet::from_iter(entry_targets(entry));
+        selected.extend(hint.epochs.keys().cloned());
+        entry["targets"] = json!(selected);
+        if first && !inventory.requires_existing_ledger && !inventory.requires_legacy_ledger {
+            return Ok(());
+        }
+        let immediate = first
+            && fresh
+            && inventory.sessions_unavailable
+            && inventory.requires_existing_ledger;
+        if !immediate {
+            // Preserve prior holds and turn_order across subsequent ledger outages
+            // so a legitimate cancel-rotation can still reconcile once readable.
+            if inventory.requires_existing_ledger && hint.sqlite == Presence::Missing {
+                hint.sqlite = Presence::Unknown;
+            }
+            if inventory.requires_legacy_ledger && hint.legacy == Presence::Missing {
+                hint.legacy = Presence::Unknown;
+            }
+            entry["priorInventoryV1"] = serde_json::to_value(hint).map_err(|_| INVALID)?;
+            PriorInventory::parse(entry)?;
+            return Ok(());
+        }
+        // Only a fresh outage with unreadable sessions upgrades into pendingLedgerV1.
+        let mut epochs: Epochs = BTreeMap::new();
+        for key in entry_targets(entry) {
+            let original = hint.epochs.get(&key).cloned();
+            epochs.entry(key).or_insert(original);
+        }
+        entry.as_object_mut().ok_or(INVALID)?.remove("priorInventoryV1");
+        if inventory.requires_legacy_ledger || hint.legacy != Presence::Missing {
+            entry["requiresLegacyLedger"] = json!(true);
+        }
+        entry["pendingLedgerV1"] = json!(PendingLedger { original_epochs: epochs });
+        PendingLedger::parse(entry)?;
+        return Ok(());
+    }
     if first && !inventory.requires_existing_ledger && !inventory.requires_legacy_ledger {
         return Ok(());
     }
-    let immediate = entry.get("pendingLedgerV1").is_some()
-        || (first && fresh && prior.is_some() && inventory.sessions_unavailable && inventory.requires_existing_ledger);
+    let immediate = entry.get("pendingLedgerV1").is_some();
     // An interrupted historical change has no pre-commit observation.
     // Keep the source requirement and selection while social is unreadable.
     // Capture the first complete social inventory once under admission exclusion.
     let deferred = entry.get("deferredEpochsV1").is_some()
-        || (first && prior.is_none() && inventory.epochs.is_none());
+        || (first && inventory.epochs.is_none());
     let waiting = deferred && entry.get("observedEpochsV1").is_none();
     let mut epochs: Epochs = match entry.get("pendingLedgerV1") {
         Some(raw) => serde_json::from_value::<PendingLedger>(raw.clone()).map_err(|_| INVALID)?.original_epochs,
@@ -591,20 +637,19 @@ pub(super) fn prepare_outage(
     };
     // The first successful inventory can add ledger-only keys. Never
     // capture a token from a later inventory as the original credential.
-    let issued = prior.as_ref().map(|hint| &hint.epochs).or(inventory.epochs.as_ref());
+    let issued = inventory.epochs.as_ref();
     for key in entry_targets(entry) {
         let original = issued.filter(|_| first || waiting).and_then(|map| map.get(&key)).cloned();
         epochs.entry(key).or_insert(original);
     }
-    entry.as_object_mut().ok_or(INVALID)?.remove("priorInventoryV1");
-    if inventory.requires_legacy_ledger || prior.as_ref().is_some_and(|hint| hint.legacy != Presence::Missing) {
+    if inventory.requires_legacy_ledger {
         entry["requiresLegacyLedger"] = json!(true);
     }
     if immediate {
         entry["pendingLedgerV1"] = json!(PendingLedger { original_epochs: epochs });
         PendingLedger::parse(entry)?;
     } else {
-        if inventory.requires_existing_ledger || prior.as_ref().is_some_and(|hint| hint.sqlite != Presence::Missing) {
+        if inventory.requires_existing_ledger {
             entry["requiresExistingLedger"] = json!(true);
         }
         if deferred {
@@ -1179,6 +1224,7 @@ pub(super) fn apply(
     let complete = candidates.failures.is_empty();
     let first = pending.first().ok_or(INVALID)?;
     let outage = PendingLedger::parse(first)?;
+    let first_id = first["id"].as_str().map(str::to_owned);
     let (prior_outage, prior_holds, prior_turn_order) = if outage.is_none() {
         match PriorInventory::parse(first)? {
             Some(prior) => {
@@ -1199,7 +1245,7 @@ pub(super) fn apply(
     };
     let published = outage.as_ref().filter(|_| restored.is_none());
     if let Some(marker) = published.filter(|_| !complete) {
-        return Err(marker.unavailable(context));
+        return Err(marker.unavailable(context, first_id.as_deref().unwrap_or_default()));
     }
     if candidates.requires_existing_ledger || candidates.requires_legacy_ledger {
         return Err("access ledger unavailable".into());
@@ -1233,7 +1279,7 @@ pub(super) fn apply(
     // A vanished ledger can look empty to both readers. The guarded writer
     // still refuses creation. A published local credential fence survives it.
     let inv = ledger::inventory(context, bound).map_err(|_| match published {
-        Some(marker) => marker.unavailable(context),
+        Some(marker) => marker.unavailable(context, first_id.as_deref().unwrap_or_default()),
         None => "access ledger unavailable".to_owned(),
     })?;
     let memory = MemoryView::read(context).map_err(|_| "affinity inventory unavailable")?;
@@ -1353,11 +1399,22 @@ pub(super) fn apply(
                     {
                         return Err(conflict.into());
                     }
-                } else if restored.is_none()
-                    && prior != observed_epoch
-                    && (prior.is_none() || candidates.live.contains_key(&key))
-                {
-                    return Err(conflict.into());
+                } else if restored.is_none() && prior != observed_epoch {
+                    let fence_matches = observed_epoch.as_deref().is_some_and(|now_ep| {
+                        doc.conversation(&key).is_some_and(|conv| {
+                            conv.field("revocationFence").is_some_and(|fence| {
+                                fence["id"].as_str() == entry["id"].as_str()
+                                    && fence["epoch"].as_str() == Some(now_ep)
+                            })
+                        })
+                    });
+                    if prior.is_none()
+                        || observed_epoch.is_none()
+                        || candidates.live.contains_key(&key)
+                        || !fence_matches
+                    {
+                        return Err(conflict.into());
+                    }
                 }
                 prior
             } else {
@@ -1455,6 +1512,12 @@ pub(super) fn apply(
         record["restoreAccessV1"] = serde_json::to_value(r).map_err(|_| INVALID)?;
     }
     publish_record(context, record)?;
+    let entry_ids: HashSet<String> = record["pending"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
     let mut boundaries = Vec::new();
     for ((entry, frozen), reset_policy) in record["pending"]
         .as_array()
@@ -1499,16 +1562,9 @@ pub(super) fn apply(
     }
     let cutoffs = ledger::commit(context, &inv.ledger, &boundaries)
         .map_err(|_| "ledger boundaries unavailable")?;
+    invalidate_targets(context, &unique, &entry_ids)?;
     let mut fence = Vec::new();
     for (key, (target, why)) in &unique {
-        if let Some(epoch) = &target.original_epoch {
-            ConversationState::for_runtime(context)
-                .update_existing(key, |conv| {
-                    invalidate_epoch(conv, epoch);
-                    Ok(())
-                })
-                .map_err(|_| "session invalidation unavailable")?;
-        }
         let seq = cutoffs.get(key).copied();
         if seq.is_none() && (restored.is_none() || target.original_epoch.is_some()) {
             return Err(INVALID.into());
@@ -1544,4 +1600,44 @@ pub(super) fn apply(
         finish_affinity(context, &fence)?;
     }
     Ok(unique.into_keys().collect())
+}
+
+fn invalidate_targets(
+    context: &RuntimeContext,
+    unique: &BTreeMap<String, (Target, String)>,
+    entry_ids: &HashSet<String>,
+) -> Result<(), String> {
+    let unavailable = "session invalidation unavailable";
+    if unique.values().all(|(target, _)| target.original_epoch.is_none()) {
+        return Ok(());
+    }
+    let gate = crate::conversation_state::try_acquire(context).map_err(|_| unavailable)?;
+    let mut doc = ConversationState::for_runtime(&context.without_read_retries())
+        .read_document()
+        .map_err(|_| unavailable)?;
+    let mut changed = false;
+    for (key, (target, _)) in unique {
+        let (Some(epoch), Some(mut conv)) = (&target.original_epoch, doc.conversation(key)) else {
+            continue;
+        };
+        let mut conv_changed = invalidate_epoch(&mut conv, epoch);
+        if conv
+            .field("revocationFence")
+            .and_then(|fence| fence["id"].as_str())
+            .is_some_and(|id| entry_ids.contains(id))
+        {
+            conv.remove_field("revocationFence");
+            conv_changed = true;
+        }
+        if conv_changed {
+            doc.set_conversation(key, conv);
+            changed = true;
+        }
+    }
+    if changed {
+        let bytes = crate::conversation_state::console_document_bytes(&doc.into_value())
+            .map_err(|_| unavailable)?;
+        context.write_social_once(&gate, &bytes).map_err(|_| unavailable)?;
+    }
+    Ok(())
 }

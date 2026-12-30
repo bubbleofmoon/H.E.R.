@@ -1128,7 +1128,7 @@ fn stop_and_replace(
             Some(crate::turn_ledger::snapshot_retaining_access(context).map_err(Step::Refused)?)
         }
         ReplaceMode::Forward { memory_only, .. } if !*memory_only => {
-            Some(crate::turn_ledger::snapshot_live(context)?)
+            Some(crate::turn_ledger::snapshot_live(context).map_err(Step::Refused)?)
         }
         ReplaceMode::Rollback { pair: Some((_, persisted)) } => Some((*persisted).clone()),
         _ => None,
@@ -2936,6 +2936,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn historical_repair_full_restore_refuses_corrupt_live_access_metadata() {
+        let f = Fixture::new();
+        let context = f.context();
+        let config = f.0.join("config/config.json");
+        let mut cfg = context.load_config().unwrap();
+        cfg["backup"] = json!({"includeState": true});
+        fs::write(&config, cfg.to_string()).unwrap();
+        let archive = f.backup();
+        crate::turn_ledger::record_reset(&context, "private:11", None).unwrap();
+        let ledger = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
+        ledger
+            .execute(
+                "INSERT OR REPLACE INTO turn_ledger_meta(key, value) VALUES('access-ledger', 'not-valid')",
+                [],
+            )
+            .unwrap();
+        drop(ledger);
+        let before = fs::read(&config).unwrap();
+        let plan = preview(&context, &archive, false).unwrap();
+        let mut control = FakeControl::default();
+        let err = execute_with(
+            &context,
+            &archive,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut control,
+        )
+        .unwrap_err();
+        assert!(!err.contains("pre-restore backup restored"), "{err}");
+        assert!(
+            !f.0.join("data").join(RECOVERY_INTENT).exists(),
+            "refused restore must not leave RECOVERY_INTENT behind"
+        );
+        assert_eq!(fs::read(&config).unwrap(), before);
     }
 
     #[test]

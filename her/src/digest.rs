@@ -71,7 +71,7 @@ pub(crate) fn scope_admitted(
     mode: crate::config::Mode,
     key: &str,
 ) -> Result<bool, String> {
-    if !crate::social_state::scope_admitted(cfg, mode, key) {
+    if !crate::social_state::participation_admitted(cfg, mode, key) {
         return Ok(false);
     }
     if mode == crate::config::Mode::Mimic {

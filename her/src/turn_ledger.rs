@@ -2125,7 +2125,9 @@ fn snapshot_live_from_conn(conn: &Connection) -> Result<LiveSnapshot, String> {
 }
 
 pub(crate) fn snapshot_live(context: &RuntimeContext) -> Result<LiveSnapshot, String> {
-    snapshot_live_with(context, open_read_only_migrated, false)
+    let live = snapshot_live_with(context, open_read_only_migrated, false)?;
+    access::validate_metadata_snapshot(&live)?;
+    Ok(live)
 }
 
 /// A state-excluding restore keeps the destination's pending policies.
