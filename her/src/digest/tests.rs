@@ -2343,3 +2343,38 @@ fn legacy_digest_reproves_the_original_after_inference() {
     assert_eq!(cursor(&root, key, "msg"), None);
     assert!(rows(&root).is_empty());
 }
+
+#[test]
+fn mimic_allow_all_when_empty_does_not_admit_digest_or_affinity_capture() {
+    use crate::config::Mode;
+    let (root, context) = fixture(
+        Some("mimic"),
+        json!({
+            "consoleToken": "digest-unit",
+            "allow": { "groups": [] },
+            "allowAllWhenEmpty": true,
+            "socialV2": { "enabled": true }
+        }),
+        "http://127.0.0.1:1",
+    );
+    std::fs::write(
+        root.0.join("data/social-v2.json"),
+        r#"{"paused":false,"conversations":{}}"#,
+    )
+    .unwrap();
+    let cfg = context.load_config().unwrap();
+    assert!(!scope_admitted(&context, &cfg, Mode::Mimic, "group:12345").unwrap());
+    let store = open_store(&context, &cfg).unwrap();
+    store.mark_scope_active("group:12345").unwrap();
+    assert_eq!(
+        crate::social_state::capture_affinity_generation(&context, &store, "group:12345").unwrap(),
+        None
+    );
+    std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+    assert!(scope_admitted(&context, &cfg, Mode::ChatOnly, "group:12345").unwrap());
+    assert!(
+        crate::social_state::capture_affinity_generation(&context, &store, "group:12345")
+            .unwrap()
+            .is_some()
+    );
+}

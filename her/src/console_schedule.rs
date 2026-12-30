@@ -194,8 +194,7 @@ fn list(context: &RuntimeContext, cfg: &Value, api_override: Option<&TasksApi>) 
     };
     let now = crate::parity_clock::now_ms();
     let store = ScheduleStore::new(context);
-    let entries = store.entries(&jobs, now).map_err(store_error)?;
-    let pending_approvals = store.pending_approvals().map_err(store_error)?;
+    let (entries, pending_approvals) = store.entries_and_approvals(&jobs, now).map_err(store_error)?;
     let zone = crate::local_time::configured_zone(cfg);
     let current = crate::local_time::at(now, &zone);
     Ok((200, json!({
@@ -215,7 +214,8 @@ fn create(caller: front::AdminCaller<'_>, req: &Request) -> Reply {
         .ok_or((400, "会话标识无效".to_string()))?;
     let text = fields.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
     let _authority = caller.gate()?;
-    let cfg = selected_config_for_handler(context)?;
+    let selection = crate::social_state::mode_stamp_now(context).map_err(|error| error.into_http())?;
+    let cfg = crate::schedule::reminder_config(context, &selection).map_err(store_error)?;
     let at = optional_time(&fields, &cfg)
         .map_err(store_error)?
         .ok_or((400, "提醒时间无效".to_string()))?;
@@ -235,7 +235,9 @@ fn create(caller: front::AdminCaller<'_>, req: &Request) -> Reply {
         _ => None,
     }, "targetName 必须是文字")?.flatten();
     let new = NewItem { creator: Creator::Owner, conversation, text, at, repeat, target_user_id, target_name };
-    let item = ScheduleStore::new(context).create(new, crate::parity_clock::now_ms()).map_err(store_error)?;
+    let item = ScheduleStore::new(context)
+        .create_in(&selection, &cfg, new, crate::parity_clock::now_ms())
+        .map_err(store_error)?;
     Ok((200, json!({"ok": true, "item": item})))
 }
 
@@ -314,9 +316,13 @@ fn item_action(caller: front::AdminCaller<'_>, id: &str, action: &str, fields: &
         return Err((409, UNSUPPORTED.to_string()));
     }
     let _authority = caller.gate()?;
-    let change = if action == "edit" {
-        let cfg = selected_config_for_handler(context)?;
-        ItemChange {
+    let selection =
+        crate::social_state::mode_stamp_now(context).map_err(|error| error.into_http())?;
+    let store = ScheduleStore::new(context);
+    let now = crate::parity_clock::now_ms();
+    let item = if action == "edit" {
+        let cfg = crate::schedule::reminder_config(context, &selection).map_err(store_error)?;
+        let change = ItemChange {
             text: optional(fields, "text", |v| v.as_str().map(str::to_string), "提醒内容必须是文字")?,
             at: optional_time(fields, &cfg).map_err(store_error)?,
             repeat: optional(fields, "repeat", |v| serde_json::from_value::<Repeat>(v.clone()).ok(), "重复设置无效")?,
@@ -331,18 +337,15 @@ fn item_action(caller: front::AdminCaller<'_>, id: &str, action: &str, fields: &
                 Value::String(s) => Some(if s.trim().is_empty() { None } else { Some(s.clone()) }),
                 _ => None,
             }, "targetName 必须是文字")?,
-        }
+        };
+        store.update_item_for(&selection, id, change, now, None)
     } else {
-        ItemChange::default()
-    };
-    let store = ScheduleStore::new(context);
-    let now = crate::parity_clock::now_ms();
-    let item = match action {
-        "pause" => store.set_item_paused(id, true),
-        "resume" => store.set_item_paused(id, false),
-        "cancel" => store.cancel(id, now),
-        "run" => store.run_now(id),
-        _ => store.update_item(id, change, now),
+        match action {
+            "pause" | "resume" => store.set_item_paused_in(&selection, id, action == "pause"),
+            "cancel" => store.cancel_for(&selection, id, now, None),
+            "run" => store.run_now_in(&selection, id),
+            _ => return Err((409, UNSUPPORTED.to_string())),
+        }
     }
     .map_err(store_error)?;
     Ok((200, json!({"ok": true, "id": format!("item:{id}"), "item": item})))
@@ -358,9 +361,9 @@ fn approval_action(caller: front::AdminCaller<'_>, id: &str, action: &str) -> Re
     let now = crate::parity_clock::now_ms();
     let selection = crate::social_state::mode_stamp_now(context).map_err(|error| error.into_http())?;
     if action == "approve" {
-        let cfg = context.load_config_in_mode(Some(selection.mode)).map_err(|error| (503, error.to_string()))?;
+        let cfg = crate::schedule::reminder_config(context, &selection).map_err(store_error)?;
         let (approval, item) = store
-            .approve_group_approval(id, selection.mode, &cfg, now)
+            .approve_group_approval(id, &selection, &cfg, now)
             .map_err(store_error)?;
         Ok((200, json!({
             "ok": true,
@@ -369,7 +372,7 @@ fn approval_action(caller: front::AdminCaller<'_>, id: &str, action: &str) -> Re
             "item": item
         })))
     } else {
-        let approval = store.deny_group_approval(id, now).map_err(store_error)?;
+        let approval = store.deny_group_approval(id, &selection, now).map_err(store_error)?;
         Ok((200, json!({
             "ok": true,
             "id": format!("approval:{id}"),
@@ -791,6 +794,60 @@ mod tests {
         fn drop(&mut self) {
             self.release();
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn reminder_owner_item_actions_propagate_one_immediate_mode_diagnostic() {
+        use crate::runtime::MODE_READ_TEST_HOOK;
+        use crate::schedule::{Creator, NewItem, Repeat};
+
+        struct Restore(Option<Box<dyn FnMut(Duration)>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                MODE_READ_TEST_HOOK.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        let fixture = Fixture::new("item-mode");
+        let context = &fixture.context;
+        let now = crate::parity_clock::now_ms();
+        let item = ScheduleStore::new(context)
+            .create(
+                NewItem {
+                    creator: Creator::Owner,
+                    conversation: "private:7001".into(),
+                    text: "fixture".into(),
+                    at: now + 120_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        let file = context.data_dir().join(crate::schedule::STORE_FILE);
+        let original = std::fs::read(&file).unwrap();
+        for doc in [r#"{"mode":"reserved"}"#, "{broken"] {
+            std::fs::write(context.data_dir().join("mode.json"), doc).unwrap();
+            let expected = crate::social_state::mode_stamp_now(context)
+                .unwrap_err()
+                .into_http();
+            for action in ["edit", "pause", "resume", "cancel", "run"] {
+                let waits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let record = waits.clone();
+                let _restore = Restore(MODE_READ_TEST_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move |wait| record.borrow_mut().push(wait))))
+                }));
+                let result = item_action(
+                    front::AdminCaller::new(context),
+                    &item.id,
+                    action,
+                    &serde_json::Map::new(),
+                );
+                assert_eq!(*waits.borrow(), [Duration::ZERO]);
+                assert_eq!(std::fs::read(&file).unwrap(), original);
+                assert_eq!(result.unwrap_err(), expected, "{action}");
+            }
         }
     }
 

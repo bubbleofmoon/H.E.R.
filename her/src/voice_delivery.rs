@@ -19,7 +19,7 @@ use crate::settings::{
     VOICE_TTS_TEXT_LANG, VOICE_TTS_TIMEOUT_MS,
 };
 use crate::social_state::{
-    access_allowed, canonical_key, is_js_trim_char, js_number_coercion, js_string, mode_checked,
+    access_allowed, canonical_key, is_js_trim_char, js_number_coercion, js_string, mimic_admitted, mode_checked,
     now_ms as social_now_ms, parse_key, projection_session_allowed, silent_blocks_send, token_ok,
     SocialError,
 };
@@ -877,7 +877,7 @@ pub(crate) fn list_voices(
         if !token_ok(context, key, token).map_err(SocialError::into_http)? {
             return Err((403, "agent token 无效".to_string()));
         }
-        if !projection_session_allowed(cfg, key) {
+        if !projection_session_allowed(cfg, key) || !mimic_admitted(cfg, key) {
             return Err((403, "目标会话未被当前运行模式放行".to_string()));
         }
         if !send_voice_tool_enabled(cfg) {
@@ -995,6 +995,8 @@ enum Failure {
     Plain(String),
     /// Definite local or gateway refusal (#46 mute): 403, never unknown delivery.
     Refused(String),
+    /// The final authority check stopped the request after the attempt was recorded.
+    Cancelled(u16, String),
     Outcome {
         outcome: &'static str,
         message: String,
@@ -1007,6 +1009,7 @@ impl Failure {
         match self {
             Failure::Plain(message) => (500, json!({ "ok": false, "error": message })),
             Failure::Refused(message) => (403, json!({ "ok": false, "error": message })),
+            Failure::Cancelled(status, message) => (status, json!({ "ok": false, "error": message })),
             Failure::Outcome {
                 outcome,
                 message,
@@ -1052,8 +1055,11 @@ fn reserved2_voice_guard(
         return Err(cancelled());
     }
     let mode = mode_checked(context).map_err(|_| cancelled())?;
-    if mode != crate::config::Mode::Mimic || !access_allowed(cfg, mode, key) {
+    if mode != crate::config::Mode::Mimic {
         return Err(cancelled());
+    }
+    if !mimic_admitted(cfg, key) {
+        return Err((403, SEND_CANCELLED_MESSAGE.to_string()));
     }
     if silent_blocks_send(context, cfg, key).map_err(|_| cancelled())? {
         return Err(cancelled());
@@ -1141,13 +1147,8 @@ fn send_processed(
     let external_send_path = voice::plain_path(send_path).map_err(Failure::Plain)?;
     let _chain = crate::recorded_send::send_chain();
     if let Some(epoch) = args.guard_epoch {
-        reserved2_voice_guard(context, args.key, epoch).map_err(|(status, message)| {
-            if status == 403 {
-                Failure::Refused(message)
-            } else {
-                Failure::Plain(message)
-            }
-        })?;
+        reserved2_voice_guard(context, args.key, epoch)
+            .map_err(|(status, message)| Failure::Cancelled(status, message))?;
     }
     let ob = delivery.onebot(context, cfg).map_err(Failure::Plain)?;
     let target = if args.kind == "private" {
@@ -1185,7 +1186,24 @@ fn send_processed(
         kind: args.kind,
         id_s: args.id_s,
     };
-    let outcome = ob.send_record_outcome(&target, &external_send_path);
+    let outcome = if let Some(epoch) = args.guard_epoch {
+        let submission = crate::recorded_send::guarded_submission(
+            context,
+            || reserved2_voice_guard(context, args.key, epoch),
+            || ob.transmit_record(&target, &external_send_path, Duration::from_secs(60)),
+        );
+        match submission {
+            Ok(pending) => pending.and_then(crate::onebot::PendingResponse::outcome),
+            Err((status, message)) => {
+                if let Err(error) = recorded.cancelled(0, Some(&message)) {
+                    return Err(Failure::Cancelled(503, format!("语音未发送，取消记录写入失败：{error}")));
+                }
+                return Err(Failure::Cancelled(status, message));
+            }
+        }
+    } else {
+        ob.send_record_outcome(&target, &external_send_path)
+    };
     let settled = recorded.settle(0, attempt_ms, outcome, &history, Proof::Segment("record"), &[]);
     if let Some(error) = &settled.record_error {
         crate::safe_println!("[voice] send outbox record failed: {error}");
@@ -1574,7 +1592,7 @@ fn admit_ai_voice(
             "会话标识格式有误，群聊需写 group:<群ID>，单聊需写 private:<账号>",
         ));
     };
-    if id <= 0 || !access_allowed(cfg, crate::config::Mode::Mimic, &key) {
+    if id <= 0 || !mimic_admitted(cfg, &key) {
         return Err(err(403, "目标会话未被当前运行模式放行"));
     }
     let storage_key = match canonical_key(&key) {
@@ -1724,6 +1742,13 @@ fn tts_fallback_to_text(
     delivery: &dyn VoiceDeliveryAdapter,
 ) -> SayVoiceOutcome {
     crate::voice_tts::record_event(context, failure.outcome(), failure.log_reason());
+    // Synthesis can outlive participation. A fallback is a new submission, so the
+    // original token and current service grant must still authorize it.
+    if let Err((status, message)) =
+        reserved2_voice_guard(context, &admitted.storage_key, &token_epoch(&admitted.token))
+    {
+        return SayVoiceOutcome::err(status, message);
+    }
     let req = TextFallbackRequest {
         storage_key: &admitted.storage_key,
         kind: &admitted.kind,
@@ -1945,6 +1970,9 @@ pub(crate) fn say_voice(
         Ok(sent) => sent,
         Err(Failure::Refused(message)) => {
             return SayVoiceOutcome::err(403, message);
+        }
+        Err(Failure::Cancelled(status, message)) => {
+            return SayVoiceOutcome::err(status, message);
         }
         Err(Failure::Outcome {
             outcome: "unknown",
@@ -2289,6 +2317,135 @@ mod tests {
             emotion: None,
             verify: Some(false),
             readback: false,
+        }
+    }
+
+    #[test]
+    fn service_loss_final_mimic_entry_blocks_agent_voice_listing_and_preserves_operator_access() {
+        let key = "private:7001";
+        let token = "fixture-voice-list-agent";
+        let (root, context, _) = setup_say_voice_fixture("withdraw-voice-list", token, None, false);
+        let path = root.0.join("config/config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["allowAllWhenEmpty"] = json!(true);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let before = context.load_config().unwrap();
+        let agent = ListVoicesRequest { key, agent_token: token, probe: false };
+        let operator = ListVoicesRequest { key, agent_token: "", probe: false };
+        assert!(list_voices(&context, &before, &agent).is_ok());
+        crate::settings::apply(&context, "allow.private", &json!([]), "administrator", "console").unwrap();
+        let reopened = RuntimeContext::from_root(&root.0).unwrap();
+        let after = reopened.load_config().unwrap();
+        assert_eq!(after.pointer("/rollout/rustGroups"), before.pointer("/rollout/rustGroups"));
+        assert!(!crate::social_state::inbound_admitted(&after, key));
+        assert!(crate::social_state::session_allowed(&after, key));
+        assert!(token_ok(&reopened, key, token).unwrap());
+        assert!(list_voices(&reopened, &after, &operator).is_ok());
+        assert!(matches!(list_voices(&reopened, &after, &agent), Err((403, _))));
+    }
+
+    #[test]
+    fn service_loss_replay_voice_pre_attempt_cancellation_never_records_a_technical_failure() {
+        struct Withdraw<'a>(&'a RuntimeContext, bool);
+        impl Synthesizer for Withdraw<'_> {
+            fn synthesize(&self, _: &SynthesizeRequest, _: Instant) -> Result<Vec<u8>, TtsFailure> {
+                if self.1 {
+                    crate::conversation_state::update_raw(self.0, |doc| {
+                        doc["paused"] = json!(true);
+                        Ok(())
+                    }).unwrap();
+                } else {
+                    crate::social_state::ensure_or_rotate(self.0, "group:9100", true).unwrap();
+                }
+                Ok(pcm_wav(1))
+            }
+        }
+        for paused in [false, true] {
+            let token = "fixture-before-voice";
+            let (root, context, cfg) = setup_say_voice_fixture("pre-attempt-voice", token, Some(true), false);
+            let peer = MemoryOneBot::new();
+            let outcome = say_voice(
+                &context, &cfg, &say_req("group:9100", token, "pending"),
+                Some(&Withdraw(&context, paused)), &MemoryVoiceDelivery::new(peer.clone()),
+            );
+            assert_eq!(outcome.status, 409);
+            assert!(!outcome.delivery_unknown);
+            assert!(peer.calls().is_empty());
+            let reopened = RuntimeContext::from_root(&root.0).unwrap();
+            assert!(crate::send_outbox::read_records(&reopened).unwrap().is_empty());
+            let log = crate::recovery_log::page(&reopened, &crate::run_record::Query::default()).unwrap();
+            assert!(!log.records.iter().any(|record| record.event == "voice-tts"),
+                "a permission cancellation was recorded as a technical failure, paused={paused}");
+        }
+    }
+
+    #[test]
+    fn service_loss_transport_stops_synthesized_voice_during_the_attempt_without_fallback() {
+        use crate::recorded_send::service_fixture;
+        let key = "group:9100";
+        let token = "fixture-voice-attempt";
+        let (root, context, _) = setup_say_voice_fixture("withdraw-at-send", token, Some(true), false);
+        let cfg = set_setting(&context, "rollout.rustGroups", json!([key]));
+        let peer = MemoryOneBot::new();
+        let delivery = MemoryVoiceDelivery::new(peer.clone());
+        let outcome = service_fixture::withdraw_during_attempt(&context, 0, || {
+            let synth = FakeSynth::ok(pcm_wav(1));
+            say_voice(&context, &cfg, &say_req(key, token, "pending"), Some(&synth), &delivery)
+        });
+        assert_eq!(peer.count("send_group_msg"), 0, "withdrawn voice or fallback reached the gateway");
+        assert_eq!(outcome.status, 403);
+        assert!(!outcome.delivery_unknown);
+        let reopened = RuntimeContext::from_root(&root.0).unwrap();
+        let rows = crate::send_outbox::read_records(&reopened).unwrap();
+        assert_eq!(rows[0]["kind"], "voice");
+        assert_eq!(rows.iter().map(|row| row["k"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["intent", "attempt", "cancelled"]);
+    }
+
+    #[test]
+    fn service_loss_during_synthesis_stops_voice_and_text_without_rewriting_receipts() {
+        struct Withdraw<'a>(&'a RuntimeContext, bool);
+        impl Synthesizer for Withdraw<'_> {
+            fn synthesize(&self, _: &SynthesizeRequest, _: Instant) -> Result<Vec<u8>, TtsFailure> {
+                crate::settings::reset(self.0, "rollout.rustGroups", "administrator").unwrap();
+                if self.1 { Ok(pcm_wav(1)) } else { Err(TtsFailure::Refused) }
+            }
+        }
+
+        for successful_synthesis in [false, true] {
+            let key = "private:7001";
+            let token = "fixture-service-voice";
+            let (root, context, _) = setup_say_voice_fixture("withdraw-during-voice", token, Some(true), false);
+            let cfg = set_setting(&context, "rollout.rustGroups", json!([key]));
+            let bot = MemoryOneBot::new();
+            bot.push_reply("send_private_msg", MemoryReply::Ok(json!({"message_id":101})));
+            bot.push_reply("send_private_msg", MemoryReply::Unknown("receipt lost".into()));
+            bot.set_default_reply("get_friend_msg_history", MemoryReply::Ok(json!({"messages":[]})));
+            let delivery = MemoryVoiceDelivery::new(bot.clone());
+            let fallback = FakeSynth::err(TtsFailure::Refused);
+            let say = |text, synth: &dyn Synthesizer| {
+                say_voice(&context, &cfg, &say_req(key, token, text), Some(synth), &delivery)
+            };
+            assert_eq!(say("confirmed", &fallback).status, 200);
+            assert!(say("uncertain", &fallback).delivery_unknown);
+            let earlier = crate::send_outbox::read_records(&context).unwrap();
+            assert!(earlier.iter().any(|row| row["k"] == "confirmed"));
+            assert!(earlier.iter().any(|row| row["k"] == "unknown"));
+            assert_eq!(bot.count("send_private_msg"), 2);
+
+            let rejected = say("withdrawn", &Withdraw(&context, successful_synthesis));
+            let reopened = RuntimeContext::from_root(&root.0).unwrap();
+            let after = reopened.load_config().unwrap();
+            assert_eq!(after["rollout"]["rustGroups"], json!([]));
+            assert_eq!(crate::social_state::token(&reopened, key).unwrap().as_deref(), Some(token));
+            assert_eq!(bot.count("send_private_msg"), 2, "revoked voice or text was submitted");
+            assert_eq!(rejected.status, 403);
+            assert!(!rejected.delivery_unknown);
+            let next = say_voice(&reopened, &after, &say_req(key, token, "new"), Some(&fallback), &delivery);
+            assert_eq!(next.status, 403);
+            assert_eq!(fallback.call_count(), 2);
+            assert_eq!(bot.count("send_private_msg"), 2);
+            assert!(crate::send_outbox::read_records(&reopened).unwrap() == earlier);
         }
     }
 

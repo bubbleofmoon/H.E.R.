@@ -31,11 +31,12 @@ const TURN_BUDGET_ENDED: &str = "turnBudgetEnded";
 const CLOSING_SEEN_CONFIRMED_AT: &str = "closingSeenConfirmedAt";
 const CLOSING_MISSES: &str = "closingMisses";
 const PENDING_WAKE_ROLLBACK: &str = "pendingWakeRollback";
+const PENDING_WAKE_REPAIR: &str = "pendingWakeRepair";
 const UNANSWERED_REACH_OUTS: &str = "unansweredReachOuts";
 const LAST_REACH_OUT_TARGET: &str = "lastReachOutTarget";
 const REACH_OUT_PENDING: &str = "reachOutPending";
 
-const WAKE_LIFECYCLE_FIELDS: [&str; 17] = [
+const WAKE_LIFECYCLE_FIELDS: [&str; 18] = [
     ENGAGED_AT,
     PRE_SLEEP_WAIT_SATISFIED_AT,
     PRE_SLEEP_WAIT_OBSERVED_AT,
@@ -50,6 +51,7 @@ const WAKE_LIFECYCLE_FIELDS: [&str; 17] = [
     CLOSING_SEEN_CONFIRMED_AT,
     CLOSING_MISSES,
     PENDING_WAKE_ROLLBACK,
+    PENDING_WAKE_REPAIR,
     UNANSWERED_REACH_OUTS,
     LAST_REACH_OUT_TARGET,
     REACH_OUT_PENDING,
@@ -155,6 +157,13 @@ pub(crate) fn num_of(v: Option<&Value>) -> i64 {
 pub(crate) fn token_epoch(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Non-reversible ownership marker persisted when recovery or turn cancellation rotates a token.
+pub(crate) fn wake_repair_marker(turn_id: &str, new_epoch: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("her-wake-repair:v1:{turn_id}:{new_epoch}").as_bytes());
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub(crate) fn token_epoch_matches(token: &str, epoch: &str) -> bool {
@@ -891,6 +900,25 @@ impl WakeLifecycleState {
         }
     }
 
+    pub(crate) fn pending_wake_repair(&self) -> Option<&str> {
+        self.fields
+            .get(PENDING_WAKE_REPAIR)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn set_pending_wake_repair(&mut self, marker: Option<String>) {
+        match marker.filter(|s| !s.is_empty()) {
+            Some(marker) => {
+                self.fields
+                    .insert(PENDING_WAKE_REPAIR.to_string(), Value::String(marker));
+            }
+            None => {
+                self.fields.remove(PENDING_WAKE_REPAIR);
+            }
+        }
+    }
+
     pub(crate) fn unanswered_reach_outs(&self) -> u32 {
         self.fields
             .get(UNANSWERED_REACH_OUTS)
@@ -1106,12 +1134,26 @@ impl Conversation {
     pub(crate) fn set_wake_config(&mut self, wc: WakeConfigRecord) {
         self.wake_config = Some(wc);
         self.wake_config_dirty = true;
+        self.clear_pending_wake_repair();
     }
 
     pub(crate) fn set_wake_config_value(&mut self, value: Value) {
         self.wake_config = WakeConfigRecord::from_value(&value);
         self.wake_config_raw = Some(value);
         self.wake_config_dirty = true;
+        self.clear_pending_wake_repair();
+    }
+
+    pub(crate) fn pending_wake_repair(&self) -> Option<&str> {
+        self.wake_lifecycle.pending_wake_repair()
+    }
+
+    pub(crate) fn set_pending_wake_repair(&mut self, marker: Option<String>) {
+        self.wake_lifecycle.set_pending_wake_repair(marker);
+    }
+
+    pub(crate) fn clear_pending_wake_repair(&mut self) {
+        self.wake_lifecycle.set_pending_wake_repair(None);
     }
 
     pub(crate) fn wake_lifecycle(&self) -> &WakeLifecycleState {
@@ -1169,12 +1211,15 @@ impl Conversation {
     pub(crate) fn rotate_token(&mut self) -> String {
         let token = fresh_agent_token();
         self.token_raw = Some(Value::String(token.clone()));
+        self.clear_pending_wake_repair();
+        self.remove_field("revocationFence");
         token
     }
 
     #[cfg(test)]
     pub(crate) fn set_token(&mut self, token: impl Into<String>) {
         self.token_raw = Some(Value::String(token.into()));
+        self.remove_field("revocationFence");
     }
 
     pub(crate) fn ensure_token(&mut self) -> String {
@@ -1424,20 +1469,30 @@ impl SocialDocument {
         self.conversations.insert(key.into(), conv.to_value());
     }
 
+    fn checked_generation(value: &Value) -> Result<Option<String>, String> {
+        let conv = value.as_object().ok_or("invalid conversation state")?;
+        match conv.get(AGENT_TOKEN) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(token)) => Ok((!token.is_empty()).then(|| token_epoch(token))),
+            Some(_) => Err("invalid conversation token".into()),
+        }
+    }
+
+    /// Partial access repair can still select valid siblings. Never treat
+    /// malformed state as evidence that this key had no credential.
+    pub(crate) fn session_generation(&self, key: &str) -> Result<Option<String>, String> {
+        match self.conversations.get(key) {
+            Some(value) => Self::checked_generation(value),
+            None => Ok(None),
+        }
+    }
+
     /// Inventory reads must not treat a malformed conversation or token as a revoked one.
     pub(crate) fn session_generations(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         let mut generations = std::collections::BTreeMap::new();
         for (key, value) in &self.conversations {
-            let Some(conv) = value.as_object() else {
-                return Err("invalid conversation state".into());
-            };
-            if let Some(value) = conv.get(AGENT_TOKEN).filter(|v| !v.is_null()) {
-                let Some(token) = value.as_str() else {
-                    return Err("invalid conversation token".into());
-                };
-                if !token.is_empty() {
-                    generations.insert(key.clone(), token_epoch(token));
-                }
+            if let Some(epoch) = Self::checked_generation(value)? {
+                generations.insert(key.clone(), epoch);
             }
         }
         Ok(generations)
@@ -1562,6 +1617,33 @@ impl<'a> ConversationState<'a> {
         self.update_inner(gate, key, || Conversation::new_with_config(cfg), f)
     }
 
+    /// A skipped wake must not republish the document. Only an explicit
+    /// administrator request can initialize a missing conversation here.
+    pub(crate) fn update_wake_locked<T>(
+        &self,
+        gate: &Gate,
+        key: &str,
+        initialize: Option<&Value>,
+        f: impl FnOnce(&SocialDocument, Option<&mut Conversation>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let context = self.context.without_read_retries();
+        let mut doc = ConversationState::for_runtime(&context).read_document()?;
+        let before = match doc.conversations.get(key) {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(Conversation::from_value(value)
+                .ok_or_else(|| (500, "runtime data is invalid".to_string()))?),
+        };
+        let mut conv = before.clone().or_else(|| initialize.map(Conversation::new_with_config));
+        let result = f(&doc, conv.as_mut())?;
+        if let Some(updated) = conv.filter(|updated| Some(updated) != before.as_ref()) {
+            doc.set_conversation(key, updated);
+            let bytes = console_document_bytes(&doc.into_value()).map_err(|error| (500, error))?;
+            context.write_social_once(gate, &bytes)
+                .map_err(|error| (503, format!("social-state/write: {error}")))?;
+        }
+        Ok(result)
+    }
+
     fn update_inner<T>(
         &self,
         gate: &Gate,
@@ -1646,15 +1728,95 @@ pub(crate) fn revoke_agent_token_if_current(
     key: &str,
     expected: &str,
 ) -> Result<Option<String>, String> {
-    ConversationState::for_runtime(context)
-        .update_existing(key, |conv| {
+    revoke_agent_token_if_current_for_repair(context, key, expected, None)
+}
+
+pub(crate) fn retry_pending_read_outside_gate<T, E>(
+    context: &RuntimeContext,
+    mut attempt: impl FnMut() -> Result<T, (bool, E)>,
+) -> Result<T, E> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err((true, _))
+                if context.retries_file_reads() && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err((_, error)) => return Err(error),
+        }
+    }
+}
+
+/// Compare and rotate under the same gate, optionally persisting a one-shot wake repair marker
+/// bound to `repair_turn_id` and the newly minted token epoch.
+pub(crate) fn apply_token_rotation_for_repair(
+    context: &RuntimeContext,
+    key: &str,
+    conv: &mut Conversation,
+    rotating_epoch: &str,
+    repair_turn_id: Option<&str>,
+    stamp_fence: bool,
+) -> Result<String, crate::social_state::access::PendingCheckError> {
+    let matched = crate::social_state::access::pending_revokes_epoch(context, key, rotating_epoch)?;
+    let replacement = conv.rotate_token();
+    match matched {
+        crate::social_state::access::PendingEpochMatch::Revoked { pending_ledger_id } => {
+            conv.wake_lifecycle_mut().set_bootstrap_sent(false);
+            conv.remove_field("engineHandover");
+            if stamp_fence {
+                if let Some(entry_id) = pending_ledger_id {
+                    conv.set_field(
+                        "revocationFence",
+                        json!({ "id": entry_id, "epoch": token_epoch(&replacement) }),
+                    );
+                }
+            }
+        }
+        crate::social_state::access::PendingEpochMatch::None => {
+            if let Some(turn_id) = repair_turn_id.filter(|id| !id.is_empty()) {
+                conv.set_pending_wake_repair(Some(wake_repair_marker(
+                    turn_id,
+                    &token_epoch(&replacement),
+                )));
+            }
+        }
+    }
+    Ok(replacement)
+}
+
+pub(crate) fn revoke_agent_token_if_current_for_repair(
+    context: &RuntimeContext,
+    key: &str,
+    expected: &str,
+    repair_turn_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let rotating_epoch = token_epoch(expected);
+    retry_pending_read_outside_gate(context, || {
+        let mut transient = false;
+        let result = ConversationState::for_runtime(context).update_existing(key, |conv| {
             if !conv.matches_token(expected) {
                 return Ok(None);
             }
-            Ok(Some(conv.rotate_token()))
-        })
-        .map(Option::flatten)
-        .map_err(|(_, message)| message)
+            apply_token_rotation_for_repair(
+                context,
+                key,
+                conv,
+                &rotating_epoch,
+                repair_turn_id,
+                true,
+            )
+            .map(Some)
+            .map_err(|error| {
+                transient = error.is_transient();
+                (503, error.message())
+            })
+        });
+        result.map_err(|error| (transient, error))
+    })
+    .map(Option::flatten)
+    .map_err(|(_, message)| message)
 }
 
 /// Return the token now in force, initializing a missing record or rotating when requested.
@@ -1663,15 +1825,33 @@ pub(crate) fn ensure_or_rotate_agent_token(
     key: &str,
     rotate: bool,
 ) -> Result<String, String> {
-    ConversationState::for_runtime(context)
-        .update_or_init(key, |conv| {
+    retry_pending_read_outside_gate(context, || {
+        let mut transient = false;
+        let result = ConversationState::for_runtime(context).update_or_init(key, |conv| {
             if rotate {
-                Ok(conv.rotate_token())
+                if let Some(rotating_epoch) = conv.generation() {
+                    apply_token_rotation_for_repair(
+                        context,
+                        key,
+                        conv,
+                        &rotating_epoch,
+                        None,
+                        false,
+                    )
+                    .map_err(|error| {
+                        transient = error.is_transient();
+                        (503, error.message())
+                    })
+                } else {
+                    Ok(conv.rotate_token())
+                }
             } else {
                 Ok(conv.ensure_token())
             }
-        })
-        .map_err(|(_, message)| message)
+        });
+        result.map_err(|error| (transient, error))
+    })
+    .map_err(|(_, message)| message)
 }
 
 pub(crate) fn read_active_tokens(context: &RuntimeContext) -> Result<Vec<String>, Failure> {
@@ -1705,14 +1885,147 @@ pub(crate) fn validate_startup_document(path: &Path) -> Result<(), &'static str>
 pub(crate) const PENDING_HISTORY_CLEAR: &str = "pendingHistoryClear";
 pub(crate) const PENDING_GLOBAL_RESET: &str = "pendingGlobalReset";
 
+pub(crate) struct ResetBoundary<'a> {
+    pub prior_root: &'a str,
+    pub ledger: crate::turn_ledger::GlobalResetSnapshot,
+    pub receipt_cutoff: i64,
+    pub journal_id: Option<&'a str>,
+    pub journal_file: Option<&'a str>,
+}
+
+const BOUND_RESET: &str = "reset-j1-";
+const FILE_BOUND_RESET: &str = "reset-j2-";
+const DECISION_BOUND_RESET: &str = "reset-j3-";
+
+// The ledger stores the epoch independently of the social document. Use a
+// typed tuple so key ordering and the mutable publication phase cannot affect
+// the commitment. Include the prior decision even when only reset rows remain.
+pub(crate) fn bound_reset_prefix(
+    prior_root: &str,
+    prior: &crate::turn_ledger::GlobalResetSnapshot,
+    cutoff: i64,
+    journal_id: &str,
+    file: Option<&str>,
+) -> Result<String, String> {
+    let binding = serde_json::to_vec(&(
+        prior_root,
+        &prior.latest,
+        prior.max_seq,
+        prior.had_ledger,
+        cutoff,
+        journal_id,
+        file,
+    )).map_err(|_| "invalid global reset boundary")?;
+    let digest = format!("{:x}", Sha256::digest(binding));
+    Ok(format!("{DECISION_BOUND_RESET}{}-", &digest[..24]))
+}
+
+// Pending j1 and j2 decisions committed only the journal selection.
+fn legacy_reset_prefix(cutoff: i64, journal_id: &str, file: Option<&str>) -> String {
+    let (version, binding) = match file {
+        Some(file) => (FILE_BOUND_RESET, format!("{cutoff}:{journal_id}:{file}")),
+        None => (BOUND_RESET, format!("{cutoff}:{journal_id}")),
+    };
+    let digest = format!("{:x}", Sha256::digest(binding));
+    format!("{version}{}-", &digest[..24])
+}
+
+pub(crate) struct PendingReset<'a> {
+    pub boundary: Option<ResetBoundary<'a>>,
+    pub epoch: &'a str,
+    pub at: i64,
+    pub wiped: bool,
+}
+
+pub(crate) fn pending_reset(state: &Value) -> Result<Option<PendingReset<'_>>, String> {
+    let Some(marker) = state.get(PENDING_GLOBAL_RESET) else {
+        return Ok(None);
+    };
+    const INVALID: &str = "invalid global reset marker";
+    let epoch = marker["resetEpoch"]
+        .as_str()
+        .filter(|epoch| !epoch.trim().is_empty())
+        .ok_or(INVALID)?;
+    let at = marker["resetAt"].as_i64().filter(|at| *at > 0).ok_or(INVALID)?;
+    let wiped = match marker.get("wiped") {
+        None => false,
+        Some(value) => value.as_bool().ok_or(INVALID)?,
+    };
+    if wiped && state["resetEpoch"].as_str() != Some(epoch) {
+        return Err(INVALID.into());
+    }
+    let boundary = if let Some(value) = marker.get("boundaryV1") {
+        let prior_root = value["priorRoot"].as_str().ok_or(INVALID)?;
+        let had_ledger = value["hadLedger"].as_bool().ok_or(INVALID)?;
+        let max_seq = value["priorGlobalSeq"].as_i64().filter(|n| *n >= 0).ok_or(INVALID)?;
+        let receipt_cutoff = value["receiptCutoff"].as_i64().filter(|n| *n >= 0).ok_or(INVALID)?;
+        let valid_file = |s: &str| s.strip_prefix("file-").is_some_and(|v| decode_digest::<32>(v).is_some());
+        let journal_file = match value.get("journalFile") {
+            Some(value) => Some(value.as_str().filter(|s| valid_file(s)).ok_or(INVALID)?),
+            None => None,
+        };
+        let journal_id = match value.get("journalId") {
+            Some(value) => {
+                let id = value.as_str().ok_or(INVALID)?;
+                let tagged = id.strip_prefix("journal-").is_some_and(|s| decode_digest::<12>(s).is_some());
+                if (journal_file.is_some() && !tagged)
+                    || !(tagged || valid_file(id) || (id == "absent" && receipt_cutoff == 0))
+                {
+                    return Err(INVALID.into());
+                }
+                Some(id)
+            }
+            None if journal_file.is_none() => None,
+            None => return Err(INVALID.into()),
+        };
+        let prior = &value["priorDecision"];
+        let latest = if prior.as_bool() == Some(false) {
+            None
+        } else {
+            let id = prior["epoch"].as_str().filter(|v| !v.trim().is_empty() && *v != epoch).ok_or(INVALID)?;
+            let seq = prior["seq"].as_i64().filter(|n| *n > 0 && *n == max_seq).ok_or(INVALID)?;
+            Some((seq, id.to_owned()))
+        };
+        if prior_root == epoch || (!had_ledger && max_seq != 0) {
+            return Err(INVALID.into());
+        }
+        let ledger = crate::turn_ledger::GlobalResetSnapshot { latest, max_seq, had_ledger };
+        if let Some(id) = journal_id {
+            let prefix = if epoch.starts_with(DECISION_BOUND_RESET) {
+                bound_reset_prefix(prior_root, &ledger, receipt_cutoff, id, journal_file)?
+            } else {
+                legacy_reset_prefix(receipt_cutoff, id, journal_file)
+            };
+            if !epoch.strip_prefix(&prefix).is_some_and(|suffix| decode_digest::<12>(suffix).is_some()) {
+                return Err(INVALID.into());
+            }
+        }
+        Some(ResetBoundary {
+            prior_root,
+            ledger,
+            receipt_cutoff,
+            journal_id,
+            journal_file,
+        })
+    } else {
+        None
+    };
+    if (epoch.starts_with(BOUND_RESET)
+        || epoch.starts_with(FILE_BOUND_RESET)
+        || epoch.starts_with(DECISION_BOUND_RESET))
+        && boundary.as_ref().is_none_or(|b| b.journal_id.is_none())
+    {
+        return Err(INVALID.into());
+    }
+    Ok(Some(PendingReset { epoch, at, wiped, boundary }))
+}
+
 fn published(state: Value) -> Result<Value, String> {
     if state.get(PENDING_HISTORY_CLEAR).is_some() {
         return Err("history clear is still in progress".into());
     }
-    if let Some(pending) = state.get(PENDING_GLOBAL_RESET) {
-        if pending.get("wiped").and_then(Value::as_bool) != Some(true) {
-            return Err("global reset is still in progress".into());
-        }
+    if pending_reset(&state)?.is_some_and(|pending| !pending.wiped) {
+        return Err("global reset is still in progress".into());
     }
     Ok(state)
 }

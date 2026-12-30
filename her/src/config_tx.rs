@@ -1,6 +1,7 @@
 //! Transactional configuration, live-setting, access-revocation, and audit-diff commits.
 //!
 //! Lock order (outermost to innermost, matching `restore.rs:373-378`):
+//! 0. Shared restore.lock for access changes and audit undo, including pre-edit repair.
 //! 1. `locks/console-credential.lock` (`console_auth::credential_mutation_gate` — full restore,
 //!    offline password CLI, `/api/console/token` rotation)
 //! 2. `locks/restore-writers.lock` (shared, taken by `memory_actions` before entering `config_tx`
@@ -17,7 +18,7 @@ use crate::conversation_state::{ConversationState, Gate};
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use crate::settings::{self, PolicyChange, PolicyReceipt, Setting};
 use crate::social_state::{
-    self, begin_access_change, canonical_key, config_write_error, default_stopper,
+    self, begin_checked_access_change, canonical_key, config_write_error, default_stopper,
     finish_access_change, finish_access_change_with, finish_pending_before_change,
     finish_pending_before_change_with, forget_access_change, js_id_list, js_string_or,
     live_restart, normalize_owner, normalized_id, policy_list, raw_config_for_write,
@@ -715,9 +716,12 @@ impl AffinityScopeSync {
         let mut revoked = Vec::new();
         let mut readmitted = Vec::new();
         for key in candidates {
-            let was = social_state::scope_admitted(before, old_mode, &key);
-            let now = social_state::scope_admitted(after, new_mode, &key);
-            if was && !now {
+            let was = social_state::participation_admitted(before, old_mode, &key);
+            let now = social_state::participation_admitted(after, new_mode, &key);
+            if (was && !now)
+                || (old_mode == new_mode
+                    && social_state::participation_lost(before, after, old_mode, &key))
+            {
                 revoked.push(key);
             } else if !was && now {
                 readmitted.push(key);
@@ -769,11 +773,12 @@ impl PendingAccess {
         after: &Value,
         reason: &str,
         extra: &[&str],
+        observation: social_state::access::LedgerObservation,
     ) -> Result<Self, CommitError> {
-        let mode = social_state::mode_checked(context)?;
+        let mode = social_state::mode_stamp_now(context)?.mode;
         let affinity = AffinityScopeSync::prepare(context, before, mode, before, after, extra)
             .map_err(SocialError::Unavailable)?;
-        let record = begin_access_change(context, before, after, reason)?;
+        let record = begin_checked_access_change(context, before, after, reason, observation)?;
         if let Some(sync) = &affinity {
             sync.mark_revoking_before_publish().map_err(|mut error| {
                 if let Err(cleanup) = forget_access_change(context, &record) {
@@ -862,13 +867,13 @@ pub(crate) fn commit_access_setting_change(
     change: &crate::settings::Change<'_>,
     commit: impl FnOnce() -> Result<Value, (u16, String)>,
 ) -> Result<Value, (u16, String)> {
-    let _restore_gate = crate::restore::writer_gate_shared(context)
+    let _restore_gate = crate::restore::access_lease(context)
         .map_err(SocialError::Unavailable)
         .map_err(SocialError::into_http)?;
     let interaction = crate::closed_agent::lock(context)
         .map_err(SocialError::Unavailable)
         .map_err(SocialError::into_http)?;
-    finish_pending_before_change(context, &interaction).map_err(SocialError::into_http)?;
+    let observation = finish_pending_before_change(context, &interaction).map_err(SocialError::into_http)?;
     let (before, after, mut reply, pending) = {
         let _gate = authority()?;
         let effective_before = context
@@ -885,6 +890,7 @@ pub(crate) fn commit_access_setting_change(
             &effective_after,
             "access-revoked",
             &[],
+            observation,
         )
         .map_err(CommitError::into_http)?;
         let reply = commit()
@@ -929,11 +935,11 @@ fn commit_access_lists(
     stopper: &Arc<dyn SessionStopper>,
     prepare: impl FnOnce(&Value) -> Result<Value, CommitError>,
 ) -> Result<CommitOutcome<AccessResult>, CommitError> {
-    let _restore = crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
+    let _restore = crate::restore::access_lease(context).map_err(SocialError::Unavailable)?;
     let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
     let mut repair = context.clone();
     repair.console_authority = None;
-    finish_pending_before_change_with(&repair, &interaction, tracker, stopper)?;
+    let observation = finish_pending_before_change_with(&repair, &interaction, tracker, stopper)?;
     let (before, mut value, pending, config_diff, cleanup_error) = {
         let _gate = acquire_gate(context)?;
         let raw = raw_config_object(context)?;
@@ -979,6 +985,7 @@ fn commit_access_lists(
             &effective,
             "access-revoked",
             scope.as_slice(),
+            observation,
         )?;
         #[cfg(test)]
         fire_before_access_publish(scope.unwrap_or("whitelist"));
@@ -1812,9 +1819,9 @@ fn commit_isolated_audit_undo(
 ) -> Result<CommitOutcome<Value>, CommitError> {
     let backups = validate_isolated_audit_backups(context, files)?;
     let _restore_gate =
-        crate::restore::writer_gate_shared(context).map_err(SocialError::Unavailable)?;
+        crate::restore::access_lease(context).map_err(SocialError::Unavailable)?;
     let interaction = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    finish_pending_before_change(context, &interaction)?;
+    let observation = finish_pending_before_change(context, &interaction)?;
     let (before, after, restored, settings_kept, publication, wake_error) = {
         let _gate = acquire_gate(context)?;
         let current = raw_config_object(context)?;
@@ -1858,7 +1865,7 @@ fn commit_isolated_audit_undo(
             .effective_config_with(&restored_config, &previewed)
             .map_err(|e| CommitError::plain(503, format!("读取恢复后的配置失败：{e}")))?;
         let access = if has_config || !previewed.is_empty() {
-            PendingAccess::prepare(context, &before, &after, "audit-undo", &[])?
+            PendingAccess::prepare(context, &before, &after, "audit-undo", &[], observation)?
         } else {
             PendingAccess {
                 record: None,
@@ -3307,6 +3314,154 @@ mod tests {
             )
         );
         assert_eq!(store.scope_update_count("group:99").unwrap(), 0);
+    }
+
+    #[test]
+    fn affinity_a12_joint_authority_across_owner_changes_and_last_mimic_entry() {
+        let (root, context) = fixture(
+            "a12-joint-affinity-owners",
+            json!({
+                "ownerQQ": 7001,
+                "allowAllWhenEmpty": true,
+                "allow": { "groups": [100], "private": [7001] }
+            }),
+        );
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let expected_gen = store
+            .current_admission_generation("group:100")
+            .unwrap()
+            .unwrap();
+        drop(store);
+
+        // Save an independent scoped setting on group:100.
+        let route_val = json!("fake-route");
+        crate::settings::edit_conversation(
+            &context,
+            "group:100",
+            "conversation.route",
+            Some(&route_val),
+            "administrator",
+            "console",
+            None,
+        )
+        .unwrap();
+
+        // Removing the last explicit Mimic entry while allowAllWhenEmpty:true remains must fence group:100.
+        commit_whitelist(
+            &context,
+            &json!({ "allow": { "groups": [], "private": [7001] }, "confirm": true }),
+        )
+        .unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        assert_eq!(store.current_admission_generation("group:100").unwrap(), None);
+        let outcome = store
+            .apply_automated_affinity_update(
+                "1001",
+                "group:100",
+                "turn-a12-last-mimic",
+                5,
+                expected_gen,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
+        drop(store);
+
+        // Re-admit group:100 explicitly with service coverage and a scoped setting,
+        // then withdraw service coverage only.
+        commit_whitelist(
+            &context,
+            &json!({ "allow": { "groups": [100], "private": [7001] }, "confirm": true }),
+        )
+        .unwrap();
+        crate::settings::edit_conversation(
+            &context,
+            "group:100",
+            "conversation.route",
+            Some(&route_val),
+            "administrator",
+            "console",
+            None,
+        )
+        .unwrap();
+        let (svc_add_status, svc_add_body) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({
+                "setting": "rollout.rustGroups",
+                "value": ["group:100"],
+                "confirm": true
+            })),
+        );
+        assert_eq!(svc_add_status, 200, "service add failed: {svc_add_body}");
+        let (status, body) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({
+                "setting": "rollout.rustGroups",
+                "value": [],
+                "confirm": true
+            })),
+        );
+        assert_eq!(status, 200, "service-only drop failed: {body}");
+        assert!(social_state::inbound_admitted(&context.load_config().unwrap(), "group:100"));
+        assert!(!social_state::mimic_admitted(&context.load_config().unwrap(), "group:100"));
+        let view = crate::settings::conversation_view(&context, &["group:100".to_string()]).unwrap();
+        let row = view["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["conversation"] == "group:100")
+            .expect("group:100 row missing from conversation_view");
+        assert_eq!(
+            row["settings"]["conversation.route"]["value"],
+            json!("fake-route"),
+            "service-only loss must preserve independent scoped settings"
+        );
+
+        // Configured owner A (7001) vs active Admin override owner B (9009) across mode round trip.
+        std::fs::write(
+            root.0.join("data/closed-agent-owner.json"),
+            r#"{"ownerQQ":9009}"#,
+        )
+        .unwrap();
+        let raw = context.load_config_document().unwrap();
+        let mimic_view = context
+            .normalized_in_mode(&raw, Some(crate::config::Mode::Mimic))
+            .unwrap();
+        let admin_view = context
+            .normalized_in_mode(&raw, Some(crate::config::Mode::ClosedAgent))
+            .unwrap();
+        assert_eq!(mimic_view["ownerQQ"], json!(7001));
+        assert_eq!(admin_view["ownerQQ"], json!(9009));
+
+        social_state::set_mode(&context, "closed-agent", None, None).unwrap();
+        social_state::set_mode(&context, "mimic", None, None).unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        let after_roundtrip = store
+            .apply_automated_affinity_update(
+                "1001",
+                "group:100",
+                "turn-a12-after-roundtrip",
+                5,
+                expected_gen,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            after_roundtrip,
+            crate::memory::AffinityUpdateOutcome::Rejected(
+                crate::memory::AffinityRejectReason::ScopeRevokingOrGenerationMismatch
+            )
+        );
     }
 
     #[test]

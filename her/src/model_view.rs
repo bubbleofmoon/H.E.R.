@@ -619,6 +619,7 @@ pub fn strip_model_chat_data(data: &Value, cfg: &Value) -> Value {
         Value::Object(obj) => Value::Object(obj.iter().filter(|(key, _)| !matches!(
             key.as_str(),
             "unansweredReachOuts" | "lastReachOutTarget" | "reachOutPending"
+                | "pendingWakeRepair"
                 | "memberImpressions" | "memberLastSeenAt" | "activeTopics" | "pendingThoughts"
         )).map(|(key, value)| {
             let filtered = match (key.as_str(), value) {
@@ -736,6 +737,7 @@ pub fn compact_model_data(data: &Value) -> Value {
                 if matches!(
                     key.as_str(),
                     "fullText" | "unansweredReachOuts" | "lastReachOutTarget" | "reachOutPending"
+                        | "pendingWakeRepair"
                 ) {
                     continue;
                 }

@@ -848,18 +848,87 @@ fn ticket24_fix2_settings_get_never_returns_a_manual_console_token() {
     drop(root);
 }
 
-/// Codex 11: a whole reset whose inbound journal cannot be settled reports it (restart before the
-/// next tick would replay those events).
 #[test]
-fn ticket24_fix2_a_whole_reset_reports_an_unsettled_inbound_journal() {
+fn ticket24_global_reset_reports_an_unreadable_inbound_cutoff_before_commit() {
     let (root, context) = seeded("票据24 fix2 reset journal", "fixture-ticket24-fix2-journal-token-abcdefghij");
+    let before = context.read_social_state().unwrap();
     std::fs::create_dir_all(root.0.join("data/inbound.db")).unwrap();
     let (status, reply) = admin_request(&context, "POST", "/api/socialV2/reset", Some(&json!({})));
+    assert_eq!(status, 503);
+    assert_eq!(reply["ok"], false);
+    assert_eq!(crate::conversation_state::pending_clear_document(&context).unwrap(), before);
+    assert!(crate::turn_ledger::read_resets(&context).unwrap().is_empty());
+    assert!(reply["error"].as_str().unwrap_or("").contains("入站"), "{reply}");
+    assert!(reply["error"].as_str().unwrap_or("").contains("尚未重置"), "{reply}");
+}
+
+/// The cutoff remains readable under a WAL writer, but settlement cannot commit.
+#[test]
+fn ticket24_fix2_a_whole_reset_reports_an_unsettled_inbound_journal() {
+    use crate::conversation_state::PENDING_GLOBAL_RESET;
+    use crate::inbound::Journal;
+
+    let (root, context) = seeded("票据24 reset settlement", "fixture-ticket24-settlement-token-abcdefghij");
+    let journal = Journal::open(&context).unwrap();
+    journal.record_received("pending", GROUP, "{}", 10).unwrap();
+    let mut db = rusqlite::Connection::open(root.0.join("data/inbound.db")).unwrap();
+    let writer = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let (status, reply) = admin_request(&context, "POST", "/api/socialV2/reset", Some(&json!({})));
+    drop(writer);
+    drop(db);
     assert_ne!(status, 200, "a reset that could not settle the queued ingress answered success: {reply}");
     assert_eq!(reply["ok"], false);
+    let installed = context.read_social_state().unwrap();
+    assert_eq!(installed["conversations"], json!({}), "the reset itself still ran");
+    assert_eq!(installed[PENDING_GLOBAL_RESET]["wiped"], true);
+    assert_eq!(journal.stage_of("pending").unwrap().as_deref(), Some("received"));
+    drop(journal);
+    let reopened = RuntimeContext::from_root(&root.0).unwrap();
+    crate::turn_recovery::recover_history_pass(&reopened).unwrap();
+    let finished = reopened.read_social_state().unwrap();
+    assert!(finished.get(PENDING_GLOBAL_RESET).is_none());
+    assert_eq!(finished["resetEpoch"], installed["resetEpoch"]);
+    assert_eq!(crate::turn_ledger::read_resets(&reopened).unwrap().len(), 1);
+    assert_eq!(Journal::open(&reopened).unwrap().stage_of("pending").unwrap().as_deref(), Some("handled"));
     assert!(reply["error"].as_str().unwrap_or("").contains("入站"), "{reply}");
-    assert_eq!(context.read_social_state().unwrap()["conversations"], json!({}), "the reset itself still ran");
-    drop(root);
+    assert!(reply["error"].as_str().unwrap_or("").contains("仿真状态已重置"), "{reply}");
+    let message = reply["error"].as_str().unwrap();
+    assert!(
+        message.contains("请先刷新并核对会话") && !message.contains("重试"),
+        "a committed reset must direct the owner to check the current state"
+    );
+}
+
+#[test]
+fn global_reset_http_retry_distinguishes_the_installed_root_from_an_unpublished_decision() {
+    use crate::conversation_state::{pending_clear_document, write_console_document, PENDING_GLOBAL_RESET};
+
+    let (_root, context) = seeded("reset publication reply", "fixture-reset-reply-token");
+    let reset = || admin_request(&context, "POST", "/api/socialV2/reset", Some(&json!({})));
+    crate::turn_ledger::LOSE_RESET_ACK.set(true);
+    let (status, reply) = reset();
+    assert_eq!(status, 503);
+    assert_eq!(reply["ok"], false);
+    let original = pending_clear_document(&context).unwrap();
+    let marker = &original[PENDING_GLOBAL_RESET];
+    assert_ne!(original["resetEpoch"], marker["resetEpoch"]);
+    assert!(marker.get("wiped").is_none());
+    assert_eq!(reset(), (200, json!({"ok":true})));
+
+    // Recovery can find the correct root even when publication lost its phase bit.
+    let fresh = crate::social_state::ensure_or_rotate(&context, GROUP, false).unwrap();
+    let installed = context.read_social_state().unwrap();
+    assert_eq!(installed["resetEpoch"], marker["resetEpoch"]);
+    let mut pending = installed.clone();
+    pending[PENDING_GLOBAL_RESET] = marker.clone();
+    write_console_document(&context, &pending).unwrap();
+    let (status, reply) = reset();
+    assert_eq!(context.read_social_state().unwrap(), installed);
+    assert_eq!(group_token(&context), Some(fresh));
+    assert_eq!(crate::turn_ledger::read_resets(&context).unwrap().len(), 1);
+    assert_eq!(status, 409, "the phase bit alone classified an already installed reset as new");
+    assert_eq!(reply["ok"], false);
+    assert!(reply["error"].as_str().unwrap_or("").contains("未重置"));
 }
 
 /// Codex 14: a manual wake re-validates mode and access inside the state gate; a revocation that

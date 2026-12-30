@@ -15,8 +15,10 @@ use std::sync::Mutex;
 
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 
+pub(crate) mod access;
+
 /// Relative name of the retired legacy JSONL ledger (imported once on v3 upgrade).
-const LEGACY_LEDGER_FILE: &str = "turn-ledger.jsonl";
+pub(crate) const LEGACY_LEDGER_FILE: &str = "turn-ledger.jsonl";
 const LEGACY_REPORTED_FILE: &str = "recovery-reported.json";
 const STORAGE_ERROR: &str = "turn ledger storage is unavailable";
 pub(crate) const REPORTED_MAX: usize = 500;
@@ -517,11 +519,79 @@ fn prune_recovery_reported_in_tx(tx: &Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
+fn verified_legacy_source(records: &[Value]) -> bool {
+    let mut evidence = false;
+    for row in records {
+        let key = row["key"].as_str().unwrap_or_default();
+        let conversation = crate::social_state::canonical_key(key).as_deref() == Some(key);
+        let named = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
+        let valid = match row["k"].as_str() {
+            Some("begun") => conversation && named(&row["turn"]),
+            Some("reset") => conversation || matches!(key, "*" | POLICY_RESET),
+            Some("replaced") => conversation && named(&row["oldSession"]) && named(&row["newSession"]),
+            _ if row["k"] == "held" || row["k"] == "requeued" || ended_hold(row) => {
+                conversation && row["inbound"].as_array().is_some_and(|events| {
+                    !events.is_empty() && events.iter().all(named)
+                })
+            }
+            Some("wake_claim" | "budget" | "started" | "session" | "epoch" | "attempt" | "accepted"
+                | "dsh_turn" | "tools" | "reattach" | "applied" | "pause_notified"
+                | "resolution_notified" | "ended" | "unknown" | "resolved" | "verified")
+                if named(&row["turn"]) => continue,
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+        evidence = true;
+    }
+    evidence
+}
+
+fn legacy_for_import(context: &RuntimeContext, required: bool) -> Result<Vec<Value>, String> {
+    let scoped;
+    let reader = if required {
+        scoped = context.without_read_retries();
+        &scoped
+    } else {
+        context
+    };
+    let records = match reader.read_optional_text(RuntimeArea::Data, LEGACY_LEDGER_FILE)? {
+        Some(text) => crate::runtime::parse_evidence_jsonl(&text, LEGACY_LEDGER_FILE, "回合账本行损坏")?,
+        None => Vec::new(),
+    };
+    // A missing file, a torn tail alone or an unrecognized row cannot
+    // account for a ledger that was unreadable during an access change.
+    if required && !verified_legacy_source(&records) {
+        return Err("legacy ledger evidence unavailable".into());
+    }
+    Ok(records)
+}
+
+/// Check before creating a file or enabling WAL on a cold store. The
+/// migration transaction repeats the check on the rows it imports.
+pub(crate) fn check_cold_ledger(context: &RuntimeContext, version: i64) -> Result<(), String> {
+    let context = context.without_read_retries();
+    let required = crate::social_state::access::legacy_evidence_required(&context, version)?;
+    legacy_for_import(&context, required)?;
+    read_legacy_reports(&context)?;
+    Ok(())
+}
+
+fn read_legacy_reports(context: &RuntimeContext) -> Result<Option<Vec<String>>, String> {
+    context.without_read_retries()
+        .read_optional_text(RuntimeArea::Data, LEGACY_REPORTED_FILE)
+        .map_err(|_| STORAGE_ERROR.to_string())?
+        .map(|text| serde_json::from_str(&text).map_err(|_| STORAGE_ERROR.to_string()))
+        .transpose()
+}
+
 /// One-time idempotent import of `data/turn-ledger.jsonl` and `data/recovery-reported.json` inside
 /// `BEGIN IMMEDIATE`. Returns `Ok(true)` if migration ran now (caller removes legacy files after commit).
 pub(crate) fn migrate_legacy_in_tx(
     context: &RuntimeContext,
     tx: &Transaction<'_>,
+    original_version: i64,
 ) -> Result<bool, String> {
     let already: Option<String> = tx
         .query_row(
@@ -534,31 +604,20 @@ pub(crate) fn migrate_legacy_in_tx(
     if already.as_deref() == Some("1") {
         return Ok(false);
     }
-    if let Some(text) = context
-        .read_optional_text(RuntimeArea::Data, LEGACY_LEDGER_FILE)
-        .map_err(str::to_string)?
-    {
-        let records =
-            crate::runtime::parse_evidence_jsonl(&text, LEGACY_LEDGER_FILE, "回合账本行损坏")?;
-        for record in &records {
-            apply_json_record_in_tx(tx, record)?;
-        }
+    let required = crate::social_state::access::legacy_evidence_required(context, original_version)?;
+    for record in &legacy_for_import(context, required)? {
+        apply_json_record_in_tx(tx, record)?;
     }
-    if let Some(text) = context
-        .read_optional_text(RuntimeArea::Data, LEGACY_REPORTED_FILE)
-        .map_err(str::to_string)?
-    {
-        if let Ok(keys) = serde_json::from_str::<Vec<String>>(&text) {
-            for (idx, event_key) in keys.into_iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO recovery_reported(event_key, reported_ms) VALUES(?1, ?2)
-                     ON CONFLICT(event_key) DO NOTHING",
-                    params![event_key, (idx as i64) + 1],
-                )
-                .map_err(db_err)?;
-            }
-            prune_recovery_reported_in_tx(tx)?;
+    if let Some(keys) = read_legacy_reports(context)? {
+        for (idx, event_key) in keys.into_iter().enumerate() {
+            tx.execute(
+                "INSERT INTO recovery_reported(event_key, reported_ms) VALUES(?1, ?2)
+                 ON CONFLICT(event_key) DO NOTHING",
+                params![event_key, (idx as i64) + 1],
+            )
+            .map_err(db_err)?;
         }
+        prune_recovery_reported_in_tx(tx)?;
     }
     tx.execute(
         "INSERT INTO turn_ledger_meta(key, value) VALUES('legacy_migrated', '1')
@@ -578,17 +637,40 @@ pub(crate) fn retire_legacy_files(context: &RuntimeContext) {
     }
 }
 
-/// Trigger one-time migration on startup only when legacy files exist or DB needs v3 upgrade.
+/// Only a confirmed missing leaf means the legacy source is absent.
+/// A migrated ledger still takes precedence over stale legacy paths.
 pub(crate) fn ensure_migrated_if_legacy(context: &RuntimeContext) -> Result<(), String> {
-    let has_legacy = [LEGACY_LEDGER_FILE, LEGACY_REPORTED_FILE].iter().any(|name| {
-        context
-            .resolve_path(RuntimeArea::Data, name, PathIntent::ReadOptionalFile)
-            .ok()
-            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
-    });
-    if has_legacy {
-        let _ = open_write(context)?;
+    if crate::restore::recovery_pending(context) {
+        return Err(crate::restore::RECOVERY_REASON.into());
     }
+    let mut found = false;
+    let mut invalid = false;
+    for name in [LEGACY_LEDGER_FILE, LEGACY_REPORTED_FILE] {
+        match context.resolve_path_checked(RuntimeArea::Data, name, PathIntent::ReadFile) {
+            Ok(_) => found = true,
+            Err(crate::runtime::PathResolutionError::LeafMetadata(error))
+                if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => invalid = true,
+        }
+    }
+    if !found && !invalid {
+        return Ok(());
+    }
+    if crate::harness::store::open_revocation_ledger(context)?.is_some() {
+        return Ok(());
+    }
+    if invalid {
+        return Err(STORAGE_ERROR.into());
+    }
+    // Startup holds neither interaction nor social authority. Exclude
+    // access publication from the first visible file through migration
+    // commit. Take interaction before SQLite, without waiting for either.
+    let _interaction = crate::closed_agent::try_lock(context)?
+        .ok_or("access change in progress")?;
+    if crate::restore::recovery_pending(context) {
+        return Err(crate::restore::RECOVERY_REASON.into());
+    }
+    let _ = crate::harness::store::try_open_write_connection(&context.without_read_retries())?;
     Ok(())
 }
 
@@ -606,7 +688,7 @@ fn open_read_source(context: &RuntimeContext) -> Result<ReadSource, String> {
 
 fn read_source_with(
     context: &RuntimeContext,
-    open_migrated: fn(&RuntimeContext) -> Result<Option<Connection>, String>,
+    mut open_migrated: impl FnMut(&RuntimeContext) -> Result<Option<Connection>, String>,
 ) -> Result<ReadSource, String> {
     if let Some(conn) = open_migrated(context)? {
         return Ok(ReadSource::Sqlite(conn));
@@ -843,8 +925,34 @@ pub(crate) fn read_turns(context: &RuntimeContext) -> Result<Vec<Turn>, String> 
     load_turns(open_read_source(context)?)
 }
 
-pub(crate) fn read_turns_for_revocation(context: &RuntimeContext) -> Result<Vec<Turn>, String> {
-    load_turns(read_source_with(context, crate::harness::store::open_revocation_ledger)?)
+pub(crate) struct RevocationReadError {
+    pub(crate) message: String,
+    pub(crate) requires_existing_ledger: bool,
+}
+
+pub(crate) fn read_turns_for_revocation(
+    context: &RuntimeContext,
+) -> Result<Vec<Turn>, RevocationReadError> {
+    // Only a verified migration miss permits the legacy source. Remember
+    // an uncertain SQLite open or a failed read from a migrated database.
+    let mut requires_existing_ledger = false;
+    let source = read_source_with(context, |ctx| {
+        let opened = crate::harness::store::open_revocation_ledger(ctx);
+        requires_existing_ledger = !matches!(&opened, Ok(None));
+        opened
+    });
+    source.and_then(load_turns).map_err(|message| RevocationReadError {
+        message,
+        requires_existing_ledger,
+    })
+}
+
+fn wake_source(context: &RuntimeContext) -> Result<ReadSource, String> {
+    read_source_with(&context.without_read_retries(), crate::harness::store::open_wake_ledger_once)
+}
+
+pub(crate) fn read_turns_for_wake(context: &RuntimeContext) -> Result<Vec<Turn>, String> {
+    load_turns(wake_source(context)?)
 }
 
 fn load_turns(source: ReadSource) -> Result<Vec<Turn>, String> {
@@ -1203,26 +1311,12 @@ pub fn record_reset(context: &RuntimeContext, key: &str, why: Option<&str>) -> R
     write_record(crate::harness::store::try_open_write_connection(context)?, &record)
 }
 
+/// Return this reset's committed ledger sequence so later cleanup can exclude new turns.
 pub(crate) fn record_session_reset(
     context: &RuntimeContext,
     key: &str,
     floor: i64,
     clear: Option<(&str, &[String])>,
-) -> Result<(), String> {
-    let mut conn = crate::harness::store::try_open_write_connection(context)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db_err)?;
-    apply_json_record_in_tx(&tx, &json!({"k":"reset","t":now_ms(),"key":key}))?;
-    crate::harness::store::verbatim::reset_in_tx(&tx, key, floor, clear).map_err(db_err)?;
-    tx.commit().map_err(db_err)
-}
-
-pub(crate) fn record_global_reset(
-    context: &RuntimeContext,
-    floors: &std::collections::BTreeMap<String, i64>,
-    reset_epoch: &str,
-    why: Option<&str>,
 ) -> Result<i64, String> {
     let mut conn = crate::harness::store::try_open_write_connection(context)?;
     let tx = conn
@@ -1230,8 +1324,53 @@ pub(crate) fn record_global_reset(
         .map_err(db_err)?;
     let at = now_ms();
     bump_min_record_at(&tx, at)?;
-    let reset_seq = apply_reset_in_tx(&tx, at, "*", why, None, None)?;
-    let end_reason = why.unwrap_or("socialV2-reset");
+    let reset_seq = apply_reset_in_tx(&tx, at, key, None, None, None)?;
+    crate::harness::store::verbatim::reset_in_tx(&tx, key, floor, clear).map_err(db_err)?;
+    tx.commit().map_err(db_err)?;
+    Ok(reset_seq)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROLL_BACK_RESET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static LOSE_RESET_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_RESET_PROOF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GlobalResetSnapshot {
+    pub latest: Option<(i64, String)>,
+    pub max_seq: i64,
+    pub had_ledger: bool,
+}
+
+impl GlobalResetSnapshot {
+    // A first write can initialize the ledger and then roll back the reset.
+    // Disappearance of an already initialized ledger cannot prove rollback.
+    pub(crate) fn still_matches(&self, current: &Self) -> bool {
+        (!self.had_ledger || current.had_ledger)
+            && self.latest == current.latest
+            && self.max_seq == current.max_seq
+    }
+}
+
+pub(crate) fn record_global_reset(
+    context: &RuntimeContext,
+    floors: &std::collections::BTreeMap<String, i64>,
+    reset_epoch: &str,
+    prior: &GlobalResetSnapshot,
+) -> Result<i64, String> {
+    let mut conn = crate::harness::store::try_open_write_connection(context)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_err)?;
+    if !prior.still_matches(&global_reset_snapshot_in_tx(&tx)?) {
+        return Err(STORAGE_ERROR.into());
+    }
+    let at = now_ms();
+    bump_min_record_at(&tx, at)?;
+    let end_reason = "socialV2-reset";
+    let reset_seq = apply_reset_in_tx(&tx, at, "*", Some(end_reason), None, None)?;
     let mut open_stmt = tx
         .prepare(
             "SELECT id FROM turn_ledger_turns
@@ -1262,93 +1401,201 @@ pub(crate) fn record_global_reset(
         .map_err(db_err)?;
     }
     crate::harness::store::verbatim::global_reset_in_tx(&tx, floors).map_err(db_err)?;
+    #[cfg(test)]
+    if ROLL_BACK_RESET.replace(false) {
+        tx.rollback().map_err(db_err)?;
+        FAIL_RESET_PROOF.set(true);
+        return Err(STORAGE_ERROR.into());
+    }
     tx.commit().map_err(db_err)?;
+    #[cfg(test)]
+    if LOSE_RESET_ACK.replace(false) {
+        FAIL_RESET_PROOF.set(true);
+        return Err(STORAGE_ERROR.into());
+    }
     Ok(reset_seq)
 }
 
-pub(crate) fn global_reset_committed(
-    context: &RuntimeContext,
-    reset_epoch: &str,
-) -> Result<Option<i64>, String> {
-    global_reset_committed_with(context, reset_epoch, true)
+pub(crate) fn global_reset_snapshot(context: &RuntimeContext) -> Result<GlobalResetSnapshot, String> {
+    #[cfg(test)]
+    if FAIL_RESET_PROOF.replace(false) {
+        return Err(STORAGE_ERROR.into());
+    }
+    let Some(conn) = try_open_read_only_migrated(context)? else {
+        return Ok(GlobalResetSnapshot::default());
+    };
+    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    global_reset_snapshot_in_tx(&tx)
 }
 
-pub(crate) fn try_latest_global_reset(
-    context: &RuntimeContext,
-) -> Result<Option<(i64, String)>, String> {
-    latest_global_reset_with(context, false)
+/// A global fence ends ledger rows before live Harness handlers finish. Bind
+/// each candidate to the decision and the exact identities seen at selection.
+#[derive(PartialEq, Eq)]
+pub(crate) struct GlobalResetTurn<'a> {
+    pub id: String,
+    epoch: &'a str,
+    seq: i64,
+    order: i64,
+    key: String,
+    epochs: Vec<String>,
+    recorded_session: String,
+    stored: Option<(String, String)>,
 }
 
-fn latest_global_reset_with(
-    context: &RuntimeContext,
-    wait: bool,
-) -> Result<Option<(i64, String)>, String> {
-    let conn = if wait {
-        open_read_only_migrated(context)?
+const RESET_TURNS: &str = "
+    SELECT l.id,l.begun_order,l.key,l.epochs,l.session_id,
+           t.state,t.conversation,s.conversation,t.session_id,s.generation
+    FROM turn_ledger_turns l
+    LEFT JOIN turns t ON t.id=l.id
+    LEFT JOIN sessions s ON s.id=t.session_id
+    WHERE l.backend='harness' AND l.begun_order < ?1
+      AND l.state='cancelled' AND l.outcome_reason='socialV2-reset'";
+
+fn check_reset_decision(db: &Connection, epoch: &str, seq: i64) -> Result<(), String> {
+    let decision = global_reset_snapshot_in_tx(db)?;
+    if decision.latest.is_some_and(|(n, id)| n == seq && id == epoch) {
+        Ok(())
     } else {
-        try_open_read_only_migrated(context)?
-    };
-    let Some(conn) = conn else {
-        return Ok(None);
-    };
-    let committed_epoch: Option<String> = conn
-        .query_row(
-            "SELECT value FROM turn_ledger_meta WHERE key='last_global_reset_epoch'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err)?;
-    let Some(epoch) = committed_epoch else {
-        return Ok(None);
-    };
-    let seq_raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM turn_ledger_meta WHERE key='last_global_reset_seq'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err)?;
-    let seq = seq_raw
-        .as_deref()
-        .and_then(|s| s.parse::<i64>().ok())
-        .ok_or_else(|| STORAGE_ERROR.to_string())?;
-    Ok(Some((seq, epoch)))
+        Err(STORAGE_ERROR.into())
+    }
 }
 
-fn global_reset_committed_with(
+impl<'a> GlobalResetTurn<'a> {
+    fn read(row: &rusqlite::Row<'_>, epoch: &'a str, seq: i64) -> Result<Self, String> {
+        let id: String = row.get(0).map_err(db_err)?;
+        let order: i64 = row.get(1).map_err(db_err)?;
+        let key: String = row.get(2).map_err(db_err)?;
+        let raw: String = row.get(3).map_err(db_err)?;
+        let epochs: Vec<String> = serde_json::from_str(&raw).map_err(|_| STORAGE_ERROR)?;
+        let recorded_session: String = row.get(4).map_err(db_err)?;
+        if id.is_empty() || order <= 0 || key.is_empty() {
+            return Err(STORAGE_ERROR.into());
+        }
+        let stored = if row.get::<_, Option<String>>(5).map_err(db_err)?.is_some() {
+            let session: String = row.get(8).map_err(db_err)?;
+            let generation: String = row.get(9).map_err(db_err)?;
+            if row.get::<_, String>(6).map_err(db_err)? != key
+                || row.get::<_, String>(7).map_err(db_err)? != key
+                || session.is_empty()
+                || (!recorded_session.is_empty() && recorded_session != session)
+                || generation.is_empty()
+                || !epochs.contains(&generation)
+            {
+                return Err(STORAGE_ERROR.into());
+            }
+            Some((session, generation))
+        } else {
+            None
+        };
+        Ok(Self { id, epoch, seq, order, key, epochs, recorded_session, stored })
+    }
+
+    pub(crate) fn has_store_row(&self) -> bool {
+        self.stored.is_some()
+    }
+
+    /// Recheck after acquiring the turn owner, inside the final writer
+    /// transaction for a stored row. A row that appeared or changed while
+    /// taking ownership requires fresh selection on the next recovery pass.
+    pub(crate) fn needs_settlement(&self, tx: &Transaction<'_>) -> Result<bool, String> {
+        check_reset_decision(tx, self.epoch, self.seq)?;
+        let mut stmt = tx.prepare(&format!("{RESET_TURNS} AND l.id=?2")).map_err(db_err)?;
+        let mut rows = stmt.query(params![self.seq, self.id]).map_err(db_err)?;
+        let row = rows.next().map_err(db_err)?.ok_or(STORAGE_ERROR)?;
+        if Self::read(row, self.epoch, self.seq)? != *self {
+            return Err(STORAGE_ERROR.into());
+        }
+        match row.get::<_, Option<String>>(5).map_err(db_err)?.as_deref() {
+            Some("running" | "paused") => Ok(true),
+            None | Some("completed" | "failed" | "cancelled") => Ok(false),
+            _ => Err(STORAGE_ERROR.into()),
+        }
+    }
+}
+
+pub(crate) fn global_reset_harness_turns<'a>(
     context: &RuntimeContext,
-    reset_epoch: &str,
-    wait: bool,
-) -> Result<Option<i64>, String> {
-    let Some((seq, epoch)) = latest_global_reset_with(context, wait)? else {
-        return Ok(None);
-    };
-    Ok((epoch == reset_epoch).then_some(seq))
+    epoch: &'a str,
+    seq: i64,
+) -> Result<Vec<GlobalResetTurn<'a>>, String> {
+    let conn = crate::harness::store::try_open_existing_ledger_reader(context)?;
+    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    check_reset_decision(&tx, epoch, seq)?;
+    // An attempt can arrive after cancellation. Without a Harness row, only
+    // a turn begun since the preceding simulation reset can still be entering
+    // this generation's store. A matching unfinished row is itself evidence
+    // of outstanding work, including one stranded before an earlier reset.
+    let mut stmt = tx.prepare(&format!(
+        "{RESET_TURNS}
+           AND (t.state IN ('running','paused') OR (
+               t.id IS NULL
+               AND l.begun_order > COALESCE((
+                   SELECT MAX(seq) FROM turn_ledger_resets
+                   WHERE seq < ?1 AND key='*' AND why='socialV2-reset'
+                     AND policy IS NULL AND mode IS NULL
+               ),0)
+               AND EXISTS (SELECT 1 FROM turn_ledger_attempts a WHERE a.turn_id=l.id)
+           ))"
+    )).map_err(db_err)?;
+    let mut rows = stmt.query([seq]).map_err(db_err)?;
+    let mut pending = Vec::new();
+    while let Some(row) = rows.next().map_err(db_err)? {
+        pending.push(GlobalResetTurn::read(row, epoch, seq)?);
+    }
+    Ok(pending)
 }
 
+fn global_reset_snapshot_in_tx(db: &Connection) -> Result<GlobalResetSnapshot, String> {
+    let meta = |key: &str| {
+        db.query_row(
+            "SELECT value FROM turn_ledger_meta WHERE key=?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_err)
+    };
+    // Restore preserves reset rows and their order independently of global metadata.
+    let max_seq: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM turn_ledger_resets
+             WHERE key='*' AND why='socialV2-reset' AND policy IS NULL AND mode IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_err)?;
+    let latest = match (meta("last_global_reset_epoch")?, meta("last_global_reset_seq")?) {
+        (None, None) => None,
+        (Some(epoch), Some(seq))
+            if !epoch.trim().is_empty() && max_seq > 0 && seq == max_seq.to_string() =>
+        {
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM turn_ledger_resets WHERE seq=?1",
+                    [max_seq],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if count != 1 {
+                return Err(STORAGE_ERROR.into());
+            }
+            Some((max_seq, epoch))
+        }
+        _ => return Err(STORAGE_ERROR.into()),
+    };
+    Ok(GlobalResetSnapshot { latest, max_seq, had_ledger: true })
+}
+
+#[cfg(test)]
 pub fn record_reset_why(context: &RuntimeContext, key: &str, why: &str) -> Result<(), String> {
     record_reset(context, key, Some(why))
-}
-
-pub fn record_policy_reset(
-    context: &RuntimeContext,
-    policy: &Value,
-    mode: crate::config::Mode,
-    why: &str,
-) -> Result<(), String> {
-    write_record(
-        crate::harness::store::try_open_write_connection(context)?,
-        &json!({"k": "reset", "t": now_ms(), "key": POLICY_RESET, "why": why, "policy": policy, "mode": mode.as_str()}),
-    )
 }
 
 const POLICY_RESET: &str = "*policy";
 
 fn policy_reset_allows(policy: Option<&Value>, mode: Option<&str>, conv: &str) -> bool {
     mode.and_then(crate::config::Mode::parse)
-        .is_some_and(|m| crate::social_state::access_allowed(policy.unwrap_or(&Value::Null), m, conv))
+        .is_some_and(|m| crate::social_state::scope_admitted(policy.unwrap_or(&Value::Null), m, conv))
 }
 
 fn is_reset_match(record_key: &str, policy: Option<&Value>, mode: Option<&str>, key: &str) -> bool {
@@ -1406,6 +1653,10 @@ pub fn reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String>
 
 pub(crate) fn try_reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String> {
     reset_count_with(read_source_with(context, try_open_read_only_migrated)?, key)
+}
+
+pub(crate) fn reset_count_for_wake(context: &RuntimeContext, key: &str) -> Result<usize, String> {
+    reset_count_with(wake_source(context)?, key)
 }
 
 fn reset_count_with(source: ReadSource, key: &str) -> Result<usize, String> {
@@ -1690,8 +1941,17 @@ pub(crate) fn record_ended_hold(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_err)?;
+    record_ended_hold_in_tx(&tx, key, inbound)?;
+    tx.commit().map_err(db_err)
+}
+
+fn record_ended_hold_in_tx(
+    tx: &Transaction<'_>,
+    key: &str,
+    inbound: &[String],
+) -> Result<(), String> {
     let at = now_ms();
-    bump_min_record_at(&tx, at)?;
+    bump_min_record_at(tx, at)?;
     for event_key in inbound {
         tx.execute(
             "DELETE FROM turn_ledger_held WHERE conversation=?1 AND event_key=?2",
@@ -1705,7 +1965,6 @@ pub(crate) fn record_ended_hold(
         )
         .map_err(db_err)?;
     }
-    tx.commit().map_err(db_err)?;
     Ok(())
 }
 
@@ -1754,6 +2013,10 @@ pub(crate) fn first_reported_in(
 pub(crate) struct LiveSnapshot {
     #[serde(default)]
     pub preparation: Vec<crate::harness::store::preparation::Charge>,
+    #[serde(default)]
+    pub access: access::Metadata,
+    #[serde(default)]
+    pub forward_state_included: Option<bool>,
     pub turns: Vec<Turn>,
     pub replacements: Vec<Replacement>,
     pub resets: Vec<(i64, i64, String, Option<String>, Option<String>, Option<String>)>,
@@ -1766,7 +2029,8 @@ pub(crate) struct LiveSnapshot {
 
 impl LiveSnapshot {
     pub fn has_data(&self) -> bool {
-        !self.preparation.is_empty()
+        !self.access.is_empty()
+            || !self.preparation.is_empty()
             || !self.turns.is_empty()
             || !self.replacements.is_empty()
             || !self.resets.is_empty()
@@ -1844,8 +2108,11 @@ fn snapshot_live_from_conn(conn: &Connection) -> Result<LiveSnapshot, String> {
         )
         .optional()
         .map_err(db_err)?;
+    let access = access::metadata(conn)?;
     Ok(LiveSnapshot {
         preparation: crate::harness::store::preparation::snapshot(conn).map_err(db_err)?,
+        access,
+        forward_state_included: None,
         turns,
         replacements,
         resets,
@@ -1858,10 +2125,51 @@ fn snapshot_live_from_conn(conn: &Connection) -> Result<LiveSnapshot, String> {
 }
 
 pub(crate) fn snapshot_live(context: &RuntimeContext) -> Result<LiveSnapshot, String> {
-    let records = match open_read_source(context)? {
+    snapshot_live_with(context, open_read_only_migrated, false)
+}
+
+pub(crate) fn snapshot_live_validated(context: &RuntimeContext) -> Result<LiveSnapshot, String> {
+    let live = snapshot_live(context)?;
+    access::validate_metadata_snapshot(&live)?;
+    Ok(live)
+}
+
+/// A state-excluding restore keeps the destination's pending policies.
+/// Validate the selected source before archive installation can replace it.
+pub(crate) fn snapshot_retaining_access(context: &RuntimeContext) -> Result<LiveSnapshot, String> {
+    let context = context.without_read_retries();
+    let required = crate::social_state::access::ledger_requirements(&context)?;
+    let mut live = snapshot_live_with(
+        &context,
+        |ctx| crate::harness::store::open_retained_ledger(ctx, required.existing),
+        required.legacy,
+    )?;
+    if required.binding.as_ref().is_some_and(|id| live.access.get(access::IDENTITY) != Some(id)) {
+        return Err("retained access ledger identity unavailable".into());
+    }
+    // Validate retained access metadata before stopping replacement writes can start.
+    access::validate_metadata_snapshot(&live)?;
+    // A verified ledger can fold to zero rows. Carry its requirement
+    // through forward restore and rollback even if the archive has no DB.
+    // Only a source admitted above may acquire a destination identity.
+    if (required.existing || required.legacy) && !live.has_data() {
+        access::destination(&mut live.access)?;
+    }
+    Ok(live)
+}
+
+fn snapshot_live_with(
+    context: &RuntimeContext,
+    mut open: impl FnMut(&RuntimeContext) -> Result<Option<Connection>, String>,
+    require_legacy: bool,
+) -> Result<LiveSnapshot, String> {
+    let records = match read_source_with(context, &mut open)? {
         ReadSource::Sqlite(conn) => return snapshot_live_from_conn(&conn),
         ReadSource::LegacyJsonl(records) => records,
     };
+    if require_legacy && !verified_legacy_source(&records) {
+        return Err("legacy ledger evidence unavailable".into());
+    }
     // Pre-migration destination: capture any legacy turn-ledger.jsonl and recovery-reported.json.
     let mut snap = LiveSnapshot::default();
     let mut seq = 0i64;
@@ -1959,7 +2267,7 @@ pub(crate) fn snapshot_live(context: &RuntimeContext) -> Result<LiveSnapshot, St
                 snap.reported.push((event_key, (idx as i64) + 1));
             }
         }
-    } else if let Some(conn) = open_read_only_migrated(context)? {
+    } else if let Some(conn) = open(context)? {
         return snapshot_live_from_conn(&conn);
     }
     Ok(snap)
@@ -2160,6 +2468,7 @@ pub(crate) fn restore_live_snapshot(
         )
         .map_err(db_err)?;
     }
+    access::restore_metadata(&tx, &snapshot.access)?;
     for (conv, evt, at) in &snapshot.held {
         tx.execute(
             "INSERT INTO turn_ledger_held(conversation, event_key, at) VALUES(?1, ?2, ?3)",
@@ -2862,16 +3171,35 @@ impl Recorder {
 
     fn end_inner(
         &self,
-        mut conn: Connection,
+        conn: Connection,
         outcome: &str,
         reason: &str,
         owner: &str,
         rpc_id: Option<&str>,
     ) -> Result<(), String> {
+        self.end_checked(conn, outcome, reason, owner, rpc_id, None)
+    }
+
+    fn end_checked(
+        &self,
+        mut conn: Connection,
+        outcome: &str,
+        reason: &str,
+        owner: &str,
+        rpc_id: Option<&str>,
+        boundary: Option<(&str, Option<i64>)>,
+    ) -> Result<(), String> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        if let Some(turn) = self.load_turn_in_tx(&tx)? {
+        let current = self.load_turn_in_tx(&tx)?;
+        if let Some((epoch, cutoff)) = boundary {
+            let turn = current.as_ref().ok_or("access turn missing")?;
+            if turn.key != self.key || turn.epoch != epoch || cutoff.is_some_and(|seq| turn.begun_order >= seq) {
+                return Err("access turn identity conflict".into());
+            }
+        }
+        if let Some(turn) = current {
             if turn.state.is_final() {
                 return if owner == "reconciled" {
                     Err("turn already finalized; recovery must re-read".into())
@@ -3632,6 +3960,32 @@ mod tests {
         assert_eq!(turns[0].state, State::Completed);
         assert_eq!(turns[0].attempts.len(), 1);
         assert!(turns[0].attempts[0].accepted);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn service_loss_repair_claim_version_survives_import_and_live_snapshot_restore() {
+        let (root, context) = ledger_root("repair-version-");
+        let claim = json!({"at":10, "version":17, "previous":{"wakeConfig":{"confirmedAt":1}},
+            "futureMetadata":{"source":"private-repair-fixture"}});
+        let rows = [
+            json!({"k":"begun","turn":"prior","key":"group:1","t":10,"backend":"harness",
+                "mode":"reserved2","reason":"timeout","epoch":"prior","inbound":[]}),
+            json!({"k":"wake_claim","turn":"prior","t":11,"claim":claim}),
+        ];
+        let lines = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        std::fs::write(root.join("data/turn-ledger.jsonl"), lines).unwrap();
+        let check = || {
+            let turn = read_turn(&context, "prior").unwrap().unwrap();
+            assert_eq!(turn.wake_claim.as_ref(), Some(&claim));
+            assert!(!turn.to_json().to_string().contains("private-repair-fixture"));
+        };
+        check();
+        drop(crate::harness::store::Store::open(&context).unwrap());
+        check();
+        let snapshot = snapshot_live(&context).unwrap();
+        restore_live_snapshot(&context, &snapshot, true).unwrap();
+        check();
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -138,7 +138,7 @@ thread_local! {
 }
 
 /// `{"setting": <registry key>, "value": <value>}`, plus `"confirm": true` for a security setting.
-/// A change of an access setting revokes like a whitelist write
+/// Changes to permissions or service coverage revoke like a whitelist write
 /// (`config_tx::commit_access_setting_change`).
 fn access_change(
     context: &RuntimeContext,
@@ -213,7 +213,7 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
         *removed_decision_route.borrow_mut() = applied.removed_decision_route.take();
         Ok(applied_reply(setting, applied))
     };
-    let mut reply = if found.is_some_and(|found| found.access()) {
+    let mut reply = if found.is_some_and(crate::settings::Setting::affects_participation) {
         let change = crate::settings::Change::Set { key: setting, value };
         caller.with_authority(|authority| access_change(context, authority, &change, commit))?
     } else {
@@ -291,7 +291,7 @@ fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
         *removed_decision_route.borrow_mut() = applied.removed_decision_route.take();
         Ok(applied_reply(setting, applied))
     };
-    let mut reply = if found.is_some_and(|found| found.access()) {
+    let mut reply = if found.is_some_and(crate::settings::Setting::affects_participation) {
         let change = crate::settings::Change::Reset { key: setting };
         caller.with_authority(|authority| access_change(context, authority, &change, commit))?
     } else {
@@ -325,7 +325,7 @@ fn undo(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
         hook();
     }
     let (target, access) = match looked {
-        Ok(target) => (Some(target), target.access()),
+        Ok(target) => (Some(target), target.affects_participation()),
         Err((404 | 409, _)) => (None, false),
         Err(error) => {
             if !crate::settings::confirm_field(&Value::Object(fields.clone()))? {

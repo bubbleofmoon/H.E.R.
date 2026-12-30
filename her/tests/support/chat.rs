@@ -863,7 +863,7 @@ impl Rig {
                 "send": {"mergeMultiIntoOne": true, "maxMessageChars": 800, "maxSendPerMinute": 0, "maxSendPerHour": 0, "burstIntervalMinMs": 0, "maxGapMs": 0, "gapBaseMs": 0, "gapPerCharMs": 0}
             },
             "slang": {"enabled": false},
-            "rollout": {"enabled": false, "rustGroups": []}
+            "rollout": {"enabled": false}
         });
         for (key, value) in seed.config.as_object().cloned().unwrap_or_default() {
             match (config.get_mut(&key), value) {

@@ -18,20 +18,21 @@ use std::collections::{BTreeSet, HashMap as StdHashMap};
 use std::sync::Mutex;
 
 /// The live bridge and console share state, but delivery receipts belong to the console process.
-pub(super) fn wake_snapshot(context: &RuntimeContext, cfg: &Value, body: &str) -> Result<Value, (u16, String)> {
+pub(super) fn wake_snapshot(context: &RuntimeContext, _cfg: &Value, body: &str) -> Result<Value, (u16, String)> {
     let input = parse_object_body(body)?;
     let key = body_text(&input, "key");
     let token = body_text(&input, "token");
     let evidence_only = input.get("readOnly") == Some(&json!(true));
-    let _gate = (!evidence_only)
-        .then(|| crate::conversation_state::acquire_config_gate(context))
-        .transpose()?
-        .flatten();
+    let scoped = context.without_read_retries();
+    let context = &scoped;
+    let (_gate, current, fresh) = social_state::acquire_wake_policy(context, evidence_only)
+        .map_err(SocialError::into_http)?;
+    let cfg = &fresh;
     let doc = ConversationState::for_runtime(context).read_document()?;
-    if current_mode_for(context)? != crate::config::Mode::Mimic
-        || doc.paused()
+    if current.mode != crate::config::Mode::Mimic
+        || doc.verified_pause()?
         || !crate::config::social_v2_enabled(cfg)
-        || !crate::social_state::inbound_admitted(cfg, &key)
+        || !crate::social_state::mimic_admitted(cfg, &key)
         || !agent_token_matches_doc(&doc, &key, &token)
     {
         return Err((403, "wake snapshot invalidated".into()));
@@ -289,17 +290,17 @@ fn send_poke_inner(
     // The member check was asynchronous in JS and the operator may have changed mode, allow-list or silence
     // meanwhile: confirm once more right before the request.
     let outcome: Result<(), (u16, String)> = (|| {
-        send_guard_for(context, cfg, &storage_key, &epoch, GuardPolicy::Reserved2, "sendPoke")
-            .map_err(|(status, m)| (if status == 403 { 403 } else { 500 }, m))?;
-        if silent_blocks_send(context, cfg, &key)? {
-            return Err((403, "当前处于静默状态，暂停拍一拍动作".to_string()));
-        }
         let (action, params) = if kind == "group" {
             ("group_poke", json!({ "group_id": id, "user_id": target.parse::<f64>().unwrap_or(0.0) as i64 }))
         } else {
             ("send_poke", json!({ "user_id": id }))
         };
-        let reply = ob.request(action, params).ok_or((500, format!("OneBot {action} 连接失败")))?;
+        let submission = guarded_qq_submission(context, &ob, action, &params, || {
+            send_guard_for(context, cfg, &storage_key, &epoch, GuardPolicy::Reserved2, "sendPoke")
+                .map_err(|(status, m)| (if status == 403 { 403 } else { 500 }, m))
+        })?;
+        let reply = submission.ok().and_then(crate::onebot::PendingResponse::envelope)
+            .ok_or((500, format!("OneBot {action} 连接失败")))?;
         if crate::onebot::is_mute_reply(&reply) {
             crate::group_mute::learn_from_refusal(context, &storage_key);
             return Err(mute_send_denial(context, cfg, &storage_key, &token).err()
@@ -840,82 +841,93 @@ fn try_forward_send(
             Err(error) => stop = Some((503, format!("发送意图未能持久记录，未发送：{error}"))),
         }
     }
-    if let Some(stop_err) = stop {
-        drop(chain);
-        if let Some(mut rev) = revision {
-            let state = match recorded.superseded(&[0], &stop_err.1) {
-                Ok(()) => ItemState::Superseded,
-                Err(error) => {
-                    discard_error = Some(format!("待发内容取消决定未能持久记录：{error}"));
-                    ItemState::Cancelled
+    let target = if kind == "private" {
+        crate::onebot::Target::Private(id_s.parse().unwrap_or(0))
+    } else {
+        crate::onebot::Target::Group(id_s.parse().unwrap_or(0))
+    };
+    let submission = match stop {
+        Some(error) => Err(error),
+        None => {
+            let payload = crate::onebot::OneBot::forward_payload(&target, &nodes);
+            guarded_qq_submission(context, ob, target.forward_action(), &payload, || {
+                send_guard_for(context, cfg, key, &epoch, policy, tool_flag)
+            })
+        }
+    };
+    let pending = match submission {
+        Ok(pending) => pending,
+        Err(stop_err) => {
+            drop(chain);
+            if let Some(mut rev) = revision {
+                let state = match recorded.superseded(&[0], &stop_err.1) {
+                    Ok(()) => ItemState::Superseded,
+                    Err(error) => {
+                        discard_error = Some(format!("待发内容取消决定未能持久记录：{error}"));
+                        ItemState::Cancelled
+                    }
+                };
+                let states = vec![state];
+                if let Err((s, e)) = finish_send_batch(context, cfg, key, Some(&epoch), now, 1, &[], false, None) {
+                    return ForwardAttempt::Done(Err((
+                        s,
+                        format!("已发送 0 条消息，但运行时状态更新未能确认：{e}"),
+                    )));
                 }
-            };
-            let states = vec![state];
+                if let Some(error) = discard_error {
+                    return ForwardAttempt::Done(Err((
+                        503,
+                        format!("批次已停止（已发 0 条），{error}"),
+                    )));
+                }
+                if let Some(at) = claimed_tool_send_at {
+                    release_unsent_tool_claim(context, key, at);
+                }
+                rev["key"] = json!(key);
+                rev["batchId"] = json!(batch_id);
+                rev["sent"] = json!(0);
+                rev["progress"] = crate::send_outbox::progress_json(&batch_id, &states);
+                if let Err(err) = console_reply::publish_revision(context, key, &epoch, &mut rev) {
+                    return ForwardAttempt::Done(Err(err));
+                }
+                return ForwardAttempt::Done(Ok((200, rev)));
+            }
+            let record_err = recorded.cancelled(0, Some(&stop_err.1)).err();
+            let states = vec![ItemState::Cancelled];
             if let Err((s, e)) = finish_send_batch(context, cfg, key, Some(&epoch), now, 1, &[], false, None) {
                 return ForwardAttempt::Done(Err((
                     s,
                     format!("已发送 0 条消息，但运行时状态更新未能确认：{e}"),
                 )));
             }
-            if let Some(error) = discard_error {
-                return ForwardAttempt::Done(Err((
-                    503,
-                    format!("批次已停止（已发 0 条），{error}"),
-                )));
-            }
             if let Some(at) = claimed_tool_send_at {
                 release_unsent_tool_claim(context, key, at);
             }
-            rev["key"] = json!(key);
-            rev["batchId"] = json!(batch_id);
-            rev["sent"] = json!(0);
-            rev["progress"] = crate::send_outbox::progress_json(&batch_id, &states);
-            if let Err(err) = console_reply::publish_revision(context, key, &epoch, &mut rev) {
-                return ForwardAttempt::Done(Err(err));
+            let mut out = crate::send_outbox::progress_json(&batch_id, &states);
+            out["ok"] = json!(false);
+            let err_msg = match record_err {
+                Some(re) => format!("{}；发送结果未能持久记录：{re}", stop_err.1),
+                None => format!("{}（已发 0 条）", stop_err.1),
+            };
+            out["error"] = json!(err_msg);
+            out["key"] = json!(key);
+            if flavor != SendFlavor::Burst {
+                out["quoted"] = Value::Null;
             }
-            return ForwardAttempt::Done(Ok((200, rev)));
-        }
-        let record_err = recorded.cancelled(0, Some(&stop_err.1)).err();
-        let states = vec![ItemState::Cancelled];
-        if let Err((s, e)) = finish_send_batch(context, cfg, key, Some(&epoch), now, 1, &[], false, None) {
-            return ForwardAttempt::Done(Err((
-                s,
-                format!("已发送 0 条消息，但运行时状态更新未能确认：{e}"),
-            )));
-        }
-        if let Some(at) = claimed_tool_send_at {
-            release_unsent_tool_claim(context, key, at);
-        }
-        let mut out = crate::send_outbox::progress_json(&batch_id, &states);
-        out["ok"] = json!(false);
-        let err_msg = match record_err {
-            Some(re) => format!("{}；发送结果未能持久记录：{re}", stop_err.1),
-            None => format!("{}（已发 0 条）", stop_err.1),
-        };
-        out["error"] = json!(err_msg);
-        out["key"] = json!(key);
-        if flavor != SendFlavor::Burst {
-            out["quoted"] = Value::Null;
-        }
-        if flavor == SendFlavor::Message {
-            out["delays"] = json!([]);
-        }
-        if crate::group_mute::active(context, key).is_some() || stop_err.0 == 403 {
-            if let Err((_, text)) = mute_send_denial(context, cfg, key, token) {
-                out["muted"] = json!(true);
-                out["error"] = json!(text);
+            if flavor == SendFlavor::Message {
+                out["delays"] = json!([]);
             }
+            if crate::group_mute::active(context, key).is_some() || stop_err.0 == 403 {
+                if let Err((_, text)) = mute_send_denial(context, cfg, key, token) {
+                    out["muted"] = json!(true);
+                    out["error"] = json!(text);
+                }
+            }
+            return ForwardAttempt::Done(Ok((500, out)));
         }
-        return ForwardAttempt::Done(Ok((500, out)));
-    }
-
-    let target = if kind == "private" {
-        crate::onebot::Target::Private(id_s.parse().unwrap_or(0))
-    } else {
-        crate::onebot::Target::Group(id_s.parse().unwrap_or(0))
     };
     let history = crate::recorded_send::History { ob, kind, id_s };
-    let (outcome, format_rejection) = ob.send_forward_outcome(&target, &nodes);
+    let (outcome, format_rejection) = crate::onebot::PendingResponse::forward_outcome(pending);
     let settled = recorded.settle(
         0,
         attempt_ms,
@@ -2166,6 +2178,102 @@ pub(super) fn finish_status(caller: &front::VerifiedCaller, cfg: &Value, mut pay
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recorded_send::service_fixture;
+
+    fn service_burst(
+        context: &RuntimeContext,
+        key: &str,
+        ob: &crate::onebot::OneBot,
+        messages: &[String],
+    ) -> RunReport {
+        let _chain = send_chain();
+        let cfg = context.load_config().unwrap();
+        let initial = context.read_social_state().unwrap()["conversations"][key].clone();
+        let epoch = crate::send_outbox::token_epoch(service_fixture::TOKEN);
+        let indices: Vec<_> = (0..messages.len()).collect();
+        let plan = plan_for(messages, None, None, &indices);
+        let record = crate::recorded_send::Recorded::begin(context, now_ms, now_ms(), json!({
+            "key":key, "epoch":epoch, "purpose":"reply", "messages":messages, "delays":[]
+        })).unwrap();
+        run_send_items(
+            context, &cfg, ob, &record, key, "group", key.strip_prefix("group:").unwrap(),
+            &epoch, GuardPolicy::Reserved2, "sendBurst", &plan, &[], &[], &initial, "fixture",
+        )
+    }
+
+    #[test]
+    fn service_loss_transport_stops_the_attempted_bubble_and_tail_but_keeps_the_prefix() {
+        let (root, context, key) = service_fixture::group(7111, crate::config::Mode::Mimic);
+        let peer = crate::onebot::MemoryOneBot::new();
+        let ob = crate::onebot::OneBot::in_memory(peer.clone());
+        let report = service_fixture::withdraw_during_attempt(&context, 1, || {
+            service_burst(&context, &key, &ob, &["first".into(), "second".into(), "last".into()])
+        });
+        assert_eq!(peer.count("send_group_msg"), 1, "a withdrawn bubble reached the gateway");
+        assert_eq!(report.confirmed_ids().len(), 1);
+        assert!(report.stop.is_some());
+        let reopened = RuntimeContext::from_root(&root.0).unwrap();
+        let rows = crate::send_outbox::read_records(&reopened).unwrap();
+        let batch = crate::send_outbox::fold_batch(&rows, rows[0]["batch"].as_str().unwrap()).unwrap();
+        assert_eq!(batch.items.iter().map(|state| state.label()).collect::<Vec<_>>(),
+            ["confirmed", "cancelled", "cancelled"]);
+    }
+
+    #[test]
+    fn service_loss_transport_stops_a_forward_after_the_attempt_without_text_fallback() {
+        let (root, context, key) = service_fixture::group(7112, crate::config::Mode::Mimic);
+        let peer = crate::onebot::MemoryOneBot::new();
+        let ob = crate::onebot::OneBot::in_memory(peer.clone());
+        let cfg = context.load_config().unwrap();
+        let initial = context.read_social_state().unwrap()["conversations"][&key].clone();
+        let result = service_fixture::withdraw_during_attempt(&context, 0, || {
+            try_forward_send(&context, &cfg, &ob, &key, "group", "7112", service_fixture::TOKEN,
+                SendFlavor::Burst, GuardPolicy::Reserved2, "sendBurst", &initial, "forward", send_chain())
+        });
+        assert_eq!(peer.count("send_group_forward_msg"), 0, "withdrawn forward was submitted");
+        assert_eq!(peer.count("send_group_msg"), 0);
+        match result {
+            ForwardAttempt::Fallback { .. } => panic!("withdrawal authorized split text"),
+            ForwardAttempt::Done(Ok((status, _))) => assert!(status >= 400),
+            ForwardAttempt::Done(Err(_)) => {}
+        }
+        let reopened = RuntimeContext::from_root(&root.0).unwrap();
+        let rows = crate::send_outbox::read_records(&reopened).unwrap();
+        assert_eq!(rows.iter().map(|row| row["k"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["intent", "attempt", "cancelled"]);
+    }
+
+    #[test]
+    fn service_loss_transport_excludes_policy_publication_only_during_the_write() {
+        use crate::onebot::{MemoryOneBot, MemoryReply, OneBot};
+        let (_root, context, key) = service_fixture::group(7113, crate::config::Mode::Mimic);
+        let peer = MemoryOneBot::new();
+        let probe = context.clone();
+        let observed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let captured = observed.clone();
+        peer.set_hook(move |action, _| {
+            let response = match action {
+                "send_group_msg" => MemoryReply::Unknown("no confirmation".into()),
+                "get_group_msg_history" => MemoryReply::Ok(json!({"messages":[]})),
+                _ => return None,
+            };
+            let blocked = match probe.try_authority_gate() {
+                Ok(_) => false,
+                Err(error) if error == "runtime file is already locked" => true,
+                Err(_) => panic!("could not inspect transport authority"),
+            };
+            captured.lock().unwrap().push((action.to_owned(), blocked));
+            Some(response)
+        });
+        let report = service_burst(&context, &key, &OneBot::in_memory(peer.clone()), &["unknown".into()]);
+        assert_eq!(peer.count("send_group_msg"), 1);
+        assert!(report.states[0].1.needs_verification());
+        let states = observed.lock().unwrap();
+        assert!(states.iter().any(|(action, _)| action == "get_group_msg_history"));
+        assert!(states.iter().all(|(action, blocked)| *blocked == (action == "send_group_msg")),
+            "submission must exclude a policy write and release it before history recovery");
+        assert!(context.try_authority_gate().is_ok());
+    }
 
     #[test]
     fn hf129_fix3_urgent_tool_evidence_is_scoped_to_one_turn() {

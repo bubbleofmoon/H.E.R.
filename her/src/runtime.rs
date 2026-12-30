@@ -61,6 +61,12 @@ pub enum PathIntent {
     CreateDirectory,
 }
 
+/// Whether a confined one-shot write may already have replaced its destination.
+enum PublicationFailure {
+    Unpublished(&'static str),
+    Uncertain(&'static str),
+}
+
 /// Why the configuration loader returned no configuration document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigReadError {
@@ -133,8 +139,77 @@ impl AuthorityGuard<'_> {
         self.context.write_data_once(crate::conversation_state::FILE, contents)
     }
 
-    pub(crate) fn write_mode_once(&self, contents: &[u8]) -> Result<(), String> {
-        self.context.write_data_once("mode.json", contents)
+    pub(crate) fn stage_mode_once<'a>(&'a self, contents: &'a [u8]) -> Result<StagedMode<'a>, String> {
+        let (target, staged) = self.context.stage_data_once(MODE_FILE, contents)?;
+        Ok(StagedMode {
+            context: self.context,
+            target,
+            staged,
+            contents,
+        })
+    }
+}
+
+const MODE_FILE: &str = "mode.json";
+
+/// The borrow keeps transport authority held until the staged mode is consumed.
+pub(crate) struct StagedMode<'a> {
+    context: &'a RuntimeContext,
+    target: PathBuf,
+    staged: crate::guarded_file::Staged,
+    contents: &'a [u8],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModePublication {
+    NotReplaced,
+    Confirmed,
+    ConfirmedAfterError,
+    Unverified,
+}
+
+impl StagedMode<'_> {
+    pub(crate) fn publish(self) -> ModePublication {
+        use crate::guarded_file::{read_bounded_no_follow, sync_parent, CommitFailure};
+        use self::ModePublication::{Confirmed, ConfirmedAfterError, NotReplaced, Unverified};
+
+        let Self {
+            context,
+            target,
+            staged,
+            contents,
+        } = self;
+        let matches_contents = |path: &Path| {
+            read_bounded_no_follow(path, contents.len() as u64, true)
+                .is_ok_and(|bytes| bytes.as_deref() == Some(contents))
+        };
+        // The mode temp spans social publication. Check the staged bytes again
+        // before the single rename, including the selected file's link policy.
+        let mut check_target = || {
+            context.validate_data_target_once(MODE_FILE, &target, PathIntent::WriteFile)
+        };
+        if check_target().is_err() || !matches_contents(staged.temp()) {
+            return NotReplaced;
+        }
+        let outcome = staged.commit_with_status(&mut check_target);
+        let installed = || {
+            context
+                .validate_data_target_once(MODE_FILE, &target, PathIntent::ReadFile)
+                .is_ok()
+                && matches_contents(&target)
+        };
+        match outcome {
+            Err(CommitFailure::NotReplaced(_)) => NotReplaced,
+            Ok(()) if installed() => Confirmed,
+            // Only retry the durability barrier for this exact replacement.
+            // A changed or unreadable file cannot authorize local settlement.
+            Err(CommitFailure::Replaced(_))
+                if installed() && sync_parent(&target).is_ok() && installed() =>
+            {
+                ConfirmedAfterError
+            }
+            _ => Unverified,
+        }
     }
 }
 
@@ -204,6 +279,10 @@ impl RuntimeContext {
         let mut scoped = self.clone();
         scoped.retry_file_reads = false;
         scoped
+    }
+
+    pub(crate) fn retries_file_reads(&self) -> bool {
+        self.retry_file_reads
     }
 
     /// A disposable evaluation must never fall through to the process cache,
@@ -733,6 +812,30 @@ impl RuntimeContext {
         result
     }
 
+    /// Read an optional selected-root text file once without sleeping.
+    pub(crate) fn read_optional_text_no_wait(
+        &self,
+        area: RuntimeArea,
+        relative: &str,
+    ) -> Result<Option<String>, OptionalTextNoWaitError> {
+        #[cfg(test)]
+        OPTIONAL_TEXT_READS.with(|trace| {
+            if let Some(reads) = trace.borrow_mut().as_mut() {
+                reads.push(relative.to_owned());
+            }
+        });
+        match self.read_bytes_once(area, relative, true) {
+            Ok(Some(bytes)) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| OptionalTextNoWaitError::Fatal("runtime file is invalid")),
+            Ok(None) => Ok(None),
+            Err(ReadAttemptError::Retry) => {
+                Err(OptionalTextNoWaitError::Retry("runtime path is unavailable"))
+            }
+            Err(ReadAttemptError::Fatal(error)) => Err(OptionalTextNoWaitError::Fatal(error)),
+        }
+    }
+
     /// `read_optional_text` for callers that may wait up to `APPEND_CONFLICT_WAIT` for a leaf
     /// ledger I/O lock: on Windows a file another process appends under its exclusive whole-file
     /// OS lock (such as `send-outbox.jsonl`) is mandatory-locked for each write, and a concurrent
@@ -1115,6 +1218,11 @@ impl RuntimeContext {
         self.write_data_once(crate::persona::FILE, contents)
     }
 
+    /// A reminder writer owns the schedule lock and cannot wait on sharing conflicts.
+    pub(crate) fn write_schedule_once(&self, contents: &[u8]) -> Result<(), String> {
+        self.write_data_once(crate::schedule::STORE_FILE, contents)
+    }
+
     /// Legacy cleanup already holds restore then social. Contention must defer the
     /// whole cleanup so neither gate spans a wait for transport authority.
     pub(crate) fn write_social_once(
@@ -1133,24 +1241,130 @@ impl RuntimeContext {
     }
 
     fn write_data_once(&self, file: &str, contents: &[u8]) -> Result<(), String> {
-        let area = RuntimeArea::Data;
-        let resolve = || self.resolve_path_detailed(area, file, PathIntent::WriteFile);
-        let target = resolve()?;
-        let mut check = || {
-            if resolve()? != target {
-                return Err("runtime path changed class=leaf".to_string());
+        self.write_data_once_with(file, contents, |_, detail| detail)
+    }
+
+    pub(crate) fn write_revocations_once(&self, contents: &[u8]) -> Result<(), String> {
+        let file = crate::social_state::PENDING_REVOCATIONS;
+        self.write_data_once_with(file, contents, |failure, _| match failure {
+            PublicationFailure::Unpublished(stage) => format!("data/{file} not written ({stage})"),
+            PublicationFailure::Uncertain(stage) => format!("data/{file} publication uncertain ({stage})"),
+        })
+    }
+
+    pub(crate) fn write_feedback_once(&self, contents: &[u8]) -> Result<(), OnceWriteError> {
+        let file = crate::feedback::FILE;
+        let resolve_err = |error: String| {
+            if transient_read_resolve(cfg!(windows), &error) {
+                OnceWriteError::Retry
+            } else {
+                OnceWriteError::Fatal
             }
-            Ok(())
         };
-        check()?;
-        let staged = crate::guarded_file::stage_once(&target, &mut &contents[..])
-            .map_err(|failure| failure.to_string())?;
-        check()?;
-        Self::validate_atomic_temp(&staged).map_err(|failure| failure.to_string())?;
+        let target = self
+            .resolve_path_detailed(RuntimeArea::Data, file, PathIntent::WriteFile)
+            .map_err(resolve_err)?;
+        self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            .map_err(resolve_err)?;
+        let staged = crate::guarded_file::stage_once(&target, &mut &contents[..]).map_err(|e| {
+            match e {
+                crate::guarded_file::Failure::Io { error, .. }
+                    if transient_read_io(cfg!(windows), &error) =>
+                {
+                    OnceWriteError::Retry
+                }
+                _ => OnceWriteError::Fatal,
+            }
+        })?;
+        self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            .map_err(resolve_err)?;
+        Self::validate_atomic_temp(&staged).map_err(|_| OnceWriteError::Fatal)?;
         staged
-            .commit(&mut check)
-            .map_err(|failure| failure.to_string())?;
-        self.resolve_path_detailed(area, file, PathIntent::ReadFile)?;
+            .commit(&mut || {
+                self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            })
+            .map_err(|e| match e {
+                crate::guarded_file::Failure::Io { class, error }
+                    if class != "dir/sync" && transient_read_io(cfg!(windows), &error) =>
+                {
+                    OnceWriteError::Retry
+                }
+                crate::guarded_file::Failure::Refused(msg)
+                    if transient_read_resolve(cfg!(windows), &msg) =>
+                {
+                    OnceWriteError::Retry
+                }
+                _ => OnceWriteError::Fatal,
+            })?;
+        self.resolve_path_detailed(RuntimeArea::Data, file, PathIntent::ReadFile)
+            .map_err(|_| OnceWriteError::Fatal)?;
+        Ok(())
+    }
+
+    fn write_data_once_with(
+        &self,
+        file: &str,
+        contents: &[u8],
+        error: impl Fn(PublicationFailure, String) -> String,
+    ) -> Result<(), String> {
+        use PublicationFailure::{Uncertain, Unpublished};
+        let (target, staged) = self.stage_data_once_with(file, contents, &error)?;
+        staged
+            .commit(&mut || {
+                self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            })
+            .map_err(|e| {
+                let phase = match e {
+                    crate::guarded_file::Failure::Io {
+                        class: "dir/sync", ..
+                    } => Uncertain("dir/sync"),
+                    _ => Unpublished("replace"),
+                };
+                error(phase, e.to_string())
+            })?;
+        self.resolve_path_detailed(RuntimeArea::Data, file, PathIntent::ReadFile)
+            .map_err(|e| error(Uncertain("revalidate"), e))?;
+        Ok(())
+    }
+
+    fn stage_data_once(
+        &self,
+        file: &str,
+        contents: &[u8],
+    ) -> Result<(PathBuf, crate::guarded_file::Staged), String> {
+        self.stage_data_once_with(file, contents, |_, detail| detail)
+    }
+
+    fn stage_data_once_with(
+        &self,
+        file: &str,
+        contents: &[u8],
+        error: impl Fn(PublicationFailure, String) -> String,
+    ) -> Result<(PathBuf, crate::guarded_file::Staged), String> {
+        use PublicationFailure::Unpublished;
+        let target = self
+            .resolve_path_detailed(RuntimeArea::Data, file, PathIntent::WriteFile)
+            .map_err(|e| error(Unpublished("resolve"), e))?;
+        self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            .map_err(|e| error(Unpublished("resolve"), e))?;
+        let staged = crate::guarded_file::stage_once(&target, &mut &contents[..])
+            .map_err(|e| error(Unpublished("stage"), e.to_string()))?;
+        self.validate_data_target_once(file, &target, PathIntent::WriteFile)
+            .map_err(|e| error(Unpublished("resolve"), e))?;
+        Self::validate_atomic_temp(&staged)
+            .map_err(|e| error(Unpublished("temp"), e.to_string()))?;
+        Ok((target, staged))
+    }
+
+    fn validate_data_target_once(
+        &self,
+        file: &str,
+        target: &Path,
+        intent: PathIntent,
+    ) -> Result<(), String> {
+        if self.resolve_path_detailed(RuntimeArea::Data, file, intent)? != target {
+            return Err("runtime path changed class=leaf".to_string());
+        }
         Ok(())
     }
 
@@ -1242,6 +1456,50 @@ impl RuntimeContext {
         crate::guarded_fs::remove_protected_file_with(&path, || {
             self.remove_file(RuntimeArea::Data, name)
         })
+    }
+
+    pub(crate) fn rename_file_once(
+        &self,
+        area: RuntimeArea,
+        from: &str,
+        to: &str,
+    ) -> Result<(), OnceRenameError> {
+        let resolve = |relative: &str, intent: PathIntent| -> Result<PathBuf, OnceRenameError> {
+            self.resolve_path_detailed(area, relative, intent)
+                .map_err(|error| {
+                    if transient_read_resolve(cfg!(windows), &error) {
+                        OnceRenameError::Retry
+                    } else {
+                        OnceRenameError::Fatal
+                    }
+                })
+        };
+        let source = resolve(from, PathIntent::ReadFile)?;
+        let target = resolve(to, PathIntent::WriteFile)?;
+        let recheck_source = resolve(from, PathIntent::ReadFile)?;
+        let recheck_target = resolve(to, PathIntent::WriteFile)?;
+        if recheck_source != source || recheck_target != target {
+            return Err(OnceRenameError::Fatal);
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(_) => return Err(OnceRenameError::AlreadyExists),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if transient_read_io(cfg!(windows), &error) => {
+                return Err(OnceRenameError::Retry);
+            }
+            Err(_) => return Err(OnceRenameError::Fatal),
+        }
+        match rename_no_replace(&source, &target) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && error.raw_os_error() == Some(183)) =>
+            {
+                Err(OnceRenameError::AlreadyExists)
+            }
+            Err(error) if transient_read_io(cfg!(windows), &error) => Err(OnceRenameError::Retry),
+            Err(_) => Err(OnceRenameError::Fatal),
+        }
     }
 
     pub fn rename_file(
@@ -1928,6 +2186,22 @@ enum ReadAttemptError {
     Fatal(&'static str),
 }
 
+pub(crate) enum OptionalTextNoWaitError {
+    Retry(&'static str),
+    Fatal(&'static str),
+}
+
+pub(crate) enum OnceWriteError {
+    Retry,
+    Fatal,
+}
+
+pub(crate) enum OnceRenameError {
+    AlreadyExists,
+    Retry,
+    Fatal,
+}
+
 const READ_CONFLICT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn transient_read_io(windows: bool, error: &std::io::Error) -> bool {
@@ -2526,6 +2800,39 @@ pub(crate) mod tests {
         let cfg = context.load_config().unwrap();
         assert_eq!(context.effective_console_token(&cfg), "config-console-token-abcdefghij", "a configured token wins");
         cleanup(&root);
+    }
+
+    #[test]
+    fn staged_mode_rejects_a_same_length_preset_change_before_replacement() {
+        let fixture = runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("staged-mode-")),
+            &json!({"consoleToken":"fixture-token"}),
+            &json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let target = context.data_dir().join(MODE_FILE);
+        let original = br#"{"mode":"mimic","revision":"before"}"#;
+        let requested = br#"{"mode":"closed-agent","closedAgentPreset":"p1","revision":"after"}"#;
+        let changed = br#"{"mode":"closed-agent","closedAgentPreset":"p2","revision":"after"}"#;
+        assert_eq!(requested.len(), changed.len());
+        assert_ne!(requested, changed);
+        fs::write(&target, original).unwrap();
+
+        let authority = context.try_authority_gate().unwrap();
+        let staged = authority.stage_mode_once(requested).unwrap();
+        let temp = staged.staged.temp().to_path_buf();
+        assert_eq!(fs::read(&temp).unwrap(), requested);
+        fs::write(&temp, changed).unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), changed);
+        assert!(matches!(staged.publish(), ModePublication::NotReplaced));
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert!(!temp.try_exists().unwrap());
+
+        let intact = authority.stage_mode_once(requested).unwrap();
+        let temp = intact.staged.temp().to_path_buf();
+        assert!(matches!(intact.publish(), ModePublication::Confirmed));
+        assert_eq!(fs::read(&target).unwrap(), requested);
+        assert!(!temp.try_exists().unwrap());
     }
 
     #[test]

@@ -1256,7 +1256,7 @@ impl Rig {
             },
             "slang": {"enabled": false},
             "harness": {"model": "ticket10-model", "summaries": false, "fallbacks": []},
-            "rollout": {"enabled": false, "rustGroups": []}
+            "rollout": {"enabled": false}
         });
         configure(&mut config);
         fs::write(root.join("config/config.json"), config.to_string()).unwrap();

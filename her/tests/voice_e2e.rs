@@ -2110,7 +2110,7 @@ fn the_per_item_guard_treats_a_missing_send_voice_flag_as_off_after_a_config_rel
     );
     assert_eq!(
         (s, b["error"].as_str()),
-        (500, Some("发送中止：会话状态、运行模式或访问名单已变动")),
+        (409, Some("发送中止：会话状态、运行模式或访问名单已变动")),
         "{b}"
     );
     assert_eq!(

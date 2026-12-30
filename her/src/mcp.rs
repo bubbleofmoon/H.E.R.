@@ -217,7 +217,7 @@ pub(crate) fn discovered_tools_for_runtime(
         return Vec::new();
     };
     let profile = if let Some(key) = key {
-        if !crate::social_state::access_allowed(cfg, mode, key) {
+        if !crate::social_state::participation_admitted(cfg, mode, key) {
             return Vec::new();
         }
         Profile::of_conversation(cfg, mode, key)
@@ -779,16 +779,24 @@ fn call_prepared_inner(name: &str, args: &Value, context: &RuntimeContext, recor
     format_memory_tool_outcome(name, args, recorded, call_tool_with_source(name, args, context))
 }
 
+fn menu_config(context: &RuntimeContext, mode: Option<crate::config::Mode>, key: &str) -> Option<Value> {
+    if key.is_empty() {
+        context.load_config_document().ok()
+    } else {
+        context.load_config_in_mode(Some(mode?)).ok()
+    }
+}
+
 fn serve_handlers(context: &RuntimeContext, key: &str) -> (ToolDiscovery, ToolDispatch) {
     use std::sync::Arc;
     let discovery_context = context.clone();
     let list_key = key.to_string();
     let tools: ToolDiscovery = Arc::new(move || {
-        let Ok(cfg) = discovery_context.load_config_document() else {
-            return Vec::new();
-        };
         let mode = crate::social_state::mode_checked(&discovery_context).ok();
         let key = list_key.trim();
+        let Some(cfg) = menu_config(&discovery_context, mode, key) else {
+            return Vec::new();
+        };
         discovered_tools_for_runtime(Some(&discovery_context), &cfg, mode, (!key.is_empty()).then_some(key))
     });
     let dispatch_context = context.clone();
@@ -796,8 +804,8 @@ fn serve_handlers(context: &RuntimeContext, key: &str) -> (ToolDiscovery, ToolDi
     let dispatch: ToolDispatch = Arc::new(move |name, arguments| {
         let mode = crate::social_state::mode_checked(&dispatch_context).ok();
         let key = call_key.trim();
-        let current_tools = match dispatch_context.load_config_document() {
-            Ok(cfg) => discovered_tools_for_runtime(
+        let current_tools = match menu_config(&dispatch_context, mode, key) {
+            Some(cfg) => discovered_tools_for_runtime(
                 Some(&dispatch_context),
                 &cfg,
                 mode,
@@ -805,12 +813,12 @@ fn serve_handlers(context: &RuntimeContext, key: &str) -> (ToolDiscovery, ToolDi
             ),
             // Unbound memory/settings calls report structured config errors from `memory_actions`,
             // while `qq_*` tools remain blocked when config cannot be loaded.
-            Err(_) if mode.is_some() && key.is_empty() => memory_tools()
+            None if mode.is_some() && key.is_empty() => memory_tools()
                 .get("tools")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
-            Err(_) => Vec::new(),
+            None => Vec::new(),
         };
         call_registered(name, arguments, &current_tools, &dispatch_context, key)
     });

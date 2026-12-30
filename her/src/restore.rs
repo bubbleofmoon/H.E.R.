@@ -46,6 +46,7 @@ impl Drop for Staging {
 }
 
 struct Prepared {
+    prior_access: Option<crate::social_state::access::MemoryHandoff>,
     _staging: Staging,
     zip: PathBuf,
     scrubbed_settings_db: Option<PathBuf>,
@@ -349,6 +350,7 @@ impl Prepared {
             .as_millis() as i64;
         let view = json!({"runtimeRoot":context.runtime_root(),"archive":ordinary_path(&absolute),"time":time,"scope":scope,"contents":contents,"replaces":replaces,"removes":removes,"includesState":state_included,"warnings":warnings,"confirmation":confirmation});
         Ok(Self {
+            prior_access: None,
             _staging: staging,
             zip,
             scrubbed_settings_db,
@@ -448,6 +450,28 @@ pub(crate) fn wait_until_writer_gate_contended(ids: &[std::thread::ThreadId]) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Keep the controller out through the entire access edit or maintenance pass,
+/// including memory-only replacement health checks. Acquire before interaction
+/// or any store. Fields drop in declaration order, releasing inner gates first.
+pub(crate) struct AccessLease {
+    _writers: Option<File>,
+    _restore: File,
+}
+
+pub(crate) fn access_lease(context: &RuntimeContext) -> Result<AccessLease, String> {
+    let restore = context.open_shared_locked_file(RuntimeArea::Data, "locks/restore.lock")
+        .map_err(|error| if error == "runtime file is already locked" {
+            "access repair deferred during restore"
+        } else {
+            "access restore gate unavailable"
+        })?;
+    let writers = writer_gate_shared(context)?;
+    if recovery_pending(context) {
+        return Err(RECOVERY_REASON.into());
+    }
+    Ok(AccessLease { _writers: writers, _restore: restore })
 }
 
 pub(crate) fn writer_gate_shared(context: &RuntimeContext) -> Result<Option<File>, String> {
@@ -1098,13 +1122,23 @@ fn stop_and_replace(
         ReplaceMode::Rollback { pair } => pair.is_none(),
     };
     let stopped = quiesce(context, by, control)?;
-    let live_snapshot = match &mode {
+    let rollback = matches!(mode, ReplaceMode::Rollback {..});
+    let mut live_snapshot = match &mode {
+        ReplaceMode::Forward { memory_only: false, .. } if !prepared.state_included => {
+            Some(crate::turn_ledger::snapshot_retaining_access(context).map_err(Step::Refused)?)
+        }
         ReplaceMode::Forward { memory_only, .. } if !*memory_only => {
-            Some(crate::turn_ledger::snapshot_live(context)?)
+            Some(crate::turn_ledger::snapshot_live_validated(context).map_err(Step::Refused)?)
         }
         ReplaceMode::Rollback { pair: Some((_, persisted)) } => Some((*persisted).clone()),
         _ => None,
     };
+    if !rollback {
+        if let Some(live) = &mut live_snapshot {
+            live.forward_state_included = Some(prepared.state_included);
+        }
+    }
+    let mut retained = None;
     let live_ambiguities = if matches!(mode, ReplaceMode::Forward { memory_only: true, .. }) {
         crate::memory::legacy_impressions::read_ambiguity_fingerprints(context)
             .map_err(Step::Refused)?
@@ -1154,6 +1188,13 @@ fn stop_and_replace(
             control.snapshot_ready().map_err(Step::Refused)?;
             #[cfg(test)]
             control.after_snapshot(context).map_err(Step::Refused)?;
+            if memory_only || !prepared.state_included {
+                retained = crate::social_state::access::prepare_memory(context, memory_only)
+                    .map_err(Step::Refused)?;
+                if memory_only {
+                    rollback.as_mut().ok_or_else(|| Step::Failed(recovery_error()))?.prior_access = retained.clone();
+                }
+            }
             if !memory_only {
                 Some(FullPublication::Forward(
                     rollback.as_ref().expect("staged rollback"),
@@ -1255,15 +1296,24 @@ fn stop_and_replace(
         }
     }
     control.store_replaced(context);
+    let prior = if rollback {
+        crate::social_state::access::check_rollback(context, prepared.prior_access.as_ref())?
+    } else {
+        None
+    };
     if memory_only || prepared.files.contains_key("memory.db") {
         // Rotate memory.db incarnation under writer_gate_exclusive so any detached backfill,
         // migration batch, or hit-recording job from before restore fails closed.
         crate::memory::rotate_incarnation_on_restore(context).map_err(Step::Failed)?;
     }
+    crate::social_state::access::finish_memory(context, retained.as_ref(), prior)?;
     if !memory_only {
         let live_snapshot = live_snapshot
-            .as_ref()
+            .as_mut()
             .expect("full restore snapshots live turn ledger");
+        if !rollback && prepared.state_included {
+            crate::social_state::access::bind_archive(context, live_snapshot, prepared.files.contains_key("conversations.db"))?;
+        }
         crate::turn_ledger::restore_live_snapshot(
             context,
             live_snapshot,
@@ -2073,6 +2123,14 @@ mod tests {
             conversations.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE probe(value TEXT); INSERT INTO probe VALUES('old conversation');").unwrap();
             Self(root)
         }
+        fn with_inbound(allow: Value) -> Self {
+            let fixture = Self::new();
+            let path = fixture.0.join("config/config.json");
+            let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            cfg["allow"] = allow;
+            fs::write(path, cfg.to_string()).unwrap();
+            fixture
+        }
         fn context(&self) -> RuntimeContext {
             RuntimeContext::from_root(&self.0).unwrap()
         }
@@ -2114,6 +2172,808 @@ mod tests {
             &mut control,
         ).unwrap_err();
         assert!(error.contains("pre-restore backup restored"), "{error}");
+    }
+
+    #[test]
+    fn historical_repair_restore_intersects_archived_turns_with_retained_ledger() {
+        use crate::turn_ledger::{self, Recorder, State};
+        let source = Fixture::new();
+        let key = "group:31";
+        let file = |f: &Fixture| f.0.join("data").join(crate::social_state::PENDING_REVOCATIONS);
+        let ctx = source.context();
+        let old = Recorder::begin(&ctx, key, "harness", "mention", "prior", &[], None).unwrap();
+        old.unknown("fixture", "pending").unwrap();
+        fs::write(file(&source), json!({
+            "pending":[{"mode":"closed-agent","before":{"ownerQQ":10},"after":{"ownerQQ":11}}],
+            "stops":[{"key":key,"session":"old-session"}]
+        }).to_string()).unwrap();
+        let archive = source.backup();
+        let destination = Fixture::new();
+        let local = destination.context();
+        let replacement = Recorder::begin(&local, key, "harness", "mention", "replacement", &[], None).unwrap();
+        turn_ledger::record_held(&local, key, &["new-held".into()]).unwrap();
+        destination.restore_full(&archive);
+        let restored: Value = serde_json::from_slice(&fs::read(file(&destination)).unwrap()).unwrap();
+        let nested = destination.backup();
+        for _ in 0..2 {
+            let reopened = destination.context();
+            let (_, failures) = crate::social_state::finish_pending_revocations(&reopened).unwrap();
+            assert!(failures.is_empty(), "{failures:?}");
+            assert_eq!(turn_ledger::read_turn(&reopened, &replacement.id).unwrap().unwrap().state, State::Begun);
+            assert_eq!(turn_ledger::held_events_of(&reopened, key).unwrap(), ["new-held"]);
+            assert_eq!(turn_ledger::reset_count(&reopened, key).unwrap(), 0);
+        }
+        // A second restore must recover original provenance even after the
+        // first destination had no matching turn in its retained ledger.
+        source.restore_full(&nested);
+        let rebound: Value = serde_json::from_slice(&fs::read(file(&source)).unwrap()).unwrap();
+        assert_ne!(rebound["restoreAccessV1"]["binding"], restored["restoreAccessV1"]["binding"]);
+        let (_, failures) = crate::social_state::finish_pending_revocations(&source.context()).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(turn_ledger::read_turn(&source.context(), &old.id).unwrap().unwrap().state, State::Cancelled);
+    }
+
+    #[test]
+    fn historical_repair_restore_respects_omitted_state_empty_rollback_and_stop_only() {
+        let source = Fixture::new();
+        let fixture = Fixture::new();
+        let pending = crate::social_state::PENDING_REVOCATIONS;
+        let destination = fixture.0.join("data").join(pending);
+        let before = json!({"pending":[],"stops":[{"key":"group:31","session":"stale"}]}).to_string();
+        fs::write(&destination, &before).unwrap();
+        fixture.restore_full(&source.backup());
+        assert!(!destination.exists());
+        fs::write(source.0.join("data").join(pending), &before).unwrap();
+        let archive = source.backup();
+        rollback_restore_fixture(&fixture.context(), &archive);
+        assert!(!destination.exists());
+        fixture.restore_full(&archive);
+        assert_eq!(fs::read_to_string(&destination).unwrap(), before);
+        crate::social_state::finish_pending_revocations(&fixture.context()).unwrap();
+        let after: Value = serde_json::from_slice(&fs::read(&destination).unwrap()).unwrap();
+        assert_eq!(after["stops"], json!([]));
+        let config = source.0.join("config/config.json");
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        cfg["backup"]["includeState"] = json!(false);
+        fs::write(config, cfg.to_string()).unwrap();
+        fs::write(&destination, &before).unwrap();
+        fixture.restore_full(&source.backup());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), before);
+    }
+
+    #[test]
+    fn historical_repair_retained_restore_refuses_a_missing_required_live_ledger() {
+        use crate::social_state::{finish_pending_revocations, PENDING_REVOCATIONS};
+        use crate::turn_ledger::{self, State};
+        let (_source, archive) = migrated_archive_without_state();
+        let (destination, saved, turn) = pending_ledger_outage();
+        let context = destination.context();
+        let data = context.data_dir();
+        let db = data.join("conversations.db");
+        let marker = data.join(PENDING_REVOCATIONS);
+        let pending = fs::read(&marker).unwrap();
+        let social = fs::read(data.join("social-v2.json")).unwrap();
+        let config = fs::read(context.config_file()).unwrap();
+        let generation = console_auth::restore_generation(&context).unwrap();
+        let plan = preview(&context, &archive, false).unwrap();
+        assert_eq!(plan["includesState"], false);
+        let mut control = FakeControl::default();
+        let result = execute_with(
+            &context, &archive, false, plan["confirmation"].as_str().unwrap(), "fixture-admin", &mut control,
+        );
+        let error = result.expect_err("an archive database cannot satisfy a retained live ledger requirement");
+        assert!(error.contains("Restore refused after stopping"), "{error}");
+        assert_eq!((control.stops, control.writes, control.restarts), (1, 0, 1));
+        assert!(control.replaced.is_empty() && control.health_finished.is_none());
+        assert!(matches!(
+            crate::lifecycle::DesiredStore::new(data.join("lifecycle")).read(),
+            crate::lifecycle::DesiredRead::Present(state) if state.state == crate::lifecycle::DesiredState::Running
+        ));
+        assert!(!recovery_pending(&context) && !db.exists());
+        assert_eq!(console_auth::restore_generation(&context).unwrap(), generation);
+        assert_eq!(fs::read(context.config_file()).unwrap(), config);
+        assert_eq!(fs::read(data.join("social-v2.json")).unwrap(), social);
+        assert_eq!(fs::read(&marker).unwrap(), pending);
+        fs::rename(saved, db).unwrap();
+        for _ in 0..2 {
+            let reopened = destination.context();
+            assert!(finish_pending_revocations(&reopened).unwrap().1.is_empty());
+            assert_eq!(turn_ledger::reset_count(&reopened, "group:31").unwrap(), 1);
+            assert_eq!(turn_ledger::read_turn(&reopened, &turn).unwrap().unwrap().state, State::Cancelled);
+            assert!(turn_ledger::has_ended_hold(&reopened, "group:31", "prior-held").unwrap());
+            assert_eq!(serde_json::from_slice::<Value>(&fs::read(&marker).unwrap()).unwrap()["pending"], json!([]));
+        }
+    }
+
+    fn migrated_archive_without_state() -> (Fixture, PathBuf) {
+        let source = Fixture::new();
+        let config = source.0.join("config/config.json");
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        cfg["backup"]["includeState"] = json!(false);
+        fs::write(config, cfg.to_string()).unwrap();
+        let context = source.context();
+        drop(crate::harness::store::Store::open(&context).unwrap());
+        assert!(crate::harness::store::open_revocation_ledger(&context).unwrap().is_some());
+        assert!(crate::harness::store::verbatim::restore::clear_epochs(&context).unwrap().is_empty());
+        let archive = source.backup();
+        (source, archive)
+    }
+
+    fn pending_ledger_outage() -> (Fixture, PathBuf, String) {
+        use crate::social_state::{finish_pending_revocations, generation, PENDING_REVOCATIONS};
+        let destination = Fixture::new();
+        let context = destination.context();
+        let data = context.data_dir();
+        let key = "group:31";
+        let old = "fixture-prior-generation";
+        fs::write(data.join("social-v2.json"), json!({
+            "conversations":{key:{"agentToken":old,"bootstrapSent":true}}
+        }).to_string()).unwrap();
+        crate::harness::store::seed_session(&context, key, "prior", old);
+        let turn = crate::turn_ledger::Recorder::begin(
+            &context, key, "harness", "mention", &generation(old), &[], None,
+        ).unwrap();
+        turn.unknown("fixture", "pending").unwrap();
+        crate::turn_ledger::record_held(&context, key, &["prior-held".into()]).unwrap();
+        let marker = data.join(PENDING_REVOCATIONS);
+        fs::write(&marker, json!({"pending":[
+            {"id":"prior-policy","mode":"mimic","before":{"allow":{"groups":[31]}},"after":{}}
+        ]}).to_string()).unwrap();
+        let db = data.join("conversations.db");
+        let saved = data.join("prior-ledger.db");
+        fs::rename(&db, &saved).unwrap();
+        fs::create_dir(&db).unwrap();
+        assert!(!finish_pending_revocations(&context).unwrap().1.is_empty());
+        let record: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(record["pending"][0]["requiresExistingLedger"], true);
+        assert_eq!(record["pending"][0]["targets"], json!([key]));
+        fs::remove_dir(&db).unwrap();
+        (destination, saved, turn.id)
+    }
+
+    #[test]
+    fn historical_repair_retained_restore_accepts_a_verified_store_and_genuine_first_use() {
+        use crate::social_state::{begin_access_change, finish_pending_revocations, PENDING_REVOCATIONS};
+        let (_source, archive) = migrated_archive_without_state();
+        let (existing, saved, turn) = pending_ledger_outage();
+        fs::rename(saved, existing.0.join("data/conversations.db")).unwrap();
+        let empty = Fixture::new();
+        fs::remove_file(empty.0.join("data/conversations.db")).unwrap();
+        assert!(begin_access_change(
+            &empty.context(), &json!({"allow":{"groups":[31]}}), &json!({}), "access-revoked",
+        ).unwrap().is_some());
+        for fixture in [&existing, &empty] {
+            let context = fixture.context();
+            let marker = context.data_dir().join(PENDING_REVOCATIONS);
+            let before = fs::read(&marker).unwrap();
+            let plan = preview(&context, &archive, false).unwrap();
+            assert_eq!(plan["includesState"], false);
+            fixture.restore_full(&archive);
+            assert_eq!(fs::read(&marker).unwrap(), before);
+            for _ in 0..2 {
+                let reopened = fixture.context();
+                assert!(finish_pending_revocations(&reopened).unwrap().1.is_empty());
+                assert_eq!(crate::turn_ledger::reset_count(&reopened, "group:31").unwrap(), 1);
+            }
+        }
+        assert_eq!(crate::turn_ledger::read_turn(&existing.context(), &turn).unwrap().unwrap().state,
+            crate::turn_ledger::State::Cancelled);
+        assert!(crate::turn_ledger::has_ended_hold(&existing.context(), "group:31", "prior-held").unwrap());
+    }
+
+    #[test]
+    fn historical_repair_retained_restore_refuses_a_malformed_unbound_identity() {
+        check_retained_receipts(Some("UPDATE turn_ledger_meta SET value='bad' WHERE key='access-ledger'"));
+    }
+
+    #[test]
+    fn historical_repair_retained_restore_refuses_a_receipt_without_its_identity() {
+        check_retained_receipts(Some("DELETE FROM turn_ledger_meta WHERE key='access-ledger'"));
+    }
+
+    #[test]
+    fn historical_repair_retained_restore_refuses_a_malformed_receipt_with_a_valid_identity() {
+        check_retained_receipts(Some("UPDATE turn_ledger_meta SET value='{}' WHERE key GLOB 'access-reset/*'"));
+    }
+
+    #[test]
+    fn historical_repair_retained_restore_refuses_a_receipt_with_a_different_reset_row() {
+        check_retained_receipts(Some("UPDATE turn_ledger_resets SET why='different' WHERE key='group:31'"));
+    }
+
+    #[test]
+    fn historical_repair_retained_restore_keeps_an_unbound_verified_receipt() {
+        check_retained_receipts(None);
+    }
+
+    fn check_retained_receipts(damage: Option<&str>) {
+        use crate::social_state::{finish_pending_revocations, PENDING_REVOCATIONS};
+        use crate::turn_ledger as ledger;
+        let (_source, archive) = migrated_archive_without_state();
+        let destination = Fixture::new();
+        let context = destination.context();
+        let data = context.data_dir();
+        let marker = data.join(PENDING_REVOCATIONS);
+        drop(crate::harness::store::Store::open(&context).unwrap());
+        fs::write(&marker, json!({"pending":[
+            {"mode":"mimic","before":{"allow":{"groups":[31]}},"after":{}}
+        ]}).to_string()).unwrap();
+        assert!(finish_pending_revocations(&context).unwrap().1.is_empty());
+        assert_eq!(ledger::reset_count(&context, "group:31").unwrap(), 1);
+        fs::remove_file(&marker).unwrap();
+        let db = data.join("conversations.db");
+        if let Some(statement) = damage {
+            assert_eq!(rusqlite::Connection::open(&db).unwrap().execute(statement, []).unwrap(), 1);
+        }
+        let original = ledger::snapshot_live(&context).unwrap();
+        assert!(original.access.keys().any(|key| key.starts_with("access-reset/")));
+        let generation = console_auth::restore_generation(&context).unwrap();
+        let plan = preview(&context, &archive, false).unwrap();
+        assert_eq!(plan["includesState"], false);
+        let mut control = FakeControl::default();
+        let result = execute_with(
+            &context, &archive, false, plan["confirmation"].as_str().unwrap(), "fixture-admin", &mut control,
+        );
+        if damage.is_some() {
+            let error = result.expect_err("unusable live access receipts were accepted");
+            assert!(error.contains("Restore refused after stopping"), "{error}");
+            assert_eq!((control.stops, control.writes, control.restarts), (1, 0, 1));
+            assert!(control.replaced.is_empty() && control.health_finished.is_none());
+            assert!(matches!(
+                crate::lifecycle::DesiredStore::new(data.join("lifecycle")).read(),
+                crate::lifecycle::DesiredRead::Present(state) if state.state == crate::lifecycle::DesiredState::Running
+            ));
+            assert_eq!(console_auth::restore_generation(&context).unwrap(), generation);
+        } else {
+            result.unwrap();
+        }
+        assert!(!recovery_pending(&context));
+        let reopened = destination.context();
+        let after = ledger::snapshot_live(&reopened).unwrap();
+        assert_eq!(after.access, original.access);
+        assert_eq!(after.resets, original.resets);
+        assert_eq!(ledger::reset_count(&reopened, "group:31").unwrap(), 1);
+    }
+
+    #[test]
+    fn historical_repair_retained_restore_resumes_owners_after_a_late_snapshot_read_failure() {
+        let (_source, archive) = migrated_archive_without_state();
+        let destination = Fixture::new();
+        let context = destination.context();
+        let data = context.data_dir();
+        fs::remove_file(data.join("conversations.db")).unwrap();
+        let plan = preview(&context, &archive, false).unwrap();
+        assert_eq!(plan["includesState"], false);
+        let mut control = FakeControl {
+            on_stop: Some(Box::new(|context, _| {
+                fs::create_dir(context.data_dir().join("turn-ledger.jsonl")).unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let error = execute_with(
+            &context, &archive, false, plan["confirmation"].as_str().unwrap(), "fixture-admin", &mut control,
+        ).unwrap_err();
+        assert!(error.contains("Restore refused after stopping"), "snapshot failure must resume the owners");
+        assert_eq!((control.stops, control.writes, control.restarts), (1, 0, 1));
+        assert!(!recovery_pending(&context) && !data.join("conversations.db").exists());
+        assert!(matches!(
+            crate::lifecycle::DesiredStore::new(data.join("lifecycle")).read(),
+            crate::lifecycle::DesiredRead::Present(state) if state.state == crate::lifecycle::DesiredState::Running
+        ));
+    }
+
+    #[test]
+    fn historical_repair_deferred_archive_uses_only_the_verified_source_session() {
+        use crate::social_state::{finish_pending_revocations, token, PENDING_REVOCATIONS};
+        use crate::turn_ledger::{self, Recorder, State};
+        let (_source, archive) = deferred_archive("archived-session");
+        let key = "group:31";
+        for replace in [false, true] {
+            let first = Fixture::new();
+            first.restore_full(&archive);
+            let nested = first.backup();
+            let destination = Fixture::new();
+            destination.restore_full(&nested);
+            let context = destination.context();
+            let path = context.data_dir().join(PENDING_REVOCATIONS);
+            let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let old = token(&context, key).unwrap().unwrap();
+            let newer = replace.then(|| {
+                let current = crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
+                crate::harness::store::seed_session(&context, key, "destination-session", &current);
+                let turn = Recorder::begin(&context, key, "harness", "mention",
+                    &crate::social_state::generation(&current), &[], None).unwrap();
+                turn_ledger::record_held(&context, key, &["destination-held".into()]).unwrap();
+                (current, turn.id)
+            });
+            for _ in 0..2 {
+                let reopened = destination.context();
+                let (_, failures) = finish_pending_revocations(&reopened).unwrap();
+                assert!(failures.is_empty(), "an exact archived stop and generation must survive a nested restore");
+                let sessions = record["restoreAccessV1"]["source"]["live"].as_object().unwrap();
+                assert_eq!(sessions.len(), 1, "unrelated sessions must stay out of the binding");
+                assert_eq!(sessions[key]["session"], "archived-session");
+                assert_eq!(sessions[key]["epoch"], crate::social_state::generation(&old));
+                if let Some((current, id)) = &newer {
+                    assert_eq!(token(&reopened, key).unwrap().as_ref(), Some(current));
+                    assert_eq!(turn_ledger::reset_count(&reopened, key).unwrap(), 0);
+                    assert_eq!(turn_ledger::read_turn(&reopened, id).unwrap().unwrap().state, State::Begun);
+                    assert_eq!(turn_ledger::held_events_of(&reopened, key).unwrap(), ["destination-held"]);
+                } else {
+                    assert_ne!(token(&reopened, key).unwrap().unwrap(), old);
+                    assert_eq!(turn_ledger::reset_count(&reopened, key).unwrap(), 1);
+                }
+                let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(after["pending"], json!([]));
+                assert_eq!(after["stops"], json!([]));
+            }
+        }
+    }
+
+    fn deferred_archive(session: &str) -> (Fixture, PathBuf) {
+        use crate::social_state::{finish_pending_revocations, PENDING_REVOCATIONS};
+        let source = Fixture::new();
+        let context = source.context();
+        let data = context.data_dir();
+        let social = data.join("social-v2.json");
+        let db = data.join("conversations.db");
+        let marker = data.join(PENDING_REVOCATIONS);
+        fs::write(&social, json!({"conversations":{
+            "group:31":{"agentToken":"fixture-source"},
+            "group:32":{"agentToken":"fixture-unrelated"}
+        }}).to_string()).unwrap();
+        crate::harness::store::seed_session(&context, "group:31", "archived-session", "fixture-source");
+        crate::harness::store::seed_session(&context, "group:32", "unrelated-session", "fixture-unrelated");
+        fs::write(&marker, json!({
+            "pending":[{"mode":"mimic","before":{"allow":{"groups":[31]}},"after":{}}],
+            "stops":[{"key":"group:31","session":session}]
+        }).to_string()).unwrap();
+        let saved_db = source.0.join("saved.db");
+        let saved_social = source.0.join("saved-social.json");
+        fs::rename(&social, &saved_social).unwrap();
+        fs::rename(&db, &saved_db).unwrap();
+        fs::create_dir(&db).unwrap();
+        assert!(!finish_pending_revocations(&context).unwrap().1.is_empty());
+        let record: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(record["pending"][0]["deferredEpochsV1"], true);
+        fs::remove_dir(&db).unwrap();
+        fs::rename(saved_db, db).unwrap();
+        fs::rename(saved_social, social).unwrap();
+        let archive = source.backup();
+        (source, archive)
+    }
+
+    #[test]
+    fn historical_repair_deferred_archive_never_borrows_a_destination_match() {
+        use crate::social_state::{finish_pending_revocations, live_sessions, token, PENDING_REVOCATIONS};
+        let (_source, archive) = deferred_archive("old-stop");
+        let first = Fixture::new();
+        first.restore_full(&archive);
+        let database = rusqlite::Connection::open(first.0.join("data/conversations.db")).unwrap();
+        assert_eq!(database.execute("UPDATE sessions SET id='old-stop' WHERE id='archived-session'", []).unwrap(), 1);
+        drop(database);
+        let nested = first.backup();
+        let second = Fixture::new();
+        second.restore_full(&nested);
+        for fixture in [&first, &second] {
+            let context = fixture.context();
+            let key = "group:31";
+            assert_eq!(live_sessions(&context).unwrap()[key], "old-stop");
+            let old = token(&context, key).unwrap();
+            assert!(!finish_pending_revocations(&context).unwrap().1.is_empty());
+            assert_eq!(token(&context, key).unwrap(), old);
+            assert_eq!(crate::turn_ledger::reset_count(&context, key).unwrap(), 0);
+            let pending = context.data_dir().join(PENDING_REVOCATIONS);
+            let record: Value = serde_json::from_slice(&fs::read(pending).unwrap()).unwrap();
+            assert_eq!(record["pending"].as_array().unwrap().len(), 1);
+            assert_eq!(record["stops"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn historical_repair_deferred_archive_refuses_damaged_source_session_evidence() {
+        use crate::social_state::{finish_pending_revocations, generation, token, PENDING_REVOCATIONS};
+        let (_source, archive) = deferred_archive("archived-session");
+        let destination = Fixture::new();
+        destination.restore_full(&archive);
+        let context = destination.context();
+        let key = "group:31";
+        let old = token(&context, key).unwrap().unwrap();
+        let path = context.data_dir().join(PENDING_REVOCATIONS);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["restoreAccessV1"]["source"].as_object_mut().unwrap().remove("live");
+        fs::write(&path, record.to_string()).unwrap();
+        assert!(!finish_pending_revocations(&context).unwrap().1.is_empty(),
+            "an older archive without a source identity cannot borrow the current one");
+        for damaged in [
+            json!(null),
+            json!({key:{"session":"archived-session","epoch":generation("replacement")}}),
+            json!({key:{"session":"wrong","epoch":generation(&old)}}),
+            json!({"group:031":{"session":"archived-session","epoch":generation(&old)}}),
+            json!({"group:32":{"session":"unrelated-session","epoch":generation("fixture-unrelated")}}),
+        ] {
+            record["restoreAccessV1"]["source"]["live"] = damaged;
+            let raw = record.to_string();
+            fs::write(&path, &raw).unwrap();
+            assert!(finish_pending_revocations(&context).is_err(), "invalid source binding accepted");
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            assert_eq!(token(&context, key).unwrap().as_deref(), Some(old.as_str()));
+            assert_eq!(crate::turn_ledger::reset_count(&context, key).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn historical_repair_partial_archive_checks_unfrozen_targets_against_the_source() {
+        use crate::social_state::{finish_pending_revocations, generation, token, PENDING_REVOCATIONS};
+        use crate::turn_ledger::{self, Recorder};
+        let key = "group:31";
+        let original = "original-fixture-token";
+        for case in ["replacement", "conflicting-turn", "missing-proof", "destination", "matching"] {
+            let source = Fixture::new();
+            let context = source.context();
+            let social = context.data_dir().join("social-v2.json");
+            let marker = context.data_dir().join(PENDING_REVOCATIONS);
+            crate::harness::store::seed_session(&context, key, "prior-session", original);
+            fs::write(&social, json!({"conversations":{key:{"agentToken":false}}}).to_string()).unwrap();
+            fs::write(&marker, json!({
+                "pending":[{"mode":"mimic","before":{"allow":{"groups":[31]}},"after":{}}],
+                "stops":[{"key":key,"session":"prior-session"}]
+            }).to_string()).unwrap();
+            assert!(!finish_pending_revocations(&context).unwrap().1.is_empty());
+            let selection: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+            let partial = &selection["pending"][0]["repairV1"];
+            assert_eq!(partial["selectionComplete"], false);
+            assert!(partial["keys"].get(key).is_none());
+            let credential = if case == "replacement" {
+                crate::harness::store::seed_session(&context, key, "later-session", "later-fixture-token");
+                "later-fixture-token"
+            } else {
+                original
+            };
+            fs::write(&social, json!({"conversations":{key:{"agentToken":credential}}}).to_string()).unwrap();
+            if case == "conflicting-turn" {
+                Recorder::begin(&context, key, "harness", "mention",
+                    &generation("different-fixture-token"), &[], None).unwrap();
+            }
+            let destination = Fixture::new();
+            destination.restore_full(&source.backup());
+            let local = destination.context();
+            let retained = local.data_dir().join(PENDING_REVOCATIONS);
+            if case == "missing-proof" {
+                let mut record: Value = serde_json::from_slice(&fs::read(&retained).unwrap()).unwrap();
+                record["restoreAccessV1"]["source"].as_object_mut().unwrap().remove("live");
+                fs::write(&retained, record.to_string()).unwrap();
+            }
+            if case == "destination" {
+                crate::social_state::ensure_or_rotate(&local, key, true).unwrap();
+            }
+            let before = token(&local, key).unwrap().unwrap();
+            for _ in 0..2 {
+                let reopened = destination.context();
+                let (_, errors) = finish_pending_revocations(&reopened).unwrap();
+                let repaired = matches!(case, "matching" | "destination");
+                assert_eq!(errors.is_empty(), repaired,
+                    "an incomplete archived selection must verify its original session and turns: {case}");
+                let record: Value = serde_json::from_slice(&fs::read(&retained).unwrap()).unwrap();
+                assert_eq!(record["pending"].as_array().unwrap().is_empty(), repaired);
+                assert_eq!(record["stops"].as_array().unwrap().is_empty(), repaired);
+                assert_eq!(token(&reopened, key).unwrap().unwrap() != before, case == "matching");
+                assert_eq!(turn_ledger::reset_count(&reopened, key).unwrap(), usize::from(case == "matching"));
+            }
+        }
+    }
+
+    #[test]
+    fn historical_repair_empty_snapshot_keeps_a_required_migrated_ledger() {
+        for probe in [false, true] {
+            check_empty_access_snapshot(probe, "migrated", false);
+            check_empty_access_snapshot(probe, "with-identity", false);
+        }
+    }
+
+    #[test]
+    fn historical_repair_empty_snapshot_preserves_a_fully_requeued_legacy_source() {
+        for probe in [false, true] {
+            check_empty_access_snapshot(probe, "requeued", false);
+            check_empty_access_snapshot(probe, "held-and-requeued", false);
+        }
+    }
+
+    #[test]
+    fn historical_repair_empty_snapshot_leaves_unrequired_first_use_alone() {
+        for probe in [false, true] {
+            check_empty_access_snapshot(probe, "first-use", false);
+        }
+    }
+
+    #[test]
+    fn historical_repair_empty_snapshot_rollback_reuses_the_verified_empty_ledger() {
+        for probe in [false, true] {
+            for kind in ["migrated", "with-identity", "requeued", "held-and-requeued"] {
+                check_empty_access_snapshot(probe, kind, true);
+            }
+        }
+    }
+
+    fn check_empty_access_snapshot(probe: bool, kind: &str, rollback: bool) {
+        use crate::harness::store::{open_revocation_ledger, Store};
+        use crate::social_state::{finish_pending_revocations, PENDING_REVOCATIONS};
+        use crate::turn_ledger as ledger;
+        let source = Fixture::new();
+        let config = source.0.join("config/config.json");
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        cfg["backup"]["includeState"] = json!(false);
+        fs::write(config, cfg.to_string()).unwrap();
+        if !probe {
+            fs::remove_file(source.0.join("data/conversations.db")).unwrap();
+        }
+        let archive = source.backup();
+        let destination = Fixture::new();
+        let context = destination.context();
+        let data = context.data_dir();
+        let db = data.join("conversations.db");
+        let legacy = data.join("turn-ledger.jsonl");
+        let marker = data.join(PENDING_REVOCATIONS);
+        fs::remove_file(&db).unwrap();
+        let key = "group:31";
+        let identity = ledger::mint_id("ledger-");
+        if kind != "first-use" {
+            let sqlite = matches!(kind, "migrated" | "with-identity");
+            let saved = destination.0.join("prior-ledger.db");
+            if sqlite {
+                drop(Store::open(&context).unwrap());
+                if kind == "with-identity" {
+                    rusqlite::Connection::open(&db).unwrap().execute(
+                        "INSERT INTO turn_ledger_meta(key,value) VALUES('access-ledger',?1)", [&identity],
+                    ).unwrap();
+                }
+                fs::rename(&db, &saved).unwrap();
+            }
+            fs::write(&marker, json!({"pending":[
+                {"mode":"mimic","before":{"allow":{"groups":[31]}},"after":{}}
+            ]}).to_string()).unwrap();
+            let blocked = if sqlite { &db } else { &legacy };
+            fs::create_dir(blocked).unwrap();
+            assert!(!finish_pending_revocations(&context).unwrap().1.is_empty());
+            fs::remove_dir(blocked).unwrap();
+            let pending: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+            let requirement = if sqlite { "requiresExistingLedger" } else { "requiresLegacyLedger" };
+            assert_eq!(pending["pending"][0][requirement], true);
+            if sqlite {
+                fs::rename(saved, &db).unwrap();
+            } else {
+                let held = json!({"k":"held","key":key,"inbound":["released"],"t":1});
+                let release = json!({"k":"requeued","key":key,"inbound":["released"],"t":2});
+                let rows = if kind == "requeued" { format!("{release}\n") } else { format!("{held}\n{release}\n") };
+                fs::write(&legacy, rows).unwrap();
+            }
+        }
+        assert_eq!(ledger::snapshot_live(&context).unwrap().has_data(), kind == "with-identity");
+        let prior = fs::read(&marker).ok();
+        let plan = preview(&context, &archive, false).unwrap();
+        assert_eq!(plan["includesState"], false);
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut control = FakeControl {
+            unhealthy: rollback,
+            on_health: Some(Box::new(move |ctx| {
+                assert!(!ctx.data_dir().join("turn-ledger.jsonl").exists());
+                send.send(ledger::snapshot_live(ctx)?.access).unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let result = execute_with(
+            &context, &archive, false, plan["confirmation"].as_str().unwrap(), "fixture-admin", &mut control,
+        );
+        if rollback {
+            let error = result.unwrap_err();
+            assert!(error.contains("Restore rolled back"), "{error}");
+            assert_eq!((control.stops, control.restarts), (2, 2));
+        } else {
+            result.unwrap();
+        }
+        let forward = receive.try_recv().unwrap();
+        assert!(!recovery_pending(&context));
+        assert_eq!(fs::read(&marker).ok(), prior);
+        if kind == "first-use" {
+            assert!(forward.is_empty());
+            assert_eq!(db.exists(), probe);
+            assert!(open_revocation_ledger(&context).unwrap().is_none());
+            return;
+        }
+        assert!(open_revocation_ledger(&context).unwrap().is_some(),
+            "a verified but empty retained ledger was discarded: {kind}, probe={probe}");
+        let live = ledger::snapshot_live(&context).unwrap();
+        assert!(ledger::access::valid_id(&forward["access-ledger"], "ledger-"));
+        assert_eq!(live.access, forward);
+        if kind == "with-identity" {
+            assert_eq!(live.access.get("access-ledger"), Some(&identity));
+        }
+        assert!(!legacy.exists());
+        for _ in 0..2 {
+            let reopened = destination.context();
+            assert!(finish_pending_revocations(&reopened).unwrap().1.is_empty());
+            assert_eq!(ledger::reset_count(&reopened, key).unwrap(), 1);
+            assert_eq!(ledger::snapshot_live(&reopened).unwrap().access["access-ledger"], forward["access-ledger"]);
+            assert!(ledger::held_events_of(&reopened, key).unwrap().is_empty());
+            assert!(!ledger::has_ended_hold(&reopened, key, "released").unwrap());
+            assert_eq!(serde_json::from_slice::<Value>(&fs::read(&marker).unwrap()).unwrap()["pending"], json!([]));
+        }
+    }
+
+    #[test]
+    fn historical_repair_empty_snapshot_checks_archive_identity_before_publication() {
+        use crate::social_state::{finish_pending_revocations, PENDING_REVOCATIONS};
+        use crate::turn_ledger as ledger;
+        for (identity, bad_hold) in [
+            (None, false),
+            (Some(ledger::mint_id("ledger-")), false),
+            (Some("malformed".to_owned()), false),
+            (Some(ledger::mint_id("ledger-")), true),
+        ] {
+            let source = Fixture::new();
+            let source_ctx = source.context();
+            drop(crate::harness::store::Store::open(&source_ctx).unwrap());
+            if let Some(id) = &identity {
+                rusqlite::Connection::open(source_ctx.data_dir().join("conversations.db")).unwrap().execute(
+                    "INSERT INTO turn_ledger_meta(key,value) VALUES('access-ledger',?1)", [id],
+                ).unwrap();
+            }
+            if bad_hold {
+                ledger::record_held(&source_ctx, "group:031", &["prior".into()]).unwrap();
+                let captured = ledger::access::archived(&source_ctx, &Default::default()).unwrap().unwrap();
+                assert_eq!(captured.inventory.ledger, *identity.as_ref().unwrap());
+                assert_eq!(captured.inventory.holds[0].0, "group:031");
+            }
+            fs::write(source_ctx.data_dir().join(PENDING_REVOCATIONS), json!({"pending":[
+                {"mode":"mimic","before":{"allow":{"groups":[31]}},"after":{}}
+            ]}).to_string()).unwrap();
+            let archive = source.backup();
+            let destination = Fixture::new();
+            let context = destination.context();
+            let marker = context.data_dir().join(PENDING_REVOCATIONS);
+            let prior = json!({"pending":[],"extra":"retained"}).to_string();
+            fs::write(&marker, &prior).unwrap();
+            let plan = preview(&context, &archive, false).unwrap();
+            assert_eq!(plan["includesState"], true);
+            let mut control = FakeControl::default();
+            let result = execute_with(&context, &archive, false, plan["confirmation"].as_str().unwrap(),
+                "fixture-admin", &mut control);
+            if bad_hold || identity.as_deref() == Some("malformed") {
+                let error = result.expect_err("malformed archived access evidence was published");
+                assert!(error.contains("Restore rolled back"), "{error}");
+                assert_eq!((control.stops, control.restarts), (2, 1));
+                assert_eq!(fs::read_to_string(&marker).unwrap(), prior);
+                assert!(!recovery_pending(&context));
+                assert!(crate::harness::store::open_revocation_ledger(&context).unwrap().is_none());
+            } else {
+                assert!(result.is_ok());
+                let record: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+                let id = record["restoreAccessV1"]["source"]["inventory"]["ledger"].as_str().unwrap();
+                assert!(ledger::access::valid_id(id, "ledger-"));
+                if let Some(old) = identity { assert_eq!(id, old); }
+                let bound = record["restoreAccessV1"]["destinationLedger"].as_str().unwrap();
+                for _ in 0..2 {
+                    let reopened = destination.context();
+                    assert!(finish_pending_revocations(&reopened).unwrap().1.is_empty());
+                    assert_eq!(ledger::snapshot_live(&reopened).unwrap().access["access-ledger"], bound);
+                    assert_eq!(ledger::reset_count(&reopened, "group:31").unwrap(), 0);
+                    let done: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+                    assert_eq!(done["pending"], json!([]));
+                    assert!(done.get("restoreAccessV1").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn historical_repair_restore_rebinds_only_verified_affinity_baselines() {
+        use crate::social_state::{finish_pending_revocations, PENDING_REVOCATIONS};
+        const KEY: &str = "group:31";
+        for (memory_only, unhealthy, swapped) in [
+            (true,false,false), (true,true,false), (false,true,false),
+            (true,true,true), (false,true,true),
+        ] {
+            let f = Fixture::new();
+            let context = f.context();
+            let config = f.0.join("config/config.json");
+            let mut cfg = context.load_config().unwrap();
+            cfg["allow"] = json!({"groups":[31]});
+            cfg["rollout"] = json!({"rustGroups":[KEY]});
+            cfg["backup"] = json!({"includeState":true});
+            fs::write(config, cfg.to_string()).unwrap();
+            fs::write(f.0.join("data/mode.json"), r#"{"mode":"chatonly"}"#).unwrap();
+            fs::write(f.0.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+            let generation = || crate::memory::open_store(&context, &cfg).unwrap()
+                .current_admission_generation(KEY).unwrap().unwrap();
+            let first = generation();
+            let archive = f.backup();
+            let store = crate::memory::open_store(&context,&cfg).unwrap();
+            store.mark_scope_revoking(KEY).unwrap();
+            let prior = store.mark_scope_active(KEY).unwrap();
+            drop(store);
+            crate::turn_ledger::record_reset(&context,"private:11",None).unwrap();
+            let ledger = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
+            ledger.execute_batch("CREATE TRIGGER block_reset BEFORE INSERT ON turn_ledger_resets
+                BEGIN SELECT RAISE(ABORT, 'fixture'); END").unwrap();
+            let path = f.0.join("data").join(PENDING_REVOCATIONS);
+            fs::write(&path, json!({"pending":[{"mode":"chat","before":{"allow":{"groups":[31]}},"after":{}}]}).to_string()).unwrap();
+            assert!(!finish_pending_revocations(&context).unwrap().1.is_empty());
+            ledger.execute_batch("DROP TRIGGER block_reset").unwrap();
+            drop(ledger);
+            let frozen: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(frozen["pending"][0]["repairV1"].is_object());
+            if swapped {
+                let db = crate::memory::open_ready_for_runtime(&context).unwrap();
+                her_memory::rotate_incarnation(&db).unwrap();
+                db.execute("UPDATE affinity_scope_generations SET generation=generation+1", []).unwrap();
+            }
+            let plan = preview(&context, &archive, memory_only).unwrap();
+            let mut control = FakeControl { unhealthy, ..Default::default() };
+            let outcome = execute_with(&context,&archive,memory_only,plan["confirmation"].as_str().unwrap(),"fixture-admin",&mut control);
+            if unhealthy {
+                let error = outcome.unwrap_err();
+                assert!(error.contains("pre-restore backup restored"),"{error}");
+            } else {
+                outcome.unwrap();
+            }
+            let restored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(restored["pending"], frozen["pending"]);
+            if swapped {
+                assert!(restored.get("memoryRestoreV1").is_none());
+                for _ in 0..2 {
+                    let result = finish_pending_revocations(&f.context());
+                    assert!(result.is_err() || !result.unwrap().1.is_empty());
+                    assert_eq!(generation(), prior+1);
+                }
+            } else {
+                assert_eq!(restored["memoryRestoreV1"]["phase"], "ready");
+                for _ in 0..2 {
+                    let (_,failures) = finish_pending_revocations(&f.context()).unwrap();
+                    assert!(failures.is_empty(),"{failures:?}");
+                    assert_eq!(generation(), if unhealthy { prior+2 } else { first+2 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn historical_repair_full_restore_refuses_corrupt_live_access_metadata() {
+        let f = Fixture::new();
+        let context = f.context();
+        let config = f.0.join("config/config.json");
+        let mut cfg = context.load_config().unwrap();
+        cfg["backup"] = json!({"includeState": true});
+        fs::write(&config, cfg.to_string()).unwrap();
+        let archive = f.backup();
+        crate::turn_ledger::record_reset(&context, "private:11", None).unwrap();
+        let ledger = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
+        ledger
+            .execute(
+                "INSERT OR REPLACE INTO turn_ledger_meta(key, value) VALUES('access-ledger', 'not-valid')",
+                [],
+            )
+            .unwrap();
+        drop(ledger);
+        let before = fs::read(&config).unwrap();
+        let plan = preview(&context, &archive, false).unwrap();
+        let mut control = FakeControl::default();
+        let err = execute_with(
+            &context,
+            &archive,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut control,
+        )
+        .unwrap_err();
+        assert!(!err.contains("pre-restore backup restored"), "{err}");
+        assert!(
+            !f.0.join("data").join(RECOVERY_INTENT).exists(),
+            "refused restore must not leave RECOVERY_INTENT behind"
+        );
+        assert_eq!(fs::read(&config).unwrap(), before);
     }
 
     #[test]
@@ -4332,7 +5192,7 @@ mod tests {
 
     #[test]
     fn verbatim_state_excluded_restore_rejects_a_clear_mismatch_in_either_direction() {
-        let f = Fixture::new();
+        let f = Fixture::with_inbound(json!({"groups":[41]}));
         let context = f.context();
         let config = f.0.join("config/config.json");
         let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
@@ -4422,7 +5282,7 @@ mod tests {
     #[test]
     fn verbatim_older_full_restore_preserves_live_floor_identity_and_archived_text_only() {
         use crate::harness::store::verbatim::read::{Detail, Reader};
-        let f = Fixture::new();
+        let f = Fixture::with_inbound(json!({"groups":[41,42]}));
         let context = f.context();
         let cfg = json!({});
         let key = "group:41";
@@ -4523,7 +5383,7 @@ mod tests {
     #[test]
     fn full_restore_clear_denies_originals_missing_from_an_intermediate_archive() {
         use crate::harness::store::verbatim::read::{Detail, Reader};
-        let f = Fixture::new();
+        let f = Fixture::with_inbound(json!({"groups":[41,42]}));
         let context = f.context();
         let cfg = json!({});
         let key = "group:41";
@@ -4579,7 +5439,7 @@ mod tests {
     #[test]
     fn full_restore_clear_denies_legacy_replies_without_denying_reused_sequences() {
         use crate::harness::store::{reply_page, Store};
-        let f = Fixture::new();
+        let f = Fixture::with_inbound(json!({"groups":[41]}));
         let context = f.context();
         let key = "group:41";
         let peer = "group:42";
@@ -4645,7 +5505,7 @@ mod tests {
 
     #[test]
     fn verbatim_backup_refuses_a_social_snapshot_crossing_a_clear() {
-        let f = Fixture::new();
+        let f = Fixture::with_inbound(json!({"groups":[41]}));
         let context = f.context();
         let key = "group:41";
         crate::social_state::record_reserved2_incoming(
@@ -4702,7 +5562,7 @@ mod tests {
     fn verbatim_legacy_archive_over_a_v3_destination_keeps_live_projection_and_ledger() {
         use crate::harness::store::verbatim::read::Reader;
         use crate::turn_ledger::{read_turns, Recorder};
-        let f = Fixture::new();
+        let f = Fixture::with_inbound(json!({"private":[41]}));
         let context = f.context();
         let key = "private:41";
         let social = f.0.join("data/social-v2.json");
@@ -4781,7 +5641,7 @@ mod tests {
     #[test]
     fn verbatim_restore_never_relinks_a_different_source_at_the_same_number() {
         use crate::harness::store::verbatim::read::{Detail, Reader};
-        let f = Fixture::new();
+        let f = Fixture::with_inbound(json!({"groups":[41]}));
         let context = f.context();
         let key = "group:41";
         let cfg = json!({});
@@ -4842,7 +5702,7 @@ mod tests {
     fn verbatim_full_restore_does_not_republish_a_post_backup_confirmation_awaiting_projection() {
         use crate::harness::store::verbatim::read::Reader;
         use crate::recorded_send::{recover_history, History, Proof, Recorded};
-        let f = Fixture::new();
+        let f = Fixture::with_inbound(json!({"groups":[41]}));
         let context = f.context();
         let key = "group:41";
         let cfg = json!({});
@@ -5343,7 +6203,7 @@ mod tests {
 
         for (label, conv_doc, expected_floor) in scenarios {
             let key = "group:88";
-            let src = Fixture::new();
+            let src = Fixture::with_inbound(json!({"groups":[88]}));
             let src_ctx = src.context();
             fs::write(
                 src.0.join("data/social-v2.json"),

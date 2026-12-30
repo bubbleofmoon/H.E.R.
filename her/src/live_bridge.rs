@@ -260,12 +260,7 @@ fn report_rollout_scope(context: &runtime::RuntimeContext, cfg: &Value) -> Vec<S
 /// admitted conversations replay, the other events are settled. Without a readable configuration nothing is decided
 /// and every event stays saved for the next connection.
 pub(crate) fn replay_admitted(mode: crate::config::Mode, cfg: &Value, key: &str) -> bool {
-    match mode {
-        crate::config::Mode::Mimic => social_state::inbound_admitted(cfg, key),
-        crate::config::Mode::ChatOnly | crate::config::Mode::ClosedAgent => {
-            crate::chat::allowed_in_mode(cfg, mode, key)
-        }
-    }
+    social_state::participation_admitted(cfg, mode, key)
 }
 
 fn split_replayable_in_mode(
@@ -868,6 +863,10 @@ async fn next_replay_admitted(
             social_state::AdmissionVerdict::Valid
             | social_state::AdmissionVerdict::LegacyAllowed => {}
         }
+        if !replay_admitted(current.mode, &cfg, &queued.item.conversation) {
+            journal.retire_replay(queued.item.event_key, crate::now_ms() as i64).await?;
+            continue;
+        }
         if replay_current(journal, &queued.item.event_key, &admitted, &current).await? {
             return Ok(Some((queued, current, effective_adm, cfg)));
         }
@@ -903,7 +902,7 @@ fn is_reserved2_mode(context: &runtime::RuntimeContext) -> bool {
 
 fn mute_group_admitted(context: &runtime::RuntimeContext, cfg: &Value, key: &str) -> bool {
     match social_state::mode_checked(context) {
-        Ok(crate::config::Mode::Mimic) => social_state::inbound_admitted(cfg, key),
+        Ok(crate::config::Mode::Mimic) => social_state::mimic_admitted(cfg, key),
         Ok(mode) => crate::chat::allowed_in_mode(cfg, mode, key),
         Err(_) => false,
     }
@@ -1079,7 +1078,7 @@ pub(crate) fn sync_wake_configs(
                 let finite = crate::conversation_state::Conversation::from_value(conversation)
                     .and_then(|c| c.wake_config().cloned())
                     .is_some_and(|wc| wc.is_infinite_false() && wc.sleep_until_ms().is_some());
-                if finite && social_state::inbound_admitted(cfg, key) {
+                if finite && social_state::mimic_admitted(cfg, key) {
                     drivers.entry(key.clone()).or_insert_with(|| {
                         session::Driver::new(
                             session::scheduler_from_state(wake_cfg_of(cfg), conversation),
@@ -1091,7 +1090,7 @@ pub(crate) fn sync_wake_configs(
         }
     }
     for (key, driver) in drivers.iter_mut() {
-        if !social_state::inbound_admitted(cfg, key) {
+        if !social_state::mimic_admitted(cfg, key) {
             continue;
         }
         let Some(wc_val) = state
@@ -2749,7 +2748,8 @@ pub(crate) async fn run(
                 match ingress_for(
                     read.is_ok(),
                     holds,
-                    !replayed && (!replay_queue.is_empty() || hold_state.blocks_ingress(&key)),
+                    !replayed && (!replay_queue.is_empty() || hold_state.blocks_ingress(&key)
+                        || (holds && social_state::check_pending_access(runtime_context, &key).is_err())),
                     refusable,
                 ) {
                     Ingress::Handle => read?,
@@ -2815,6 +2815,17 @@ pub(crate) async fn run(
                         continue;
                     }
                     let inbound_key = ev.journal_key(&key, &text);
+                    let user = sender.unwrap_or(0).to_string();
+                    let administrator = crate::config::owner_id(&event_cfg)
+                        .is_some_and(|owner| owner.matches_conversation(&key) && owner.matches_sender(&user));
+                    if !administrator && !selection.as_ref().is_ok_and(|stamp| {
+                        chat::ordinary_reply_allowed(&event_cfg, stamp.mode, &key)
+                    }) {
+                        if replayed || recorded_in_loop {
+                            journal.retire_replay(inbound_key, now_ms() as i64).await?;
+                        }
+                        continue;
+                    }
                     if !(replayed || recorded_in_loop)
                         && journal
                             .record_with_media_policy(
@@ -2836,7 +2847,6 @@ pub(crate) async fn run(
                         Some(release::turn_guard(runtime_context).await?)
                     };
                     let context = runtime_context.clone();
-                    let user = sender.unwrap_or(0).to_string();
                     let result = tokio::task::spawn_blocking(move || {
                         if persona_command {
                             persona_command::handle(&context, &key, &user, &plain)
@@ -2955,6 +2965,31 @@ pub(crate) async fn run(
                         })
                         .await
                         .map_err(|e| e.to_string())?;
+                        if matches!(outcome, crate::schedule::OwnerApprovalOutcome::Pending(_)) {
+                            let deferred_key = replayed_event_key.unwrap_or(inbound_key);
+                            let _ = journal
+                                .requeue_unsubmitted(
+                                    vec![deferred_key.clone()],
+                                    now_ms() as i64,
+                                )
+                                .await;
+                            hold_state.remember_admission(&deferred_key, orig_adm.as_ref());
+                            hold_state.retry_history(deferred_key, routed.clone());
+                            continue;
+                        }
+                        // A rejected Admin command cannot be retried as a mailbox
+                        // answer with the event's older owner configuration.
+                        if routed.mode == crate::config::Mode::ClosedAgent
+                            && outcome == crate::schedule::OwnerApprovalOutcome::NotCommand
+                        {
+                            journal
+                                .mark_handled(
+                                    vec![replayed_event_key.unwrap_or(inbound_key)],
+                                    now_ms() as i64,
+                                )
+                                .await?;
+                            continue;
+                        }
                         if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
                             journal
                                 .mark_handled(
@@ -3519,9 +3554,19 @@ mod tests {
         assert!(settled.is_empty() && !holds.has_pending());
     }
 
+    fn admitted_replay_fixture(tag: &str) -> std::path::PathBuf {
+        let root = isolated_runtime_fixture(tag);
+        // Both the saved queue and the dispatch-time policy admit this group.
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"fixture-token","allow":{"groups":[42]}}"#,
+        ).unwrap();
+        root
+    }
+
     #[tokio::test]
     async fn mode_replay_reconciles_parked_revisions_on_reconnect() {
-        let root = isolated_runtime_fixture("mode-reconnect");
+        let root = admitted_replay_fixture("mode-reconnect");
         let mode = root.join("data/mode.json");
         std::fs::write(&mode, r#"{"mode":"chatonly","revision":"old"}"#).unwrap();
         let context = runtime::RuntimeContext::from_root(&root).unwrap();
@@ -3593,7 +3638,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_retry_cannot_adopt_a_new_revision_or_overtake_a_receipt() {
-        let root = isolated_runtime_fixture("history-retry");
+        let root = admitted_replay_fixture("history-retry");
         let mode = root.join("data/mode.json");
         std::fs::write(&mode, r#"{"mode":"chatonly"}"#).unwrap();
         let context = runtime::RuntimeContext::from_root(&root).unwrap();
@@ -3632,7 +3677,7 @@ mod tests {
 
     #[tokio::test]
     async fn mode_replay_reunites_returned_and_parked_rows_when_this_socket_recovers() {
-        let root = isolated_runtime_fixture("mode-order");
+        let root = admitted_replay_fixture("mode-order");
         let mode = root.join("data/mode.json");
         std::fs::write(&mode, r#"{"mode":"chatonly"}"#).unwrap();
         let context = runtime::RuntimeContext::from_root(&root).unwrap();
@@ -3731,7 +3776,7 @@ mod tests {
 
     #[tokio::test]
     async fn mode_replay_keeps_its_original_revision_until_both_inputs_are_readable() {
-        let root = isolated_runtime_fixture("mode-held");
+        let root = admitted_replay_fixture("mode-held");
         let mode = root.join("data/mode.json");
         let config = root.join("config/config.json");
         std::fs::write(&mode, r#"{"mode":"chat"}"#).unwrap();
@@ -3914,6 +3959,140 @@ mod tests {
         let agreed = json!({"allow": {"groups": [420042]}, "rollout": {"enabled": true, "rustGroups": ["group:420042"]}});
         assert!(report_rollout_scope(&context, &agreed).is_empty());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn service_loss_reconnect_and_held_replay_respect_the_active_admin_owner() {
+        use crate::config::Mode;
+        let keys = ["group:42", "private:7001", "group:43", "private:7002"];
+        let launched = keys.map(String::from);
+        let cfg = json!({
+            "ownerQQ":7001,
+            "allow":{"groups":[42,43],"private":[7001,7002]},
+            "deny":{"groups":[43]},
+            "rollout":{"rustGroups":["group:42","group:43"]}
+        });
+        let rows: Vec<_> = keys.iter().map(|key| inbound::Replayable {
+            conversation: key.to_string(),
+            event_key: format!("{key}|message:1"),
+            raw: "{}".into(),
+        }).collect();
+        for (mode, keep) in [(Mode::ClosedAgent, "private:7001"), (Mode::ChatOnly, "group:42"), (Mode::Mimic, "group:42")] {
+            let expected: Vec<_> = rows.iter().filter(|row| row.conversation != keep)
+                .map(|row| row.event_key.clone()).collect();
+            let (replay, settled) = split_replayable_in_mode(Some(mode), Some(&cfg), rows.clone());
+            assert_eq!(replay.iter().map(|row| row.conversation.as_str()).collect::<Vec<_>>(), [keep], "{mode}");
+            assert_eq!(settled, expected, "{mode}");
+            let mut held = HoldState::with_limit(2);
+            let saved: Vec<_> = rows.iter().cloned().enumerate().map(|(n, row)| {
+                held.record_hold(&row.conversation, row.event_key.clone(), None);
+                ((n + 1) as i64, row)
+            }).collect();
+            let (mut first, mut refused) = held.drain_next_batch(mode, &cfg, &launched, saved.clone());
+            let (next, rest) = held.drain_next_batch(mode, &cfg, &launched, saved);
+            first.extend(next);
+            refused.extend(rest);
+            assert_eq!(first.iter().map(|row| row.item.conversation.as_str()).collect::<Vec<_>>(), [keep], "{mode}");
+            assert_eq!(refused, expected, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_loss_replay_dispatch_excludes_a_denied_normal_chat() {
+        replay_after_policy_change(crate::config::Mode::ChatOnly).await;
+    }
+
+    #[tokio::test]
+    async fn service_loss_replay_dispatch_excludes_an_unlisted_mimic() {
+        replay_after_policy_change(crate::config::Mode::Mimic).await;
+    }
+
+    #[tokio::test]
+    async fn service_loss_replay_dispatch_excludes_the_previous_admin_owner() {
+        replay_after_policy_change(crate::config::Mode::ClosedAgent).await;
+    }
+
+    async fn replay_after_policy_change(mode: crate::config::Mode) {
+        use crate::config::Mode;
+        let key = if mode == Mode::ClosedAgent { "private:91" } else { "group:42" };
+        let cfg = json!({
+            "consoleToken":"fixture-current-replay", "ownerQQ":91,
+            "allow":{"groups":[42],"private":[91]}, "allowAllWhenEmpty":true
+        });
+        let root = runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-permission-replay-")),
+            &cfg, &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+        );
+        std::fs::write(root.0.join("data/mode.json"), json!({"mode":mode}).to_string()).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root.0).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let admitted = social_state::capture_admission(&context, key).unwrap();
+        assert_eq!(admitted.reset_count, 0);
+        journal.record_received_with_admission(
+            "waiting".into(), key.into(), "{}".into(), 1, Some(admitted.clone()),
+        ).await.unwrap();
+        let mut queue = ReplayQueue::new();
+        let mut held = HoldState::new();
+        let saved = journal.replayable_with_seq().await.unwrap();
+        assert!(held.reconnect(&mut queue, Some(&admitted.mode), Some(&cfg), saved).is_empty());
+        assert_eq!(queue.len(), 1);
+        match mode {
+            Mode::ChatOnly => {
+                crate::settings::apply(&context, "deny.groups", &json!([42]), "administrator", "console").unwrap();
+            }
+            Mode::Mimic => {
+                crate::settings::apply(&context, "allow.groups", &json!([]), "administrator", "console").unwrap();
+            }
+            Mode::ClosedAgent => {
+                std::fs::write(root.0.join("data/closed-agent-owner.json"), br#"{"ownerQQ":92}"#).unwrap();
+            }
+        }
+        let reopened = runtime::RuntimeContext::from_root(&root.0).unwrap();
+        assert_eq!(social_state::mode_stamp(&reopened).unwrap(), admitted.mode);
+        assert_eq!(crate::turn_ledger::reset_count(&reopened, key).unwrap(), 0);
+        assert!(!replay_admitted(mode, &reopened.load_config().unwrap(), key));
+        let result = next_replay(&reopened, &journal, &mut queue).await.unwrap();
+        journal.drain().await;
+        drop(journal);
+        let stage = inbound::Journal::open(&reopened).unwrap().stage_of("waiting").unwrap();
+        assert_eq!((result.is_some(), stage.as_deref()), (false, Some("handled")),
+            "a revoked {mode} replay survived the last dispatch check");
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn service_loss_after_reconnect_rechecks_queued_receipts_at_dispatch() {
+        for mode in [crate::config::Mode::Mimic, crate::config::Mode::ChatOnly] {
+            let cfg = json!({
+                "consoleToken":"fixture-service-replay", "allow":{"groups":[42,43]},
+                "rollout":{"rustGroups":["group:42","group:43"]}
+            });
+            let root = runtime::tests::runtime_fixture(
+                std::env::temp_dir().join(crate::turn_ledger::mint_id("her-service-replay-")),
+                &cfg, &json!({"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}),
+            );
+            std::fs::write(root.0.join("data/mode.json"), json!({"mode":mode}).to_string()).unwrap();
+            let context = runtime::RuntimeContext::from_root(&root.0).unwrap();
+            let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+            for (id, key) in [("removed", "group:42"), ("kept", "group:43")] {
+                journal.record_received(id.into(), key.into(), "{}".into(), 1).await.unwrap();
+            }
+            let stamp = social_state::mode_stamp(&context).unwrap();
+            let mut queue = ReplayQueue::new();
+            let mut held = HoldState::new();
+            let saved = journal.replayable_with_seq().await.unwrap();
+            assert!(held.reconnect(&mut queue, Some(&stamp), Some(&cfg), saved).is_empty());
+            assert_eq!(queue.len(), 2);
+            // Publish only the SQLite policy to model the interval before local repair.
+            crate::settings::apply(&context, "rollout.rustGroups", &json!(["group:43"]), "administrator", "console").unwrap();
+            assert_eq!(crate::turn_ledger::reset_count(&context, "group:42").unwrap(), 0);
+            let next = next_replay(&context, &journal, &mut queue).await.unwrap();
+            let still_pending = journal.replay_pending("removed".into()).await.unwrap();
+            journal.drain().await;
+            drop(journal);
+            assert_eq!(next.unwrap().0.item.event_key, "kept", "{mode}");
+            assert!(!still_pending && queue.is_empty(), "{mode}");
+        }
     }
 
     #[test]

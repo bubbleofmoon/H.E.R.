@@ -32,12 +32,21 @@ fn lock_until(context: &RuntimeContext, deadline: Instant) -> Result<std::fs::Fi
 /// How long a live-process answer or registration waits for the interaction gate.
 pub(crate) const GATE_WAIT: Duration = Duration::from_secs(45);
 
+/// Access repair takes shared restore exclusion before interaction. A live
+/// admission under a turn gate only tries interaction, before any store gate,
+/// then releases it before awaiting. Repair never acquires a turn gate.
 pub(crate) fn try_lock(context: &RuntimeContext) -> Result<Option<std::fs::File>, String> {
     match context.open_locked_file(RuntimeArea::Data, "locks/closed-agent.lock") {
         Ok(file) => Ok(Some(file)),
         Err(e) if e == "runtime file is already locked" => Ok(None),
         Err(e) => Err(format!("closed-agent interaction lock unavailable: {e}")),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ON_INTERACTION_CONTENTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Like `lock`, but waits without blocking the async executor.
@@ -49,6 +58,10 @@ pub(crate) async fn lock_wait(context: &RuntimeContext, wait: Duration) -> Resul
         }
         if Instant::now() >= deadline {
             return Err("closed-agent interaction lock unavailable: runtime file is already locked".into());
+        }
+        #[cfg(test)]
+        if let Some(on_busy) = ON_INTERACTION_CONTENTION.take() {
+            on_busy();
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -65,10 +78,10 @@ pub fn pending_view(context: &RuntimeContext) -> Result<Value, String> {
     }
 
     let mut reminders_ok = false;
-    if let Ok(approvals) = crate::schedule::ScheduleStore::new(context).pending_approvals() {
+    if let Ok((approvals, mode)) = crate::schedule::ScheduleStore::new(context).visible_approvals() {
         if approvals.is_empty() {
             reminders_ok = true;
-        } else if let Ok(cfg) = context.load_config() {
+        } else if let Ok(cfg) = context.load_config_in_mode(mode) {
             reminders_ok = true;
             for approval in approvals {
                 let tool_name = match approval.kind {

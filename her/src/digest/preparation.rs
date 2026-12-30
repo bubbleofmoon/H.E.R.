@@ -45,7 +45,7 @@ impl Scan {
             }
             let key = &activity.key;
             if self.checked.iter().any(|(id, _)| id == &activity.turn)
-                || !crate::social_state::scope_admitted(&cfg, mode.mode, key)
+                || !crate::social_state::participation_admitted(&cfg, mode.mode, key)
                 || !crate::social_state::token(context, key)
                     .map_err(|_| "session unavailable")?
                     .is_some_and(|token| {

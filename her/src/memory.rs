@@ -959,7 +959,7 @@ fn open_migration_connection(
     })
 }
 
-fn read_db_incarnation_readonly(ro: &Connection) -> Result<Option<String>, String> {
+pub(crate) fn read_db_incarnation_readonly(ro: &Connection) -> Result<Option<String>, String> {
     read_db_version_and_incarnation(ro)
         .map(|(_, incarnation)| incarnation)
         .map_err(her_memory::MigrationError::into_message)

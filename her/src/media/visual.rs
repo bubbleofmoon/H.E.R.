@@ -102,7 +102,7 @@ impl Intake {
     ) -> Self {
         let mimic = mode.mode == crate::config::Mode::Mimic;
         let allowed = if mimic {
-            crate::social_state::inbound_admitted(cfg, key) && crate::config::social_v2_enabled(cfg)
+            crate::social_state::mimic_admitted(cfg, key) && crate::config::social_v2_enabled(cfg)
         } else {
             crate::chat::allowed_in_mode(cfg, mode.mode, key)
         };

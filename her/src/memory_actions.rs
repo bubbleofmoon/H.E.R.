@@ -754,7 +754,7 @@ fn preview_view(
     let cfg = context
         .normalized_in_mode(&raw, Some(mode.mode))
         .map_err(|_| unavailable())?;
-    if !authority::scope_admitted(&cfg, mode.mode, key) {
+    if !authority::participation_admitted(&cfg, mode.mode, key) {
         return Err((403, "当前会话无权预览记忆".into()));
     }
     let view =
