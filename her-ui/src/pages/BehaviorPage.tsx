@@ -16,10 +16,7 @@ export const BehaviorPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="参与模式与参数"
-        description="集中管理运行模式、角色参与度、唤醒与回复节奏、工具开关及运行诊断日志。"
-      />
+      <PageHeader title="参与模式与参数" />
 
       <Tabs
         tabs={BEHAVIOR_TABS.map((t) => ({ id: t.id, label: t.label }))}

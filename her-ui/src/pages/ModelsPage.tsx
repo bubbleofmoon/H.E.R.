@@ -16,10 +16,7 @@ export const ModelsPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="模型与用量"
-        description="管理全局与按会话模型路由、模型参数、端点凭据与各维度 Token 花费账本。"
-      />
+      <PageHeader title="模型与用量" />
 
       <Tabs
         tabs={MODEL_TABS.map((t) => ({ id: t.id, label: t.label }))}

@@ -16,10 +16,7 @@ export const SettingsPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="全部设置与变更历史"
-        description="按分组检索全部运行时设置项、识别非默认与覆盖状态，并审计或撤销历史配置变更。"
-      />
+      <PageHeader title="全部设置与变更历史" />
 
       <Tabs
         tabs={SETTINGS_TABS.map((t) => ({ id: t.id, label: t.label }))}

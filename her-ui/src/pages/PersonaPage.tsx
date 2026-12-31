@@ -37,10 +37,7 @@ export const PersonaPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="人设与提示词"
-        description="统一管理版本化人设库、唤醒词与撤销记录、仿真提示词预设及规则文本设置。"
-      />
+      <PageHeader title="人设与提示词" />
 
       <Tabs tabs={PERSONA_TABS} active={currentTab} onChange={handleTabChange} />
 

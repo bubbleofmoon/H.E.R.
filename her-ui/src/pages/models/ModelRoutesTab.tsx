@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, KeyRound, RefreshCw, Star } from 'lucide-react';
+import { ArrowDown, ArrowUp, RefreshCw, Star } from 'lucide-react';
 import { SettingItemView } from '../../api/client';
 import {
   DetailedModelRoute,
@@ -679,10 +679,10 @@ export const ModelRoutesTab: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <Card className="p-4">
+      <Card>
         <CardHeader
-          title="全局模型路由链（Model route）"
-          subtitle="通过设置索引 harness.routes 与 harness.firstRoute 控制路由优先级与实时健康状态"
+          title="全局模型路由链"
+          subtitle="路由优先级与实时健康状态"
           actions={
             <div className="flex flex-wrap items-center gap-2">
               {overallChainBadge && (
@@ -701,52 +701,56 @@ export const ModelRoutesTab: React.FC = () => {
           }
         />
 
-        {routeErrors.length > 0 && (
-          <Callout tone="warn" role="alert" compact className="mb-3">
-            <div className="space-y-1">
-              {routeErrors.map((errMsg, idx) => (
-                <div key={idx}>{errMsg}</div>
-              ))}
-            </div>
-          </Callout>
-        )}
-
-        {modelsData?.decisionRoute && modelsData.decisionRouteInChain === false && (
-          <Callout tone="warn" role="alert" compact className="mb-3">
-            {modelsData.decisionRouteWarning ||
-              `当前决策路由 harness.decision.route = ${modelsData.decisionRoute} 不在可用路由链中，Decision call 将处于失效状态。`}
-          </Callout>
-        )}
-
-        {harnessRoutesItem?.redacted && (
-          <Callout tone="neutral" compact className="mb-3">
-            注意：当前 `harness.routes` 已脱敏（redacted），上下移排序已禁用以免覆盖隐藏字段；如需调整首选模型请使用「设为首选」。
-          </Callout>
-        )}
-
-        {!harnessRoutesItem?.redacted &&
-          rawRoutesStored &&
-          modelsData &&
-          !modelsData.error &&
-          !routesAlignedWithStored && (
-            <Callout tone="warn" compact className="mb-3">
-              当前设置缓存与实时模型路由列表尚未对齐，请点击「刷新路由」后再执行上下移排序。
+        <div className="space-y-2 border-b border-hairline px-4 py-3 empty:hidden">
+          {routeErrors.length > 0 && (
+            <Callout tone="warn" role="alert" compact>
+              <div className="space-y-1">
+                {routeErrors.map((errMsg, idx) => (
+                  <div key={idx}>{errMsg}</div>
+                ))}
+              </div>
             </Callout>
           )}
 
+          {modelsData?.decisionRoute && modelsData.decisionRouteInChain === false && (
+            <Callout tone="warn" role="alert" compact>
+              {modelsData.decisionRouteWarning ||
+                `当前决策路由 harness.decision.route = ${modelsData.decisionRoute} 不在可用路由链中，Decision call 将处于失效状态。`}
+            </Callout>
+          )}
+
+          {harnessRoutesItem?.redacted && (
+            <Callout tone="neutral" compact>
+              注意：当前 `harness.routes` 已脱敏（redacted），上下移排序已禁用以免覆盖隐藏字段；如需调整首选模型请使用「设为首选」。
+            </Callout>
+          )}
+
+          {!harnessRoutesItem?.redacted &&
+            rawRoutesStored &&
+            modelsData &&
+            !modelsData.error &&
+            !routesAlignedWithStored && (
+              <Callout tone="warn" compact>
+                当前设置缓存与实时模型路由列表尚未对齐，请点击「刷新路由」后再执行上下移排序。
+              </Callout>
+            )}
+        </div>
+
         {loading && !modelsData ? (
-          <SkeletonLines lines={3} />
+          <div className="p-4">
+            <SkeletonLines lines={3} />
+          </div>
         ) : !modelsData || modelsData.routes.length === 0 ? (
           <EmptyState title="暂无配置模型路由" />
         ) : (
-          <div className="space-y-2">
+          <div className="divide-y divide-hairline">
             {modelsData.routes.map((route, idx) => {
               const isFirst =
                 modelsData.firstRoute === route.id || (!modelsData.firstRoute && idx === 0);
               return (
                 <div
                   key={route.id}
-                  className="rounded-md border border-hairline bg-subtle/35 p-3 text-compact"
+                  className="px-4 py-3 text-compact"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1">
@@ -820,76 +824,83 @@ export const ModelRoutesTab: React.FC = () => {
         )}
       </Card>
 
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="模型与推理参数"
           subtitle="路由、检索、时限和后台任务设置"
           actions={<Badge tone="neutral">{curatedModelSettings.length} 项</Badge>}
         />
-        <TurnBudgetPreview
-          routes={
-            checkedModels && (!rawRoutesStored || routesAlignedWithStored) && !harnessRoutesItem?.redacted
-              ? checkedModels.routes
-              : null
-          }
-          implicit={harnessRoutesItem?.value === null}
-          settings={curatedModelSettings}
-          searchPolicy={settingsSearchPolicy}
-          drafts={drafts}
-          dirtyKeys={dirtyKeys}
-        />
-        <ModelWorkStatus models={checkedModels} />
-        {settingsAvailable && curatedModelSettings.some(({ key }) => key === 'memory.digest.time') && (
-          <DigestScheduleStatus revision={settingsMutationSeq} />
-        )}
-        {curatedModelSettings.length === 0 ? (
-          <EmptyState title="暂无模型参数设置" />
-        ) : (
-          <div className="grid gap-3 md:grid-cols-2">
-            {curatedModelSettings.map((item) => (
-              <div
-                key={item.key}
-                data-setting-key={item.key}
-                role={item.key === 'harness.routes' ? 'group' : undefined}
-                aria-label={item.key === 'harness.routes' ? '路由链设置项' : undefined}
-                className="rounded-md border border-hairline bg-subtle/35 p-3"
-              >
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone="neutral">{formatAppliesLabel(item.applies)}</Badge>
-                    {item.overriddenBy?.source && (
-                      <Badge tone="warn">覆盖: {item.overriddenBy.source}</Badge>
-                    )}
+        <div className="space-y-4 p-4">
+          <TurnBudgetPreview
+            routes={
+              checkedModels && (!rawRoutesStored || routesAlignedWithStored) && !harnessRoutesItem?.redacted
+                ? checkedModels.routes
+                : null
+            }
+            implicit={harnessRoutesItem?.value === null}
+            settings={curatedModelSettings}
+            searchPolicy={settingsSearchPolicy}
+            drafts={drafts}
+            dirtyKeys={dirtyKeys}
+          />
+          <ModelWorkStatus models={checkedModels} />
+          {settingsAvailable && curatedModelSettings.some(({ key }) => key === 'memory.digest.time') && (
+            <DigestScheduleStatus revision={settingsMutationSeq} />
+          )}
+          {curatedModelSettings.length === 0 ? (
+            <EmptyState title="暂无模型参数设置" />
+          ) : (
+            <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+              {curatedModelSettings.map((item, idx) => (
+                <div
+                  key={item.key}
+                  data-setting-key={item.key}
+                  role={item.key === 'harness.routes' ? 'group' : undefined}
+                  aria-label={item.key === 'harness.routes' ? '路由链设置项' : undefined}
+                  className={`min-w-0 ${
+                    idx === 0
+                      ? ''
+                      : idx === 1
+                        ? 'max-md:border-t max-md:border-hairline max-md:pt-3'
+                        : 'border-t border-hairline pt-3'
+                  }`}
+                >
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-micro text-fg-muted">{formatAppliesLabel(item.applies)}</span>
+                      {item.overriddenBy?.source && (
+                        <Badge tone="warn">覆盖: {item.overriddenBy.source}</Badge>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => jumpToSetting(item.key)}
+                      className="text-micro font-medium text-accent-fg hover:underline"
+                    >
+                      在设置库中定位
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => jumpToSetting(item.key)}
-                    className="text-micro font-medium text-accent-fg hover:underline"
-                  >
-                    在设置库中定位
-                  </button>
+                  <SettingField
+                    setting={item}
+                    draftValue={drafts[item.key]}
+                    disabled={secretBusyKey !== null || saving || !settingsAvailable}
+                    onDraftChange={(next) => setDraft(item.key, next)}
+                    onReset={() => handleReset(item.key)}
+                  />
                 </div>
-                <SettingField
-                  setting={item}
-                  draftValue={drafts[item.key]}
-                  disabled={secretBusyKey !== null || saving || !settingsAvailable}
-                  onDraftChange={(next) => setDraft(item.key, next)}
-                  onReset={() => handleReset(item.key)}
-                />
-              </div>
-            ))}
-          </div>
-        )}
+              ))}
+            </div>
+          )}
+        </div>
       </Card>
 
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="机密设置（端点 API 密钥）"
-          subtitle="密钥须为 8–4096 字节可打印 ASCII（不含任何空格）；已保存密钥不在界面回显"
-          actions={<KeyRound className="h-4 w-4 text-fg-muted" />}
+          subtitle="仅写不回显 · 8–4096 字节可打印 ASCII（不含空格）"
         />
         {activeEndpointInfo.endpoint && (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-subtle/50 px-3 py-2 text-compact">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-subtle/40 px-4 py-2.5 text-compact">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-fg-secondary">当前生效模型接口地址：</span>
               <span className="font-mono font-medium text-fg">
@@ -909,7 +920,7 @@ export const ModelRoutesTab: React.FC = () => {
         {secretSettings.length === 0 ? (
           <EmptyState title="当前设置索引中没有可编辑的端点凭据" />
         ) : (
-          <div className="space-y-3">
+          <div className="divide-y divide-hairline">
             {secretSettings.map((item) => {
               const draft = secretDrafts[item.key] ?? '';
               const anySecretBusy = secretBusyKey !== null || saving || !settingsAvailable;
@@ -920,7 +931,7 @@ export const ModelRoutesTab: React.FC = () => {
               return (
                 <div
                   key={item.key}
-                  className="rounded-md border border-hairline bg-subtle/35 p-3 text-compact"
+                  className="px-4 py-3.5 text-compact"
                 >
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -943,7 +954,7 @@ export const ModelRoutesTab: React.FC = () => {
                         {isFileFallback && item.boundElsewhere && (
                           <Badge tone="neutral">另有其他端点绑定</Badge>
                         )}
-                        <Badge tone="neutral">{formatAppliesLabel(item.applies)}</Badge>
+                        <span className="text-micro text-fg-muted">{formatAppliesLabel(item.applies)}</span>
                       </div>
                       <div className="mt-0.5 font-mono text-micro text-fg-muted">
                         {item.key}
@@ -1006,7 +1017,7 @@ export const ModelRoutesTab: React.FC = () => {
         )}
       </Card>
 
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="按会话模型路由绑定"
           subtitle="查看各会话覆盖路由及实际解析顺位，可打开检视抽屉或直接跳转至会话页"

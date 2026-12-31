@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { SlidersHorizontal } from 'lucide-react';
 import { SettingItemView } from '../../api/client';
 import { EmptyState, SearchInput } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, Select, SettingField, Switch } from '../../components/Primitives';
+import { Badge, Button, Card, CardHeader, Select, SettingField, Switch } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatAppliesLabel } from '../../utils/format';
 import { focusSettingEditor } from '../../utils/settingFocus';
@@ -126,46 +126,44 @@ export const SettingsRegistryTab: React.FC = () => {
       <div role="status" className="sr-only" aria-atomic="true">
         {settingJump && <span key={settingJump.id}>{announcement}</span>}
       </div>
-      <Card className="p-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="min-w-[240px] flex-1">
-            <SearchInput
-              value={search}
-              onChange={setSearch}
-              placeholder="搜索设置键名、标签、说明或分组…"
-            />
-          </div>
-
-          <Select
-            aria-label="按设置分组筛选"
-            value={selectedGroup}
-            onChange={(e) => setSelectedGroup(e.target.value)}
-            className="w-auto min-w-[220px]"
-          >
-            <option value="all">全部分组（{localizedSettings.length} 项）</option>
-            {groupCounts.map(([group, count]) => (
-              <option key={group} value={group}>
-                {groupLabel(group)} · {count}
-              </option>
-            ))}
-          </Select>
-
-          <div className="flex items-center gap-2 text-compact text-fg-secondary">
-            <Switch
-              checked={nonDefaultOnly}
-              onChange={setNonDefaultOnly}
-              label="仅看非默认值"
-            />
-            <span>仅看非默认 ({nonDefaultCount})</span>
-          </div>
-
-          {(search || selectedGroup !== 'all' || nonDefaultOnly) && (
-            <Button size="sm" variant="ghost" onClick={clearFilters}>
-              清空筛选
-            </Button>
-          )}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className="min-w-[220px] flex-1">
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="搜索设置键名、标签、说明或分组…"
+          />
         </div>
-      </Card>
+
+        <Select
+          aria-label="按设置分组筛选"
+          value={selectedGroup}
+          onChange={(e) => setSelectedGroup(e.target.value)}
+          className="w-auto max-w-full shrink-0"
+        >
+          <option value="all">全部分组（{localizedSettings.length} 项）</option>
+          {groupCounts.map(([group, count]) => (
+            <option key={group} value={group}>
+              {groupLabel(group)} · {count}
+            </option>
+          ))}
+        </Select>
+
+        <div className="flex items-center gap-2 text-compact text-fg-secondary">
+          <Switch
+            checked={nonDefaultOnly}
+            onChange={setNonDefaultOnly}
+            label="仅看非默认值"
+          />
+          <span>仅看非默认 ({nonDefaultCount})</span>
+        </div>
+
+        {(search || selectedGroup !== 'all' || nonDefaultOnly) && (
+          <Button size="sm" variant="ghost" onClick={clearFilters}>
+            清空筛选
+          </Button>
+        )}
+      </div>
 
       {settingsAvailable && groupedSections.length === 0 ? (
         <EmptyState
@@ -180,19 +178,22 @@ export const SettingsRegistryTab: React.FC = () => {
         />
       ) : (
         groupedSections.map(([group, items]) => (
-          <Card key={group} className="p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
-              <h2 className="text-section font-semibold text-fg">
-                {groupLabel(group)}
-              </h2>
-              <Badge tone={group === 'security' ? 'warn' : 'neutral'}>{items.length} 项</Badge>
-            </div>
-
-            <div className="grid gap-3 md:grid-cols-2">
-              {items.map((item) => {
+          <Card key={group}>
+            <CardHeader
+              title={groupLabel(group)}
+              actions={<Badge tone={group === 'security' ? 'warn' : 'neutral'}>{items.length} 项</Badge>}
+            />
+            <div className="grid gap-x-6 gap-y-5 p-4 md:grid-cols-2">
+              {items.map((item, idx) => {
                 const isModified = isSettingNonDefault(item);
                 const isHighlighted = settingJump?.key === item.key;
                 const readOnly = item.managedBy === 'consoleAuth';
+                const dividerClass =
+                  idx === 0
+                    ? ''
+                    : idx === 1
+                      ? 'max-md:border-t max-md:border-hairline max-md:pt-3'
+                      : 'border-t border-hairline pt-3';
                 return (
                   <div
                     key={item.key}
@@ -202,15 +203,19 @@ export const SettingsRegistryTab: React.FC = () => {
                     data-setting-key={item.key}
                     tabIndex={-1}
                     aria-label={item.label}
-                    className={`min-w-0 rounded-md border border-hairline bg-subtle/35 p-3 ${
-                      isHighlighted ? 'row-flash ring-2 ring-accent-fg' : ''
+                    className={`min-w-0 ${
+                      isHighlighted
+                        ? 'row-flash -mx-2 rounded-md p-2 ring-2 ring-accent-fg'
+                        : dividerClass
                     }`}
                   >
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge tone={item.confirm ? 'warn' : 'neutral'}>
-                          {formatAppliesLabel(item.applies)}
-                        </Badge>
+                        {item.confirm ? (
+                          <Badge tone="warn">{formatAppliesLabel(item.applies)}</Badge>
+                        ) : (
+                          <span className="text-micro text-fg-muted">{formatAppliesLabel(item.applies)}</span>
+                        )}
                         {item.confirm && <Badge tone="warn">需确认</Badge>}
                         {isModified && <Badge tone="accent">非默认</Badge>}
                         {item.overriddenBy?.source && (

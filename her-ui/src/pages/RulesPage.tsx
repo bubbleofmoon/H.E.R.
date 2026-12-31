@@ -23,8 +23,6 @@ import { formatDateTimeMs, formatErrorMessage } from '../utils/format';
 interface CategoryMeta {
   title: string;
   subtitle: string;
-  badgeLabel: string;
-  badgeTone: 'danger' | 'accent' | 'neutral';
   dangerCard: boolean;
 }
 
@@ -34,22 +32,16 @@ const CATEGORY_META: Record<RuleCategory, CategoryMeta> = {
   redLine: {
     title: '桥接层红线（不可提示词覆盖）',
     subtitle: '由桥接层直接拦截并审计，不向模型注入任何红线提示词；关闭任意红线需二次确认。',
-    badgeLabel: '桥接强执行',
-    badgeTone: 'danger',
     dangerCard: true,
   },
   triggered: {
     title: '按轮触发规则',
     subtitle: '仅在当前轮来信命中检测条件时注入单轮指令（并在开启危机通知时私聊管理员），下一轮自动消退。',
-    badgeLabel: '按轮触发',
-    badgeTone: 'accent',
     dangerCard: false,
   },
   boundary: {
     title: '核心边界线',
     subtitle: '仅在开启时向提示词注入简短核心原则；关闭后完全省略，不占上下文。',
-    badgeLabel: '核心边界',
-    badgeTone: 'neutral',
     dangerCard: false,
   },
 };
@@ -197,7 +189,7 @@ export const RulesPage: React.FC = () => {
     <div className="space-y-4">
       <PageHeader
         title="规则集"
-        description="集中管理桥接层强执行红线、按轮触发规则与核心边界线开关，每次变更均写入 settings.db 与审计记录。"
+        description="变更实时写入配置并记入审计"
         badge={
           rules.length > 0 ? (
             <Badge tone={enabledCount === rules.length ? 'success' : 'warn'}>
@@ -257,7 +249,6 @@ export const RulesPage: React.FC = () => {
                   </span>
                 }
                 subtitle={meta.subtitle}
-                actions={<Badge tone={meta.badgeTone}>{meta.badgeLabel}</Badge>}
               />
               <div className="divide-y divide-hairline">
                 {items.map((rule) => (
@@ -273,13 +264,9 @@ export const RulesPage: React.FC = () => {
                         <span className="font-mono text-micro text-fg-muted">
                           {rule.id}
                         </span>
-                        <Badge tone={rule.enabled ? 'success' : 'warn'}>
-                          {rule.enabled ? '已开启' : '已关闭'}
-                        </Badge>
                         {rule.enabled && rule.effectiveEnabled === false && (
                           <Badge tone="warn">未生效（前置开关关闭）</Badge>
                         )}
-                        {rule.requiresConfirm && <Badge tone="danger">关闭需确认</Badge>}
                       </div>
                       <p className="text-compact leading-relaxed text-fg-secondary">
                         {rule.description}

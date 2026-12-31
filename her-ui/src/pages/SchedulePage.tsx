@@ -626,7 +626,6 @@ export const SchedulePage: React.FC = () => {
     <div className="space-y-4">
       <PageHeader
         title="日程与任务"
-        description="统一查看与控制系统定时任务、管理员提醒、会话潜水/冒泡计时器及后台任务运行日志。"
         badge={<Badge tone="neutral">时区：{timeZone?.label || '—'}</Badge>}
         actions={
           <div className="flex items-center gap-2">

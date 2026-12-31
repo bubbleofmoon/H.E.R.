@@ -47,8 +47,8 @@ export function ModelWorkStatus({ models }: { models: DetailedModelsResponse | n
   const work = models.workCoverage;
   const source = limits?.chatSource === 'file' ? '配置文件' : limits?.chatSource === 'default' ? '默认' : '来源未知';
   return (
-    <div className="mb-3 grid gap-3 text-compact md:grid-cols-2">
-      <section className="space-y-1 rounded-md border border-hairline p-3">
+    <div className="grid gap-4 border-b border-hairline pb-4 text-compact md:grid-cols-2">
+      <section className="space-y-1">
         <h3 className="font-semibold text-fg">当前生效的回合时限</h3>
         {limits ? (
           <>
@@ -57,7 +57,7 @@ export function ModelWorkStatus({ models }: { models: DetailedModelsResponse | n
           </>
         ) : <p className="text-fg-muted">未能读取回合时限。</p>}
       </section>
-      <section className="space-y-1 rounded-md border border-hairline p-3">
+      <section className="space-y-1 md:border-l md:border-hairline md:pl-4">
         <h3 className="font-semibold text-fg">检查点与长期提取</h3>
         {work ? (
           <>

@@ -288,6 +288,16 @@ textarea:focus-visible {
     border-color: Highlight;
   }
 
+  [role="switch"] > span {
+    border: 1px solid ButtonText;
+    background-color: ButtonText;
+  }
+
+  [role="switch"][aria-checked="true"] > span {
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+
   [aria-invalid="true"] {
     border-color: Mark !important;
     outline-color: Mark !important;

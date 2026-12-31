@@ -184,10 +184,9 @@ export const AuditPage: React.FC = () => {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <PageHeader
         title="审计与恢复"
-        description="追踪敏感配置变更快照与文件校验摘要、执行受控撤销，并排查全局暂停回合、入站缺口与依赖恢复流水。"
         actions={
           <Button
             size="sm"

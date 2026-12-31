@@ -133,7 +133,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
             >
               <span className="flex items-center gap-1.5 truncate">
                 <Search className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">命令与实时检索 (Ctrl+K)…</span>
+                <span className="truncate">命令与检索…</span>
               </span>
               <kbd className="rounded-sm border border-hairline bg-surface px-1 font-mono text-micro">Ctrl+K</kbd>
             </button>
