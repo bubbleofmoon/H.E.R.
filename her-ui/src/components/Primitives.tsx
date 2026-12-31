@@ -89,7 +89,7 @@ export const Switch: React.FC<{
   >
     <span
       className={`inline-block h-3.5 w-3.5 rounded-full shadow-control transition-transform ${
-        checked ? 'translate-x-4 bg-fg-on-accent' : 'translate-x-0.5 bg-fg-muted'
+        checked ? 'translate-x-4.5 bg-fg-on-accent' : 'translate-x-0.5 bg-fg-muted'
       }`}
     />
   </button>
@@ -860,11 +860,15 @@ export const ToastHost: React.FC = () => {
   );
 };
 
+function tabStops(panel: HTMLElement) {
+  return Array.from(panel.querySelectorAll<HTMLElement>(
+    'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"]):not(:disabled)',
+  )).filter(element => element.tabIndex >= 0 && !element.closest('[hidden], [inert]'));
+}
+
 export function containTab(event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'preventDefault'>, panel: HTMLElement) {
   if (event.key !== 'Tab') return;
-  const targets = Array.from(panel.querySelectorAll<HTMLElement>(
-    'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"]):not(:disabled)',
-  )).filter(element => !element.closest('[hidden]'));
+  const targets = tabStops(panel);
   const first = targets[0];
   const last = targets[targets.length - 1];
   const active = document.activeElement;
@@ -872,6 +876,51 @@ export function containTab(event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'prev
     event.preventDefault();
     (event.shiftKey ? last : first)?.focus();
   }
+}
+
+function topDialog(closingPanel: HTMLElement | null = null) {
+  // The workbench mounts the menu, palette and confirmation in stacking order.
+  const native = document.querySelector<HTMLElement>('dialog[open]');
+  if (native && !native.contains(closingPanel)) return native;
+  const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+  // Layout effect cleanup can run while the closing dialog is still mounted.
+  return Array.from(dialogs).reverse().find(dialog => !dialog.contains(closingPanel));
+}
+
+function restoreDialogFocus(panel: HTMLElement | null, previous: Element | null) {
+  const remaining = topDialog(panel);
+  const active = document.activeElement;
+  if (remaining?.contains(active)) return;
+  // A confirmed action may already have focused its destination, e.g. another setting.
+  if (!remaining && active !== document.body && !panel?.contains(active)) return;
+  if (previous instanceof HTMLElement && previous.isConnected && (!remaining || remaining.contains(previous))) {
+    previous.focus({ preventScroll: true });
+  }
+  if (remaining && !remaining.contains(document.activeElement)) {
+    tabStops(remaining)[0]?.focus();
+  }
+}
+
+export function useDialogFocus(open: boolean, composing?: React.RefObject<boolean>) {
+  const panel = useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const dialog = panel.current;
+    if (!open || !dialog) return;
+    const previous = document.activeElement;
+    if (topDialog() === dialog) tabStops(dialog)[0]?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' || event.defaultPrevented || topDialog() !== dialog) return;
+      if (composing?.current || event.isComposing || event.keyCode === 229) return;
+      containTab(event, dialog);
+    };
+    // Clicking text inside the overlay can leave the document body focused.
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      restoreDialogFocus(dialog, previous);
+    };
+  }, [open, composing]);
+  return panel;
 }
 
 export const ConfirmModal: React.FC = () => {
@@ -890,7 +939,8 @@ export const ConfirmModal: React.FC = () => {
 
   useEffect(() => {
     if (!isOpen) return;
-    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previous = document.activeElement;
+    const panel = panelRef.current;
     cancelBtnRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (panelRef.current) containTab(event, panelRef.current);
@@ -899,9 +949,7 @@ export const ConfirmModal: React.FC = () => {
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       setConfirmBusy(false);
-      if (prevActive && prevActive.isConnected) {
-        prevActive.focus();
-      }
+      restoreDialogFocus(panel, previous);
     };
   }, [isOpen, setConfirmBusy]);
 

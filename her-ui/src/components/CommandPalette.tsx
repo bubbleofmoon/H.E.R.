@@ -13,7 +13,7 @@ import {
 import { NAV_ITEMS } from '../catalog/navigation';
 import { useConsole } from '../stores/consoleStore';
 import { groupLabel, hasSettingName, indexSettings, settingMatcher, type SettingSearchEntry } from '../utils/settingSearch';
-import { IconButton } from './Primitives';
+import { IconButton, useDialogFocus } from './Primitives';
 
 interface PaletteItem {
   id: string;
@@ -52,15 +52,10 @@ const CommandPaletteDialog: React.FC = () => {
 
   const [query, setQuery] = useState('');
   const composing = useRef(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const panel = useDialogFocus(true, composing);
   const optionRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const baseId = useId();
   const listboxId = `${baseId}-listbox`;
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
-    return () => window.clearTimeout(timer);
-  }, []);
 
   const index = useMemo(() => settingsAvailable ? indexSettings(settings) : [], [settings, settingsAvailable]);
 
@@ -187,10 +182,11 @@ const CommandPaletteDialog: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-palette flex items-start justify-center px-4 pt-[12vh]"
+      className="fixed inset-0 z-palette flex items-start justify-center px-3 pt-[min(12dvh,6rem)] pb-3 sm:px-4"
       role="dialog"
       aria-modal="true"
       aria-label="全局命令搜索"
+      ref={panel}
     >
       <button
         type="button"
@@ -199,14 +195,13 @@ const CommandPaletteDialog: React.FC = () => {
         onClick={() => setPaletteOpen(false)}
         className="absolute inset-0 bg-scrim"
       />
-      <div className="relative w-full max-w-xl overflow-hidden rounded-xl border border-strong bg-overlay shadow-overlay">
-        <div className="flex items-center gap-2.5 border-b border-hairline px-3.5 py-2.5">
+      <div className="relative flex max-h-full w-full max-w-xl flex-col overflow-hidden rounded-xl border border-strong bg-overlay shadow-overlay">
+        <div className="flex shrink-0 items-center gap-2 border-b border-hairline px-3 py-2.5">
           <Search className="h-4 w-4 shrink-0 text-fg-muted" />
           <input
-            ref={inputRef}
             type="text"
             role="combobox"
-            aria-expanded={true}
+            aria-expanded={grouped.length > 0}
             aria-controls={listboxId}
             aria-autocomplete="list"
             aria-activedescendant={activeOptionId}
@@ -235,8 +230,8 @@ const CommandPaletteDialog: React.FC = () => {
                 if (activeItem) runItem(activeItem);
               }
             }}
-            placeholder="搜索页面、拼音缩写（如 hh / bf）、设置键名（如 sendVoice）或会话…"
-            className="h-7 flex-1 rounded-sm bg-transparent px-1 text-body text-fg placeholder:text-fg-muted"
+            placeholder="搜索页面、设置或会话…"
+            className="h-7 min-w-0 flex-1 rounded-sm bg-transparent px-1.5 text-body text-fg placeholder:text-fg-muted"
           />
           <IconButton
             size="sm"
@@ -254,7 +249,7 @@ const CommandPaletteDialog: React.FC = () => {
           role="listbox"
           aria-label="搜索结果"
           hidden={grouped.length === 0}
-          className="max-h-[400px] overflow-y-auto p-2"
+          className="min-h-0 max-h-[400px] overflow-y-auto overscroll-contain p-2"
         >
           {grouped.map((g, gIdx) => {
             const groupLabelId = `${baseId}-cat-${gIdx}`;
@@ -278,6 +273,7 @@ const CommandPaletteDialog: React.FC = () => {
                       }}
                       type="button"
                       role="option"
+                      tabIndex={-1}
                       data-setting-key={item.setting?.item.key}
                       aria-selected={isActive}
                       onMouseMove={() => setActiveId(item.id)}
@@ -330,14 +326,14 @@ const CommandPaletteDialog: React.FC = () => {
           </p>
         )}
         {settingsAvailable && grouped.length === 0 && (
-          <div className="py-10 text-center text-compact text-fg-muted">
+          <div role="status" className="overflow-y-auto px-4 py-8 text-center text-compact text-fg-muted">
             没有找到匹配的页面、设置项或会话。试试输入 <code>hh</code>、<code>bf</code> 或{' '}
             <code>sendVoice</code>。
           </div>
         )}
 
-        <div className="flex items-center justify-between border-t border-hairline bg-subtle/70 px-3.5 py-1.5 text-micro text-fg-muted">
-          <span>↑↓ 选择 · Enter 跳转高亮 · Esc 关闭</span>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-hairline bg-subtle/70 px-3.5 py-2 text-micro text-fg-muted">
+          <span>↑↓ 选择 · Enter 跳转 · Esc 关闭</span>
           <span>支持中文、拼音首字母、完整键名</span>
         </div>
       </div>

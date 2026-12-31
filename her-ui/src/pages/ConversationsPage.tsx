@@ -505,6 +505,7 @@ export const ConversationsPage: React.FC = () => {
               <button
                 key={id}
                 type="button"
+                aria-pressed={filterKind === id}
                 onClick={() => setFilterKind(id)}
                 className={`rounded-md px-2.5 py-1 text-compact transition-[color,background-color,border-color] ${
                   filterKind === id
@@ -518,7 +519,7 @@ export const ConversationsPage: React.FC = () => {
           </div>
 
           <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-fg-muted" aria-hidden={true} />
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-muted" aria-hidden={true} />
             <TextInput
               type="search"
               controlSize="sm"
@@ -531,16 +532,16 @@ export const ConversationsPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-compact">
-            <thead className="border-b border-hairline bg-subtle text-fg-muted">
+        <div className="relative overflow-x-auto">
+          <table aria-label="会话列表" className="stacked-table w-full border-collapse text-left text-compact">
+            <thead className="border-b border-hairline bg-subtle text-fg-muted max-md:sr-only">
               <tr>
-                <th className="px-4 py-2.5 font-medium">会话</th>
-                <th className="px-3 py-2.5 font-medium">范围 / 参与模式</th>
-                <th className="px-3 py-2.5 font-medium">唤醒 / 未读</th>
-                <th className="px-3 py-2.5 font-medium">人设</th>
-                <th className="px-3 py-2.5 font-medium">模型路由</th>
-                <th className="px-3 py-2.5 font-medium">恢复告警</th>
+                <th scope="col" className="px-4 py-2.5 font-medium">会话</th>
+                <th scope="col" className="px-3 py-2.5 font-medium">范围 / 参与模式</th>
+                <th scope="col" className="px-3 py-2.5 font-medium">唤醒 / 未读</th>
+                <th scope="col" className="px-3 py-2.5 font-medium">人设</th>
+                <th scope="col" className="px-3 py-2.5 font-medium">模型路由</th>
+                <th scope="col" className="px-3 py-2.5 font-medium">恢复告警</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-hairline">
@@ -613,7 +614,7 @@ export const ConversationsPage: React.FC = () => {
                         <Badge tone="neutral">{modeLabel}</Badge>
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 tabular-nums">
+                    <td data-label="唤醒 / 未读" className="px-3 py-2.5 tabular-nums">
                       <span>{row.wakeMode}</span>
                       {row.unreadCount > 0 && (
                         <Badge tone="accent" className="ml-1.5">
@@ -621,21 +622,23 @@ export const ConversationsPage: React.FC = () => {
                         </Badge>
                       )}
                     </td>
-                    <td className="px-3 py-2.5">
+                    <td data-label="人设" className="px-3 py-2.5">
                       <span>{row.personaName}</span>
                       {row.isDefaultPersona && (
                         <span className="ml-1 text-micro text-fg-muted">(默认)</span>
                       )}
                     </td>
-                    <td className="px-3 py-2.5 font-mono">
-                      <span>{row.route || (row.routeStoredNone ? '已设为空（默认顺序）' : '默认顺序')}</span>
+                    <td data-label="模型路由" className="px-3 py-2.5">
+                      <span className="font-mono">
+                        {row.route || (row.routeStoredNone ? '已设为空（默认顺序）' : '默认顺序')}
+                      </span>
                       {row.routeWarning && (
                         <Badge tone="warn" className="ml-1.5">
                           不在链内
                         </Badge>
                       )}
                     </td>
-                    <td className="px-3 py-2.5">
+                    <td data-label="恢复告警" className="px-3 py-2.5">
                       {row.recoveryFailed ? (
                         <Badge tone="warn">读取失败</Badge>
                       ) : row.pausedTurns === 0 && row.unresolvedGaps === 0 ? (

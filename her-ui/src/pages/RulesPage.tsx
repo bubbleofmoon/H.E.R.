@@ -261,7 +261,7 @@ export const RulesPage: React.FC = () => {
                         <span className="text-body font-medium text-fg">
                           {rule.label}
                         </span>
-                        <span className="font-mono text-micro text-fg-muted">
+                        <span className="wrap-anywhere font-mono text-micro text-fg-muted">
                           {rule.id}
                         </span>
                         {rule.enabled && rule.effectiveEnabled === false && (

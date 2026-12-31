@@ -158,9 +158,22 @@
     background-color: var(--ds-canvas);
     color: var(--ds-fg);
     font-family: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
-    font-size: 13px;
     line-height: 1.5;
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Keep rem spacing at the browser scale. Only body copy uses the 13px CJK step. */
+  body {
+    font-size: var(--text-body);
+  }
+
+  input,
+  textarea {
+    caret-color: var(--ds-accent-fg);
+  }
+
+  th {
+    white-space: nowrap;
   }
 
   #root {
@@ -235,6 +248,69 @@ textarea:focus-visible {
   outline-color: var(--ds-danger-fg);
 }
 
+tr[tabindex]:focus-visible,
+[role="tab"]:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (width < 40rem) {
+  .overview-summary > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    column-gap: 0.5rem;
+    padding-block: 0.625rem;
+  }
+
+  .overview-summary > div > :nth-child(2) {
+    margin-top: 0;
+  }
+
+  .overview-summary > div > :last-child {
+    width: 100%;
+    margin-top: 0.25rem;
+  }
+}
+
+/* Keep the same cells and row actions as the desktop table, with visible field
+   names when there is no longer space to compare six columns side by side. */
+@media (width < 48rem) {
+  .stacked-table,
+  .stacked-table tbody {
+    display: block;
+  }
+
+  .stacked-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem 1rem;
+    padding: 1rem;
+  }
+
+  .stacked-table td {
+    min-width: 0;
+    max-width: none;
+    padding: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .stacked-table td[colspan] {
+    grid-column: 1 / -1;
+  }
+
+  .stacked-table td[data-label]::before {
+    content: attr(data-label) / "";
+    display: block;
+    margin-bottom: 0.25rem;
+    font-family: var(--font-sans);
+    font-weight: 400;
+    font-size: var(--text-micro);
+    line-height: var(--text-micro--line-height);
+    color: var(--ds-fg-muted);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto !important;
@@ -286,6 +362,12 @@ textarea:focus-visible {
   [aria-selected="true"],
   [role="switch"][aria-checked="true"] {
     border-color: Highlight;
+  }
+
+  button[aria-pressed="true"] {
+    text-decoration: underline;
+    text-decoration-thickness: 2px;
+    text-underline-offset: 0.2em;
   }
 
   [role="switch"] > span {

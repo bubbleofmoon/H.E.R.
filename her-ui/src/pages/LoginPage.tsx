@@ -2,7 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { Lock } from 'lucide-react';
 import { ApiRequestError, submitPasswordLogin } from '../api/client';
 import { sanitizeNextPath } from '../catalog/navigation';
-import { Button, Callout, Card, TextInput } from '../components/Primitives';
+import { Button, Callout } from '../components/Primitives';
+import { AuthField, AuthLayout } from '../layouts/AuthLayout';
 import { useConsole } from '../stores/consoleStore';
 
 export const LoginPage: React.FC = () => {
@@ -16,6 +17,7 @@ export const LoginPage: React.FC = () => {
   } = useConsole();
 
   const [password, setPassword] = useState('');
+  const [missingPassword, setMissingPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const serverRetry = authStatus?.retryAfterSeconds ?? 0;
   const [cooldownOverride, setCooldownOverride] = useState<{
@@ -42,7 +44,9 @@ export const LoginPage: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!password) {
-      setErrorMessage('请输入管理员密码');
+      setErrorMessage(null);
+      setMissingPassword(true);
+      e.currentTarget.querySelector<HTMLInputElement>('#login-password')?.focus();
       return;
     }
     setSubmitting(true);
@@ -72,79 +76,66 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="flex min-h-full items-center justify-center bg-canvas px-4 pb-16">
-      <Card className="w-full max-w-sm p-6 shadow-floating">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent-fg">
-            <Lock className="h-4 w-4" aria-hidden={true} />
-          </div>
-          <div>
-            <h1 className="text-heading font-semibold text-fg">HER 控制台登录</h1>
-            <p className="text-compact text-fg-muted">仅限管理员 · http://her.localhost</p>
-          </div>
-        </div>
+    <AuthLayout
+      icon={Lock}
+      title="HER 控制台登录"
+      subtitle={<>仅限管理员 · {authStatus?.canonicalOrigin || 'http://her.localhost'}</>}
+    >
+      <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4 text-body">
+        {expiredNotice && (
+          <Callout tone="warn" compact>
+            {expiredNotice}
+          </Callout>
+        )}
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-3 text-compact">
-          {expiredNotice && (
-            <Callout tone="warn" compact>
-              {expiredNotice}
-            </Callout>
-          )}
+        {cooldownSeconds > 0 && (
+          <Callout tone="warn" compact>
+            尝试次数过多，请在 {cooldownSeconds} 秒后重试（忘记密码可使用{' '}
+            <code className="font-mono">her-cli console reset-password</code> 重置）。
+          </Callout>
+        )}
 
-          {cooldownSeconds > 0 && (
-            <Callout tone="warn" compact>
-              尝试次数过多，请在 {cooldownSeconds} 秒后重试（忘记密码可使用{' '}
-              <code className="font-mono">her-cli console reset-password</code> 重置）。
-            </Callout>
-          )}
+        {errorMessage && (
+          <Callout tone="danger" role="alert" compact>
+            {errorMessage}
+          </Callout>
+        )}
 
-          {errorMessage && (
-            <Callout tone="danger" role="alert" compact>
-              {errorMessage}
-            </Callout>
-          )}
+        <AuthField
+          id="login-password"
+          label="管理员密码"
+          autoComplete="current-password"
+          value={password}
+          error={missingPassword ? '请输入管理员密码' : undefined}
+          onChange={(e) => {
+            setPassword(e.target.value);
+            setMissingPassword(false);
+          }}
+          placeholder="输入管理员密码…"
+        />
+        <Button
+          type="submit"
+          variant="primary"
+          disabled={submitting || cooldownSeconds > 0}
+          className="w-full"
+        >
+          {submitting
+            ? '正在验证…'
+            : cooldownSeconds > 0
+              ? `请等待 ${cooldownSeconds} 秒后重试`
+              : '登录控制台'}
+        </Button>
 
-          <div>
-            <label
-              htmlFor="login-password"
-              className="mb-1 block font-medium text-fg-secondary"
-            >
-              管理员密码
-            </label>
-            <TextInput
-              id="login-password"
-              type="password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="输入管理员密码…"
-            />
-          </div>
-
-          <Button
-            type="submit"
-            variant="primary"
-            disabled={submitting || cooldownSeconds > 0}
-            className="w-full"
+        {authStatus?.passwordSet === false && (
+          <button
+            type="button"
+            onClick={() => navigate('setup')}
+            className="block min-h-7 w-full rounded-md text-center text-compact text-accent-fg hover:underline"
           >
-            {submitting
-              ? '正在验证…'
-              : cooldownSeconds > 0
-                ? `请等待 ${cooldownSeconds} 秒后重试`
-                : '登录控制台'}
-          </Button>
-
-          {authStatus?.passwordSet === false && (
-            <button
-              type="button"
-              onClick={() => navigate('setup')}
-              className="block w-full text-center text-micro text-fg-muted hover:text-accent-fg"
-            >
-              尚未设置管理员密码？前往首次设置
-            </button>
-          )}
-        </form>
-      </Card>
-    </div>
+            尚未设置管理员密码？前往首次设置
+          </button>
+        )}
+      </form>
+    </AuthLayout>
   );
 };

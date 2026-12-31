@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Clock,
   Copy,
+  Inbox,
   PauseCircle,
   PlayCircle,
   RefreshCw,
@@ -70,8 +71,8 @@ export const OverviewPage: React.FC = () => {
   const countLabel = pendingLoading ? '读取中' : pendingCount === null ? '总数未知' : `${pendingCount} 项`;
   const [series24h, setSeries24h] = useState<TokenSeriesResponse | null>(null);
   const [tokenSummary, setTokenSummary] = useState<TokenSummaryResponse | null>(null);
-  const [pausedTurnCount, setPausedTurnCount] = useState(0);
-  const [unresolvedGapCount, setUnresolvedGapCount] = useState(0);
+  const [pausedTurnCount, setPausedTurnCount] = useState<number | null>(null);
+  const [unresolvedGapCount, setUnresolvedGapCount] = useState<number | null>(null);
 
   const {
     mode: modeDraft, preset: presetDraft, draft, change, available: modeAvailable,
@@ -140,26 +141,25 @@ export const OverviewPage: React.FC = () => {
     if (seriesRes.status === 'fulfilled') {
       setSeries24h(seriesRes.value);
     } else {
+      setSeries24h(null);
       failedSources.push('24小时花费');
     }
 
     if (summaryRes.status === 'fulfilled') {
       setTokenSummary(summaryRes.value);
     } else {
+      setTokenSummary(null);
       failedSources.push('累计花费');
     }
 
-    if (turnsRes.status === 'fulfilled') {
-      setPausedTurnCount(turnsRes.value.pausedCount ?? turnsRes.value.paused.length);
-    } else {
-      failedSources.push('轮次状态');
-    }
-
-    if (gapsRes.status === 'fulfilled') {
-      setUnresolvedGapCount(gapsRes.value.unresolvedGapCount ?? gapsRes.value.unresolvedGaps.length);
-    } else {
-      failedSources.push('入站缺口');
-    }
+    const paused = turnsRes.status === 'fulfilled'
+      ? turnsRes.value.pausedCount ?? turnsRes.value.paused?.length ?? null : null;
+    const gaps = gapsRes.status === 'fulfilled'
+      ? gapsRes.value.unresolvedGapCount ?? gapsRes.value.unresolvedGaps?.length ?? null : null;
+    setPausedTurnCount(paused);
+    setUnresolvedGapCount(gaps);
+    if (paused === null) failedSources.push('轮次状态');
+    if (gaps === null) failedSources.push('入站缺口');
 
     setFailed(failedSources);
 
@@ -246,10 +246,10 @@ export const OverviewPage: React.FC = () => {
     .filter(Boolean)
     .reverse();
 
-  const recoveryAlerts = pausedTurnCount + unresolvedGapCount;
+  const recoveryAlerts = (pausedTurnCount ?? 0) + (unresolvedGapCount ?? 0);
 
   return (
-    <div className="space-y-4">
+    <div className="@container space-y-4">
       <PageHeader
         title="总览"
         badge={<Badge tone={runState === '运行中' ? 'success' : 'warn'}>{runState}</Badge>}
@@ -257,7 +257,7 @@ export const OverviewPage: React.FC = () => {
           <div className="flex items-center gap-2 text-compact text-fg-muted">
             <span className="inline-flex items-center gap-1 tabular-nums">
               <Clock className="h-3.5 w-3.5" aria-hidden={true} />
-              上次更新 {lastUpdated}
+              <span className="max-sm:sr-only">上次更新</span> {lastUpdated}
             </span>
             <Button
               size="sm"
@@ -321,10 +321,10 @@ export const OverviewPage: React.FC = () => {
         </Callout>
       )}
 
-      <Card className="grid divide-hairline max-sm:divide-y sm:grid-cols-2 xl:grid-cols-4 xl:divide-x">
-        <div className="min-w-0 p-3.5 border-hairline sm:max-xl:border-r sm:max-xl:border-b">
+      <Card className="overview-summary grid divide-hairline max-sm:divide-y sm:grid-cols-2 @min-[52rem]:grid-cols-4 @min-[52rem]:divide-x">
+        <div className="min-w-0 border-hairline p-3.5 sm:@max-[52rem]:border-r sm:@max-[52rem]:border-b">
           <div className="text-micro font-medium text-fg-muted">桥接与网关</div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 max-sm:justify-end">
             <Badge tone={gatewayReady ? 'success' : 'warn'}>
               {gatewayReady ? 'QQ 网关就绪'
                 : gateway?.connected === true && gateway.ready === false ? 'QQ 网关已连接，尚未就绪'
@@ -335,13 +335,13 @@ export const OverviewPage: React.FC = () => {
                 : status.quotaBackoff.active ? '配额退避中' : '配额正常'}
             </Badge>
           </div>
-          <div className="mt-2 truncate text-micro text-fg-secondary">
+          <div className="mt-2 wrap-anywhere text-micro text-fg-secondary">
             {gateway?.hint || (!ready ? '参与状态尚未确认' :
               status?.role ? `当前人设：${status.role}` : '使用默认人设分配')}
           </div>
         </div>
 
-        <div className="min-w-0 p-3.5 border-hairline sm:max-xl:border-b">
+        <div className="min-w-0 border-hairline p-3.5 sm:@max-[52rem]:border-b">
           <div className="text-micro font-medium text-fg-muted">待处理队列</div>
           <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {pendingCount ?? countLabel}
@@ -352,13 +352,13 @@ export const OverviewPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="min-w-0 p-3.5 border-hairline sm:max-xl:border-r">
+        <div className="min-w-0 border-hairline p-3.5 sm:@max-[52rem]:border-r">
           <div className="text-micro font-medium text-fg-muted">近 24 小时花费</div>
-          <div className="mt-1 text-title font-semibold tabular-nums text-fg">
+          <div className="mt-1 wrap-anywhere text-title font-semibold tabular-nums text-fg">
             {formatCost(series24h?.symbol || tokenSummary?.symbol, series24h?.totals?.cost)}
           </div>
-          <div className="mt-1 flex items-center justify-between text-micro text-fg-secondary">
-            <span>
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-1 text-micro text-fg-secondary">
+            <span className="wrap-anywhere">
               累计总花费：
               {formatCost(tokenSummary?.symbol, tokenSummary?.totals?.cost)}
             </span>
@@ -380,13 +380,13 @@ export const OverviewPage: React.FC = () => {
             </span>
             <span className="text-compact text-fg-muted">已记录会话</span>
           </div>
-          <div className="mt-1 flex items-center justify-between text-micro">
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-1 text-micro">
             <span
               className={
                 recoveryAlerts > 0 ? 'font-medium text-warn-fg' : 'text-fg-secondary'
               }
             >
-              暂停轮次 {pausedTurnCount} · 入站缺口 {unresolvedGapCount}
+              暂停轮次 {pausedTurnCount ?? '—'} · 入站缺口 {unresolvedGapCount ?? '—'}
             </span>
             <button
               type="button"
@@ -399,22 +399,23 @@ export const OverviewPage: React.FC = () => {
         </div>
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
+      <div className="grid gap-4 @3xl:grid-cols-3">
+        <Card className="flex min-w-0 flex-col @3xl:col-span-2">
           <CardHeader
             title="待处理审批与提问"
             subtitle="只读队列，复制指令或答复后在管理员 QQ 私聊中发送"
             actions={<Badge tone={pendingCount === 0 ? 'neutral' : 'warn'}>{countLabel}</Badge>}
           />
-          <div className="divide-y divide-hairline">
+          <div className="flex flex-1 flex-col divide-y divide-hairline">
             {missing && <div className="p-4 text-warn-fg" role="status">{missing}，请刷新重试。</div>}
             {pendingLoading ? (
               <div className="p-4">
                 <SkeletonLines lines={3} />
               </div>
             ) : pendingCount === 0 ? (
-              <div className="p-4">
+              <div className="my-auto p-4">
                 <EmptyState
+                  icon={<Inbox className="h-6 w-6" aria-hidden="true" />}
                   title="暂无待处理审批或提问"
                   description="需要管理员确认的操作审批或问答请求会显示在这里。"
                 />
@@ -423,7 +424,7 @@ export const OverviewPage: React.FC = () => {
               pending.map((item, idx) => {
                 const itemKey = item.kind === 'question' ? pendingIdentity(item) : `${item.key}-${item.requestId || item.sessionId || idx}`;
                 return (
-                <div key={itemKey} className="space-y-2 p-4 text-compact">
+                <div key={itemKey} className="min-w-0 space-y-2 wrap-anywhere p-4 text-compact">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge
@@ -442,7 +443,11 @@ export const OverviewPage: React.FC = () => {
                       <span className="font-mono font-medium text-fg">
                         {item.key}
                       </span>
-                      {item.toolName && <Badge tone="neutral">{item.toolName}</Badge>}
+                      {item.toolName && (
+                        <Badge tone="neutral" className="max-w-full">
+                          <span className="whitespace-normal">{item.toolName}</span>
+                        </Badge>
+                      )}
                       {item.status === 'outcome-unknown' && (
                         <Badge tone="danger">
                           <AlertTriangle className="h-3 w-3" aria-hidden={true} />
@@ -497,10 +502,11 @@ export const OverviewPage: React.FC = () => {
                                       key={opt.label}
                                       size="sm"
                                       variant="secondary"
+                                      className="min-h-fit max-w-full"
                                       onClick={() => void copyCommand(opt.label, item)}
                                     >
-                                      <Copy className="h-3 w-3" aria-hidden={true} />
-                                      复制答复「{opt.label}」
+                                      <Copy className="h-3 w-3 shrink-0" aria-hidden={true} />
+                                      <span className="py-1 text-left whitespace-normal">复制答复「{opt.label}」</span>
                                     </Button>
                                   ))}
                                 </div>
@@ -657,7 +663,7 @@ export const OverviewPage: React.FC = () => {
             </div>
 
             <div className="space-y-2 border-t border-hairline pt-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-3">
                 <div>
                   <div className="font-medium text-fg">全局静默模式</div>
                   <div className="text-micro text-fg-muted">{roleAvailable ? '关闭主动及被动发送（工具例外除外）' : '静默状态未知'}</div>
@@ -670,17 +676,17 @@ export const OverviewPage: React.FC = () => {
                 />
               </div>
 
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  {pauseAvailable && (socialPaused ? (
-                    <PauseCircle className="h-3.5 w-3.5 text-warn-fg" aria-hidden={true} />
-                  ) : (
-                    <PlayCircle className="h-3.5 w-3.5 text-success-fg" aria-hidden={true} />
-                  ))}
-                  <div>
-                    <div className="font-medium text-fg">暂停二代仿真调度</div>
-                    <div className="text-micro text-fg-muted">{pauseAvailable ? '仅冻结 mimic 唤醒与代理派发' : '暂停状态未知'}</div>
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-1.5 font-medium text-fg">
+                    暂停二代仿真调度
+                    {pauseAvailable && (socialPaused ? (
+                      <PauseCircle className="h-3.5 w-3.5 shrink-0 text-warn-fg" aria-hidden={true} />
+                    ) : (
+                      <PlayCircle className="h-3.5 w-3.5 shrink-0 text-success-fg" aria-hidden={true} />
+                    ))}
                   </div>
+                  <div className="text-micro text-fg-muted">{pauseAvailable ? '仅冻结 mimic 唤醒与代理派发' : '暂停状态未知'}</div>
                 </div>
                 <Switch
                   checked={socialPaused === true}

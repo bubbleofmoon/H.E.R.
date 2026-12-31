@@ -174,6 +174,23 @@ describe('ConfirmModal', () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it('keeps focus on the destination selected by a confirmed action', async () => {
+    const user = userEvent.setup();
+    const destination = React.createRef<HTMLButtonElement>();
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <button ref={destination} type="button">新设置</button>
+          <ConfirmProbe onConfirm={() => destination.current?.focus()} />
+        </ConsoleProvider>,
+      );
+    });
+    await user.click(screen.getByRole('button', { name: 'trigger-confirm' }));
+    await user.click(screen.getByRole('button', { name: '确认执行' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(destination.current).toHaveFocus();
+  });
+
   it('shows 执行中… and blocks Cancel, backdrop click, and Escape while onConfirm is in flight', async () => {
     const user = userEvent.setup();
     const pending = deferred<void>();

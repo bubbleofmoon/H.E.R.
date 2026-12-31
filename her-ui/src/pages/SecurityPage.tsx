@@ -873,7 +873,7 @@ export const SecurityPage: React.FC = () => {
         }
       />
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader
             title="管理员密码与本地访问门槛"
@@ -890,7 +890,7 @@ export const SecurityPage: React.FC = () => {
                 <div className="text-compact font-medium text-fg">
                   本机回环仍需密码登录
                 </div>
-                <div className="mt-0.5 font-mono text-micro text-fg-muted">
+                <div className="mt-0.5 wrap-anywhere font-mono text-micro text-fg-muted">
                   security.requirePasswordLocally
                 </div>
               </div>
@@ -1188,39 +1188,39 @@ export const SecurityPage: React.FC = () => {
               description="当前未发现有效的浏览器会话记录。"
             />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-compact">
-                <thead className="border-b border-hairline bg-subtle text-fg-muted">
+            <div className="relative overflow-x-auto">
+              <table aria-label="浏览器会话" className="stacked-table w-full border-collapse text-left text-compact">
+                <thead className="border-b border-hairline bg-subtle text-fg-muted max-md:sr-only">
                   <tr>
-                    <th className="px-3 py-2 font-medium">会话 ID</th>
-                    <th className="px-3 py-2 font-medium">来源 Origin</th>
-                    <th className="px-3 py-2 font-medium">创建时间</th>
-                    <th className="px-3 py-2 font-medium">最近活跃</th>
-                    <th className="px-3 py-2 font-medium">过期时间</th>
-                    <th className="px-3 py-2 text-right font-medium">操作</th>
+                    <th scope="col" className="px-3 py-2 font-medium">会话 ID</th>
+                    <th scope="col" className="px-3 py-2 font-medium">来源 Origin</th>
+                    <th scope="col" className="px-3 py-2 font-medium">创建时间</th>
+                    <th scope="col" className="px-3 py-2 font-medium">最近活跃</th>
+                    <th scope="col" className="px-3 py-2 font-medium">过期时间</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-hairline">
                   {sessions.map((sess) => (
                     <tr key={sess.id} className="hover:bg-hover/60">
-                      <td className="px-3 py-2 font-mono text-micro">
-                        <span>{sess.id}</span>
+                      <td data-label="会话 ID" className="col-span-2 px-3 py-2 text-micro">
+                        <span className="font-mono">{sess.id}</span>
                         {sess.current && (
                           <Badge tone="accent" className="ml-1.5">
                             当前会话
                           </Badge>
                         )}
                       </td>
-                      <td className="px-3 py-2 font-mono text-micro text-fg-secondary">
-                        {sess.origin}
+                      <td data-label="来源 Origin" className="col-span-2 px-3 py-2 text-micro text-fg-secondary">
+                        <span className="font-mono">{sess.origin}</span>
                       </td>
-                      <td className="px-3 py-2 tabular-nums text-fg-secondary">
+                      <td data-label="创建时间" className="px-3 py-2 tabular-nums text-fg-secondary">
                         {formatDateTimeMs(sess.createdMs)}
                       </td>
-                      <td className="px-3 py-2 tabular-nums text-fg-secondary">
+                      <td data-label="最近活跃" className="px-3 py-2 tabular-nums text-fg-secondary">
                         {formatDateTimeMs(sess.lastUsedMs)}
                       </td>
-                      <td className="px-3 py-2 tabular-nums text-fg-secondary">
+                      <td data-label="过期时间" className="px-3 py-2 tabular-nums text-fg-secondary">
                         {formatDateTimeMs(sess.expiresMs)}
                       </td>
                       <td className="px-3 py-2 text-right">

@@ -523,6 +523,32 @@ describe('participation mode controls', () => {
     expect(screen.getByLabelText('全局参与模式')).toHaveValue('chatonly');
   });
 
+  it('distinguishes unavailable monitoring values from confirmed zeroes and recovers on refresh', async () => {
+    installFetchMock({ active: false });
+    const base = globalThis.fetch;
+    let offline = false;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (offline && (url === '/api/turns' || url.startsWith('/api/tokens/summary'))) {
+        return Response.json({ ok: false }, { status: 503 });
+      }
+      return base(input, init);
+    }));
+    render(<ConsoleProvider><OverviewPage /></ConsoleProvider>);
+    expect(await screen.findByText('暂停轮次 0 · 入站缺口 0')).toBeVisible();
+    const refresh = screen.getByRole('button', { name: '立即刷新' });
+    offline = true;
+    fireEvent.click(refresh);
+    await screen.findByText(/部分监控数据读取失败.*累计花费.*轮次状态/);
+    expect(screen.getByText('暂停轮次 — · 入站缺口 0')).toBeVisible();
+    expect(screen.getByText('累计总花费：—')).toBeVisible();
+    expect(screen.getByText('¥0.0000')).toBeVisible();
+    offline = false;
+    fireEvent.click(refresh);
+    expect(await screen.findByText('暂停轮次 0 · 入站缺口 0')).toBeVisible();
+    expect(screen.getByText('累计总花费：¥0.0000')).toBeVisible();
+  });
+
   it('shares one accepted observation across both views and drops superseded replies', async () => {
     installFetchMock({ active: false });
     const base = globalThis.fetch;

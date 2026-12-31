@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider } from '../stores/consoleStore';
@@ -61,6 +61,31 @@ describe('WorkbenchLayout sidebar aria-current', () => {
     await user.click(conversationsBtn);
     expect(conversationsBtn).toHaveAttribute('aria-current', 'page');
     expect(overviewBtn).not.toHaveAttribute('aria-current');
+  });
+
+  it('keeps keyboard navigation inside the narrow menu and restores the trigger on Escape', async () => {
+    stubConsoleFetch();
+    const user = userEvent.setup();
+    render(
+      <ConsoleProvider>
+        <WorkbenchLayout>内容区</WorkbenchLayout>
+      </ConsoleProvider>,
+    );
+    const trigger = screen.getByRole('button', { name: '打开菜单' });
+    await user.click(trigger);
+    const menu = screen.getByRole('dialog', { name: '主导航' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const close = within(menu).getByTitle('关闭菜单');
+    expect(close).toHaveFocus();
+    close.blur();
+    await user.tab({ shift: true });
+    expect(within(menu).getByRole('button', { name: '审计恢复' })).toHaveFocus();
+    await user.tab();
+    expect(close).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(menu).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('uses z-nav, bg-scrim, shadow-overlay, IconButton controls, and zero legacy tokens or sub-11px text', async () => {

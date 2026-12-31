@@ -70,6 +70,35 @@ describe('CommandPalette combobox ARIA and active item scrolling', () => {
     expect(screen.queryByRole('combobox')).toBeNull();
   });
 
+  it('cycles Tab between search and close, then restores focus to the original control', async () => {
+    stubConsoleFetch();
+    const user = userEvent.setup();
+    render(
+      <ConsoleProvider>
+        <button type="button">原位置</button>
+        <CommandPalette />
+      </ConsoleProvider>,
+    );
+    const trigger = screen.getByRole('button', { name: '原位置' });
+    trigger.focus();
+    await user.keyboard('{Control>}k{/Control}');
+    const search = await screen.findByRole('combobox');
+    expect(search).toHaveFocus();
+    // Clicking static text can move focus to the document in Chromium.
+    search.blur();
+    await user.tab();
+    expect(search).toHaveFocus();
+    await user.tab();
+    const close = screen.getByRole('button', { name: '关闭命令面板' });
+    expect(close).toHaveFocus();
+    await user.tab();
+    expect(search).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(close).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveFocus();
+  });
+
   it('exposes combobox/listbox/option ARIA semantics and scrolls active option into view on arrow navigation', async () => {
     stubConsoleFetch();
     const scrollSpy = vi.fn();

@@ -194,14 +194,14 @@ export const AccessToolsSection: React.FC<AccessToolsSectionProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader
             title={`记忆读取控制 (Memory ACL · ${aclRows.length})`}
             subtitle="管理跨会话或主体对指定目标的记忆读取授权（仅控制 read 范围）"
           />
           <div className="space-y-4 p-4">
-            <form onSubmit={(e) => void handleGrantAcl(e)} className="grid gap-2 sm:grid-cols-5">
+            <form onSubmit={(e) => void handleGrantAcl(e)} className="grid grid-cols-1 gap-2 sm:grid-cols-5">
               <Select
                 mono
                 value={aclForm.readerType}

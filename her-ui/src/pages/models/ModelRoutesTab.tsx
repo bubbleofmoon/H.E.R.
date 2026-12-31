@@ -1026,16 +1026,16 @@ export const ModelRoutesTab: React.FC = () => {
         {!modelsData || modelsData.conversations.length === 0 ? (
           <EmptyState title="暂无会话路由记录" />
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-compact">
-              <thead className="border-b border-hairline bg-subtle text-fg-muted">
+          <div className="relative overflow-x-auto">
+            <table aria-label="会话模型路由" className="stacked-table w-full border-collapse text-left text-compact">
+              <thead className="border-b border-hairline bg-subtle text-fg-muted max-md:sr-only">
                 <tr>
-                  <th className="px-3 py-2 font-medium">会话</th>
-                  <th className="px-3 py-2 font-medium">准入</th>
-                  <th className="px-3 py-2 font-medium">存储覆盖</th>
-                  <th className="px-3 py-2 font-medium">生效路由 / 顺位</th>
-                  <th className="px-3 py-2 font-medium">链状态</th>
-                  <th className="px-3 py-2 text-right font-medium">操作</th>
+                  <th scope="col" className="px-3 py-2 font-medium">会话</th>
+                  <th scope="col" className="px-3 py-2 font-medium">准入</th>
+                  <th scope="col" className="px-3 py-2 font-medium">存储覆盖</th>
+                  <th scope="col" className="px-3 py-2 font-medium">生效路由 / 顺位</th>
+                  <th scope="col" className="px-3 py-2 font-medium">链状态</th>
+                  <th scope="col" className="px-3 py-2 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-hairline">
@@ -1068,14 +1068,14 @@ export const ModelRoutesTab: React.FC = () => {
                           {conv.admitted ? '已准入' : '未准入'}
                         </Badge>
                       </td>
-                      <td className="px-3 py-2 font-mono text-micro text-fg-secondary">
+                      <td data-label="存储覆盖" className="px-3 py-2 font-mono text-micro text-fg-secondary">
                         {conv.stored
                           ? conv.stored
                           : hasStoredNone
                             ? '已设为空（按链顺序）'
                             : '跟随全局'}
                       </td>
-                      <td className="px-3 py-2 font-mono text-micro font-semibold text-fg">
+                      <td data-label="生效路由 / 顺位" className="px-3 py-2 font-mono text-micro font-semibold text-fg">
                         {effectiveRoute ? (
                           conv.inChain ? (
                             <>
@@ -1093,7 +1093,7 @@ export const ModelRoutesTab: React.FC = () => {
                           '—'
                         )}
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="col-span-2 px-3 py-2">
                         {hasStoredRoute ? (
                           <Badge tone={conv.inChain ? 'accent' : 'warn'}>
                             {conv.inChain ? '在链内（会话指定）' : '链外已回落（会话指定）'}
@@ -1112,8 +1112,8 @@ export const ModelRoutesTab: React.FC = () => {
                           </Badge>
                         )}
                       </td>
-                      <td className="px-3 py-2 text-right">
-                        <div className="inline-flex items-center gap-2.5">
+                      <td className="col-span-2 px-3 py-2 text-right">
+                        <div className="inline-flex min-h-7 items-center gap-2.5 whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() =>

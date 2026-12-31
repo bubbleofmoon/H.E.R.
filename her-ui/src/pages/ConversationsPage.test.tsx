@@ -154,10 +154,12 @@ describe('ConversationsPage keyboard access, loading skeletons, and empty states
     expect(screen.getByTestId('inspector-probe')).toHaveTextContent('conversation:private:20002');
 
     await user.click(screen.getByRole('button', { name: '群聊' }));
+    expect(screen.getByRole('button', { name: '群聊', pressed: true })).toBeVisible();
     await user.type(screen.getByPlaceholderText('搜索会话名、ID、人设、路由…'), 'no-such-conv');
 
     expect(screen.getByText('没有匹配的会话')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '清空筛选' }));
+    expect(screen.getByRole('button', { name: '全部', pressed: true })).toBeVisible();
 
     expect(screen.getByText('group:10001')).toBeInTheDocument();
     expect(screen.getByText('private:20002')).toBeInTheDocument();

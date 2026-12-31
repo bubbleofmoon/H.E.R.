@@ -484,6 +484,82 @@ export async function runFaultSuite({
     try {
       await openPage(page, canonical, '/', pages.overview);
 
+      await runCheck(results, page, watcher, 'compact-workbench',
+        'Keep every header action reachable at 320px and preserve both control heights', async () => {
+          const original = page.viewportSize();
+          try {
+            await page.setViewportSize({ width: 320, height: 640 });
+            const header = page.locator('header');
+            await header.getByRole('button', { name: '打开菜单' }).waitFor();
+            const buttons = await header.locator('button:visible').evaluateAll(elements =>
+              elements.map(element => {
+                const { left, right, height } = element.getBoundingClientRect();
+                return { left, right, height, label: element.getAttribute('aria-label') || element.textContent.trim() };
+              }));
+            assert.ok(buttons.some(button => button.label === '退出登录'));
+            for (const button of buttons) {
+              assert.ok(button.label && button.left >= 0 && button.right <= 320, JSON.stringify(button));
+              assert.equal(button.height, 28, button.label);
+            }
+            const mode = page.getByLabel('全局参与模式', { exact: true });
+            assert.equal(await mode.evaluate(element => element.getBoundingClientRect().height), 32);
+            await header.getByRole('button', { name: '打开菜单' }).click();
+            const menu = page.getByRole('dialog', { name: '主导航' });
+            await menu.getByText('HER · 工作台').click();
+            await page.keyboard.press('Shift+Tab');
+            assert.ok(await menu.evaluate(el => el.contains(document.activeElement)));
+            // Open without a focused trigger inside the menu.
+            await menu.getByText('HER · 工作台').click();
+            await page.keyboard.press('Control+k');
+            const palette = page.getByRole('dialog', { name: '全局命令搜索' });
+            await palette.getByText(/支持中文、拼音首字母/).click();
+            await page.keyboard.press('Tab');
+            assert.ok(await palette.getByRole('combobox').evaluate(el => el === document.activeElement));
+            await page.keyboard.press('Escape');
+            await palette.waitFor({ state: 'hidden' });
+            assert.ok(await menu.evaluate(el => el.contains(document.activeElement)));
+            await page.keyboard.press('Escape');
+            await menu.waitFor({ state: 'hidden' });
+          } finally {
+            await page.setViewportSize(original);
+          }
+        });
+
+      await runCheck(results, page, watcher, 'compact-table-headers',
+        'Keep all six headers and every cell accessible when rows reflow', async () => {
+          const original = page.viewportSize();
+          try {
+            await page.setViewportSize({ width: 375, height: 740 });
+            for (const [spec, name] of [
+              [pages.conversations, '会话列表'],
+              [pages.models, '会话模型路由'],
+              [pages.schedule, '即将执行与提醒'],
+              [pages.security, '浏览器会话'],
+            ]) {
+              await openPage(page, canonical, spec.route, spec);
+              const table = page.getByRole('table', { name, exact: true });
+              await table.locator('tbody td[data-label]').first().waitFor({ state: 'visible' });
+              const headers = table.getByRole('columnheader');
+              assert.equal(await headers.count(), 6, name);
+              assert.ok(await headers.evaluateAll(items => items.every(th => th.scope === 'col' && th.textContent.trim())), name);
+              const rows = await table.locator('tbody tr').count();
+              assert.equal(await table.getByRole('row').count(), rows + 1, name);
+              assert.equal(await table.getByRole('cell').count(), rows * 6, name);
+              assert.ok(await table.evaluate(el => el.scrollWidth <= el.clientWidth + 1), name);
+              if (spec === pages.conversations || spec === pages.schedule) {
+                await page.emulateMedia({ forcedColors: 'active' });
+                const current = page.getByRole('button', { name: '全部', exact: true, pressed: true });
+                assert.ok(await current.evaluate(el => getComputedStyle(el).textDecorationLine.includes('underline')), name);
+                await page.emulateMedia({ forcedColors: 'none' });
+              }
+            }
+          } finally {
+            await page.emulateMedia({ forcedColors: 'none' });
+            await page.setViewportSize(original);
+            await openPage(page, canonical, '/', pages.overview);
+          }
+        });
+
       await runCheck(results, page, watcher, 'delayed-out-of-order',
         'Share status across the header and Overview, recover by keyboard and drop older replies',
         () => verifySharedStatus(page, allowHttpErrors));
@@ -1026,6 +1102,9 @@ export async function runFaultSuite({
           await paletteDialog.waitFor({ state: 'visible', timeout: 5000 });
           const zPalette = await paletteDialog.evaluate(el => Number(getComputedStyle(el).zIndex));
           assert.equal(zPalette, 50, `Expected CommandPalette z-index 50, got ${zPalette}`);
+          await page.keyboard.press('Tab');
+          assert.ok(await modalDialog.evaluate(el => el.contains(document.activeElement)),
+            'Opening the palette behind a confirmation must keep Tab in the confirmation');
           assert(
             zToast > zModal && zModal > zPalette && zPalette > zDrawer,
             `Expected zToast (${zToast}) > zModal (${zModal}) > zPalette (${zPalette}) > zDrawer (${zDrawer})`,
@@ -1065,6 +1144,7 @@ export async function runFaultSuite({
 
           await modalDialog.getByRole('button', { name: '取消' }).click();
           await modalDialog.waitFor({ state: 'hidden', timeout: 5000 });
+          await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'combobox');
           await page.keyboard.press('Escape');
           await paletteDialog.waitFor({ state: 'hidden', timeout: 5000 });
           await drawer.getByRole('button', { name: '关闭抽屉' }).click();

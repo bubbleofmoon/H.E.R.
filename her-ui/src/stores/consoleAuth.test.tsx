@@ -110,6 +110,45 @@ describe('Console authentication ordering', () => {
     vi.unstubAllGlobals();
   });
 
+  it('identifies the first invalid setup field and keeps the other entries intact', async () => {
+    await start('/setup');
+    const token = screen.getByLabelText('控制台令牌');
+    const password = screen.getByLabelText(/新管理员密码/);
+    const confirmation = screen.getByLabelText('确认新密码');
+    const submitSetup = () => click('完成设置并进入控制台');
+    expect(token).toHaveAccessibleDescription(/data\/console-token/);
+    submitSetup();
+    expect(token).toHaveFocus();
+    expect(token).toHaveAttribute('aria-invalid', 'true');
+    expect(token).toHaveAccessibleDescription(/请.*控制台令牌/);
+    fireEvent.change(token, { target: { value: 'fixture-entry' } });
+    expect(token).not.toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByRole('alert')).toBeNull();
+    submitSetup();
+    expect(password).toHaveFocus();
+    expect(password).toHaveAccessibleDescription(/至少.*8/);
+    fireEvent.change(password, { target: { value: 'fixture-phrase' } });
+    submitSetup();
+    expect(confirmation).toHaveFocus();
+    expect(confirmation).toHaveAccessibleDescription(/不一致/);
+    expect(token).toHaveValue('fixture-entry');
+    expect(password).toHaveValue('fixture-phrase');
+    fireEvent.change(confirmation, { target: { value: 'fixture-phrase' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('returns focus to the missing login password and clears its error on edit', async () => {
+    await start('/login');
+    const password = screen.getByLabelText('管理员密码');
+    click('登录控制台');
+    expect(password).toHaveFocus();
+    expect(password).toHaveAttribute('aria-invalid', 'true');
+    expect(password).toHaveAccessibleDescription('请输入管理员密码');
+    fireEvent.change(password, { target: { value: 'local' } });
+    expect(password).not.toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it.each(['login', 'setup'] as const)('does not reopen the workbench when the %s shell finishes after logout', async (page) => {
     const server = await start(page === 'login' ? '/login?next=%2Fsettings' : '/setup');
     const live = hold();

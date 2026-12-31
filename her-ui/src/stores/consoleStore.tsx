@@ -1150,14 +1150,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           void saveDirtyPage();
         }
       } else if (event.key === 'Escape') {
-        if (paletteOpen) {
-          setPaletteOpen(false);
-        } else if (confirmRequest) {
+        if (confirmRequest) {
           if (!confirmBusy && !confirmBusyRef.current) setConfirmRequest(null);
-        } else if (inspector) {
-          setInspector(null);
+        } else if (paletteOpen) {
+          setPaletteOpen(false);
         } else if (navDrawerOpen) {
           setNavDrawerOpen(false);
+        } else if (inspector) {
+          setInspector(null);
         }
       }
     };

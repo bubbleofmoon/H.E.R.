@@ -510,6 +510,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
               <button
                 key={id}
                 type="button"
+                aria-pressed={kindFilter === id}
                 onClick={() => setKindFilter(id)}
                 className={`rounded-md px-2.5 py-1 text-compact ${
                   kindFilter === id
@@ -534,20 +535,20 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
             />
           </div>
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-compact">
-            <thead className="border-b border-hairline bg-subtle text-fg-muted">
+        <div className="relative overflow-x-auto">
+          <table aria-label="即将执行与提醒" className="stacked-table w-full border-collapse text-left text-compact">
+            <thead className="border-b border-hairline bg-subtle text-fg-muted max-md:sr-only">
               <tr>
-                <th className="px-4 py-2.5 font-medium">ID / 类别</th>
-                <th className="px-3 py-2.5 font-medium">创建方 / 会话</th>
-                <th className="px-3 py-2.5 font-medium">内容 / 动作</th>
-                <th className="px-3 py-2.5 font-medium">
+                <th scope="col" className="px-4 py-2.5 font-medium">ID / 类别</th>
+                <th scope="col" className="px-3 py-2.5 font-medium">创建方 / 会话</th>
+                <th scope="col" className="px-3 py-2.5 font-medium">内容 / 动作</th>
+                <th scope="col" className="px-3 py-2.5 font-medium">
                   下次执行 ({zoneLabel})<span className="sr-only"> / 重复</span>
                 </th>
-                <th className="px-3 py-2.5 font-medium">
+                <th scope="col" className="px-3 py-2.5 font-medium">
                   状态<span className="sr-only"> / 上次结果</span>
                 </th>
-                <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                <th scope="col" className="px-4 py-2.5 text-right font-medium">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-hairline">
@@ -613,16 +614,16 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                         </div>
                       )}
                     </td>
-                    <td className="max-w-xs break-all px-3 py-2.5 text-fg">
+                    <td className="col-span-2 max-w-xs wrap-anywhere px-3 py-2.5 text-fg md:min-w-36">
                       {entry.action}
                     </td>
-                    <td className="px-3 py-2.5 text-micro">
+                    <td data-label={`下次执行 (${zoneLabel})`} className="px-3 py-2.5 text-micro">
                       <div className="tabular-nums text-fg">
                         {formatRuntimeTime(entry.nextRunAt, timeZone)}
                       </div>
                       <div className="text-fg-muted">{entry.repeat}</div>
                     </td>
-                    <td className="px-3 py-2.5">
+                    <td data-label="状态" className="px-3 py-2.5">
                       <Badge
                         tone={
                           entry.status === 'running' || entry.status === 'active'
@@ -640,8 +641,8 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                         </div>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 text-right">
-                      <div className="inline-flex items-center justify-end gap-1 whitespace-nowrap">
+                    <td className="col-span-2 px-4 py-2.5 text-right">
+                      <div className="inline-flex items-center justify-end gap-1 max-md:flex-wrap md:whitespace-nowrap">
                         {entry.actions.includes('approve') && (
                           <Button
                             size="sm"
