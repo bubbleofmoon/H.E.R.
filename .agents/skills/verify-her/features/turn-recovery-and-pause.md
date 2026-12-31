@@ -1,26 +1,23 @@
-# Turn recovery and pause
-
-Turn recovery and pause lets an operator inspect unfinished or paused turns via `GET /api/turns` without mutating ledger state or replaying sends.
+# Paused turn decisions
 
 ## Sub-features
 
-- `turns-list` returns HTTP `200` with `pausedCount` and structured turn state summaries.
+Positive, negative/refusal checks
+
+- `GET /api/turns`
+
+- `POST /api/turns/resolve`
 
 ## How to get to it (user POV)
 
-- Open the console Audit / Recovery view to inspect paused turns.
-- Send `GET /api/turns` with `x-console-token`.
+Open Recovery, inspect interrupted turns and choose abandon or retry.
 
-## Driving it with verify-her
+## Driving it with HTTP and her-cli
 
-Preconditions:
+`node .agents/skills/verify-her/scripts/verify-her.mjs drive --state STATE --feature turn-recovery-and-pause`
 
-- `verify-her.mjs doctor --state <state.json>` exits `0`.
-
-- **Read turns summary.** Run `node .agents/skills/verify-her/scripts/verify-her.mjs drive --state <state.json> --feature turn-recovery-and-pause`. Verifies HTTP `200` and records `pausedCount` and top-level response keys.
-- **Proof.** Inspect `<evidence-dir>/turn-recovery-and-pause/proof.json`.
+The stopped fixture receives begun and unknown ledger events. Resolving a bootstrap event imports the ledger. Check two paused SQLite rows and their key, reason, detail and eight hexadecimal code characters in HTTP. Refuse unconfirmed retry of `send-unresolved`. Resolve each subject using `turnId`, `action` and `confirm:true`. Repeated decisions must conflict.
 
 ## Gotchas
 
-- A seeded empty runtime has `pausedCount: 0`; exercising real paused-turn resolution requires a synthetic interrupted ledger fixture (see Rust `turn_recovery::tests::` and `session_turn_recovery_e2e`).
-- Never send unconfirmed retry requests against `send-unresolved` turns.
+The code is the first four SHA-256 bytes of the ID in hex. The list is `paused` inside the turns response. Verify `turn_ledger_turns.state` is `resolved`, with `resolution` and `resolution_by`. Only the live bridge applies decisions to events.
