@@ -1,0 +1,24 @@
+# Bridge feature index
+
+Run commands from the repository root with the launched state. A scripted pass covers only the automated subset in that guide. Manual-recipe rows show the exact command for recording an unexecuted case. It exits 2 and leaves the recipe for a separately controlled fixture. Record a blocked reason when its prerequisite is unavailable.
+
+| Guide | Execution | Proof type | Command |
+| --- | --- | --- | --- |
+| [MCP protocol, host and memory](./mcp-host-and-memory.md) | scripted | positive / stand-in | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature mcp-host-and-memory` |
+| [QQ discovery and authority](./mcp-qq-discovery.md) | scripted | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature mcp-qq-discovery` |
+| [Social reads, feedback and sends](./mcp-social-and-send.md) | manual-recipe | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature mcp-social-and-send` |
+| [Two simultaneous runtimes](./two-instance-isolation.md) | scripted | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature two-instance-isolation` |
+| [Gateway, ingress and replay](./gateway-admission-and-replay.md) | manual-recipe | stand-in / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature gateway-admission-and-replay` |
+| [Chatonly turn and transcript](./chatonly-live-turn.md) | scripted | positive / stand-in | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature chatonly-live-turn` |
+| [Wake, timing and turn limits](./wake-batching-and-budget.md) | manual-recipe | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature wake-batching-and-budget` |
+| [Owner questions, approvals and reminders](./owner-questions-and-reminders.md) | manual-recipe | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature owner-questions-and-reminders` |
+| [QQ commands and recovery](./qq-admin-and-recovery-commands.md) | scripted | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature qq-admin-and-recovery-commands` |
+| [Scope changes and retained history](./scope-and-retention.md) | manual-recipe | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature scope-and-retention` |
+| [Model wire, routing and search](./protocol-routing-and-search.md) | manual-recipe | stand-in / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature protocol-routing-and-search` |
+| [Prompt rules and context rotation](./prompt-and-context.md) | manual-recipe | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature prompt-and-context` |
+| [Briefing, temporary chats and digest](./briefing-learning-and-digest.md) | manual-recipe | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature briefing-learning-and-digest` |
+| [Persona edits and slang learning](./persona-and-slang.md) | manual-recipe | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature persona-and-slang` |
+| [Visuals, forwards, stickers and speech](./visual-media-and-voice.md) | manual-recipe | stand-in / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature visual-media-and-voice` |
+| [Delivery safety and interruption](./delivery-and-recovery.md) | manual-recipe | positive / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature delivery-and-recovery` |
+| [Usage receipts and dependency incidents](./usage-and-incidents.md) | manual-recipe | stand-in / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature usage-and-incidents` |
+| [Host and web policy](./auxiliary-policy.md) | manual-recipe | stand-in / negative-refusal | `node .agents/skills/verify-her-bridge/scripts/verify-her-bridge.mjs drive --state "$RUN/state.json" --feature auxiliary-policy` |
