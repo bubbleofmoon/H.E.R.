@@ -116,12 +116,12 @@ export const CardHeader: React.FC<{
   subtitle?: React.ReactNode;
   actions?: React.ReactNode;
 }> = ({ title, subtitle, actions }) => (
-  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-2.5">
-    <div className="min-w-0">
+  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-hairline px-4 py-3 last:border-b-0">
+    <div className="min-w-0 flex-1 basis-52">
       <h2 className="text-section font-semibold text-fg">{title}</h2>
       {subtitle && <p className="mt-0.5 text-compact text-fg-muted">{subtitle}</p>}
     </div>
-    {actions && <div className="flex items-center gap-2">{actions}</div>}
+    {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
   </div>
 );
 
@@ -275,8 +275,9 @@ export const SettingField: React.FC<{
     );
   }
 
+  // The console walk locates each editable field by its rounded wrapper and setting key.
   return (
-    <div className="min-w-0 space-y-1.5">
+    <div className="min-w-0 space-y-1.5 rounded-md">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <label htmlFor={inputId} className="min-w-0 break-all text-compact font-medium text-fg">
           {setting.label}

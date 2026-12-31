@@ -286,7 +286,6 @@ export const SystemPage: React.FC = () => {
     <div className="space-y-4">
       <PageHeader
         title="运维与备份"
-        description="管理监督进程生命周期、QQ 登录状态、数据备份与还原预览，以及 HER 与外部依赖版本更新。"
         badge={
           desired ? (
             <Badge

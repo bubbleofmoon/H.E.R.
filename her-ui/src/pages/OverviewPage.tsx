@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
   ArrowUpRight,
   Clock,
@@ -253,7 +252,6 @@ export const OverviewPage: React.FC = () => {
     <div className="space-y-4">
       <PageHeader
         title="总览"
-        description="实时运行态势、待处理审批与提问、快捷模式切换及近期活动日志。"
         badge={<Badge tone={runState === '运行中' ? 'success' : 'warn'}>{runState}</Badge>}
         actions={
           <div className="flex items-center gap-2 text-compact text-fg-muted">
@@ -323,8 +321,8 @@ export const OverviewPage: React.FC = () => {
         </Callout>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <Card className="p-3.5">
+      <Card className="grid divide-hairline max-sm:divide-y sm:grid-cols-2 xl:grid-cols-4 xl:divide-x">
+        <div className="min-w-0 p-3.5 border-hairline sm:max-xl:border-r sm:max-xl:border-b">
           <div className="text-micro font-medium text-fg-muted">桥接与网关</div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
             <Badge tone={gatewayReady ? 'success' : 'warn'}>
@@ -341,10 +339,10 @@ export const OverviewPage: React.FC = () => {
             {gateway?.hint || (!ready ? '参与状态尚未确认' :
               status?.role ? `当前人设：${status.role}` : '使用默认人设分配')}
           </div>
-        </Card>
+        </div>
 
-        <Card className="p-3.5">
-          <div className="text-micro font-medium text-fg-muted">待处理审批与提问</div>
+        <div className="min-w-0 p-3.5 border-hairline sm:max-xl:border-b">
+          <div className="text-micro font-medium text-fg-muted">待处理队列</div>
           <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {pendingCount ?? countLabel}
           </div>
@@ -352,9 +350,9 @@ export const OverviewPage: React.FC = () => {
             {pendingLoading ? '正在核实待办' : missing ? `已确认 ${pending.length} 项`
               : pending.length > 0 ? '需管理员在 QQ 私聊确认/答复' : '当前无阻塞的待办项'}
           </div>
-        </Card>
+        </div>
 
-        <Card className="p-3.5">
+        <div className="min-w-0 p-3.5 border-hairline sm:max-xl:border-r">
           <div className="text-micro font-medium text-fg-muted">近 24 小时花费</div>
           <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {formatCost(series24h?.symbol || tokenSummary?.symbol, series24h?.totals?.cost)}
@@ -372,9 +370,9 @@ export const OverviewPage: React.FC = () => {
               详情
             </button>
           </div>
-        </Card>
+        </div>
 
-        <Card className="p-3.5">
+        <div className="min-w-0 p-3.5">
           <div className="text-micro font-medium text-fg-muted">活跃会话与恢复</div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="text-title font-semibold tabular-nums text-fg">
@@ -398,14 +396,14 @@ export const OverviewPage: React.FC = () => {
               会话台
             </button>
           </div>
-        </Card>
-      </div>
+        </div>
+      </Card>
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <CardHeader
             title="待处理审批与提问"
-            subtitle="只读展示 /api/pending 队列：当前后端通过管理员 QQ 私聊接收答复，可在此一键复制指令或答复文本"
+            subtitle="只读队列，复制指令或答复后在管理员 QQ 私聊中发送"
             actions={<Badge tone={pendingCount === 0 ? 'neutral' : 'warn'}>{countLabel}</Badge>}
           />
           <div className="divide-y divide-hairline">
@@ -596,10 +594,10 @@ export const OverviewPage: React.FC = () => {
         </Card>
 
         <Card>
-          <CardHeader title="快捷运行控制" subtitle="即时生效的全局参与开关与模式切换" />
+          <CardHeader title="快捷运行控制" />
           <div className="space-y-4 p-4 text-compact">
             <div className="space-y-2">
-              <p className="text-caption text-fg-muted">
+              <p className="text-compact text-fg-muted">
                 {statusPhase === 'stale' ? '上次确认的参与模式' : '已保存的参与模式'} {status?.mode ?? '—'}
                 {status?.mode === 'closed-agent' && ` · 预设 ${status.closedAgentPreset || '默认'}`}
                 {ready && !modeAvailable && '（暂不支持）'}
@@ -642,19 +640,20 @@ export const OverviewPage: React.FC = () => {
               )}
 
               {conflict && (
-                <p className="text-caption text-warn-fg" role="status">
+                <p className="text-compact text-warn-fg" role="status">
                   模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。
                 </p>
               )}
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={busyAction || !canSave}
-                onClick={() => void save()}
-                className="w-full"
-              >
-                切换参与模式
-              </Button>
+              <div className="flex justify-end">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busyAction || !canSave}
+                  onClick={() => void save()}
+                >
+                  切换参与模式
+                </Button>
+              </div>
             </div>
 
             <div className="space-y-2 border-t border-hairline pt-3">
@@ -697,12 +696,7 @@ export const OverviewPage: React.FC = () => {
 
       <Card>
         <CardHeader
-          title={
-            <span className="inline-flex items-center gap-1.5">
-              <Activity className="h-4 w-4 text-accent-fg" aria-hidden={true} />
-              近期活动日志（最新 100 条）
-            </span>
-          }
+          title="近期活动日志（最新 100 条）"
           actions={
             <span className="text-micro tabular-nums text-fg-muted">
               {activityLines.length} 行

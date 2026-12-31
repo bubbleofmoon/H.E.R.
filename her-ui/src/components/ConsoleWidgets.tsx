@@ -8,7 +8,7 @@ export const EmptyState: React.FC<{
   description?: string;
   action?: React.ReactNode;
 }> = ({ icon, title, description, action }) => (
-  <div className="flex flex-col items-center justify-center rounded-md border border-dashed border-hairline bg-subtle/40 px-4 py-6 text-center">
+  <div className="flex flex-col items-center justify-center px-4 py-8 text-center">
     {icon && <div className="mb-2 text-fg-muted">{icon}</div>}
     <div className="text-compact font-medium text-fg">{title}</div>
     {description && (

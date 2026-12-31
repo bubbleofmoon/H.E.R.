@@ -55,7 +55,7 @@ export function TurnBudgetPreview({ routes, implicit, settings, searchPolicy, dr
   const currentSettings = settingsReader(settings, {});
   const current = readBudget(currentSettings);
   if (!routes?.length || !current) {
-    return <Callout compact className="mb-3">路由或上下文设置尚未就绪，暂时无法预览。</Callout>;
+    return <Callout compact>路由或上下文设置尚未就绪，暂时无法预览。</Callout>;
   }
 
   const nextSettings = settingsReader(settings, drafts);
@@ -105,7 +105,7 @@ export function TurnBudgetPreview({ routes, implicit, settings, searchPolicy, dr
     };
   };
   return (
-    <div className="mb-3 space-y-2 rounded-md border border-hairline p-3 text-compact">
+    <div className="space-y-2 border-b border-hairline pb-4 text-compact">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-semibold text-fg">上下文软阈值</h3>
         <span className="text-fg-muted">对话回合 · 估算 Token</span>

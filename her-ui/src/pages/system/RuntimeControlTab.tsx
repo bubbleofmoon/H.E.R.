@@ -211,21 +211,21 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
             }
           />
           <div className="space-y-3 p-4 text-compact">
-            <div className="space-y-1 rounded-md bg-subtle/60 p-2.5">
-              <div>
-                期望目标状态：<strong className="font-mono">{desired?.state || '—'}</strong>
+            <div className="space-y-1 border-b border-hairline pb-3">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>当前目标：<strong className="font-mono">{desired?.state || '—'}</strong></span>
                 {health?.pid !== undefined && (
-                  <span className="ml-2 font-mono text-micro tabular-nums text-fg-muted">
+                  <span className="font-mono text-micro tabular-nums text-fg-muted">
                     PID {health.pid}
                   </span>
                 )}
+                {desired && 'wants' in desired && (
+                  <span className="text-micro text-fg-muted">
+                    live={String(desired.wants.live)} · console={String(desired.wants.console)} · jobs=
+                    {String(desired.wants.jobs)}
+                  </span>
+                )}
               </div>
-              {desired && 'wants' in desired && (
-                <div className="text-micro text-fg-muted">
-                  live={String(desired.wants.live)} · console={String(desired.wants.console)} · jobs=
-                  {String(desired.wants.jobs)}
-                </div>
-              )}
               {desired && 'reason' in desired && desired.state === 'unknown' && (
                 <div className="text-micro text-warn-fg">{desired.reason}</div>
               )}
@@ -301,7 +301,7 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
             subtitle="探测托管运行时的 QQ 登录窗口状态与连通性"
           />
           <div className="space-y-4 p-4 text-compact">
-            <div className="flex items-center justify-between rounded-md bg-subtle/60 p-2.5">
+            <div className="flex items-center justify-between gap-2 border-b border-hairline pb-3">
               <div>
                 <div className="text-fg-muted">当前 QQ 登录状态</div>
                 <div className="mt-0.5 font-medium text-fg">
@@ -319,9 +319,9 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
               )}
             </div>
 
-            <div className="space-y-2 border-t border-hairline pt-3">
+            <div className="space-y-2">
               <div className="font-medium text-fg">
-                测试发送消息 (/api/test-send)
+                测试发送消息
               </div>
               <div className="grid gap-2 sm:grid-cols-[120px_1fr]">
                 <Select
@@ -368,15 +368,15 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
         </Card>
       </div>
 
-      <Card danger className="space-y-2.5 p-4 text-compact">
-        <div className="flex items-center gap-1.5 font-semibold text-danger-fg">
-          <AlertTriangle className="h-4 w-4" />
-          <span>危险操作</span>
+      <Card danger className="flex flex-wrap items-center justify-between gap-3 p-4 text-compact">
+        <div className="space-y-1">
+          <div className="flex items-center gap-1.5 font-semibold text-danger-fg">
+            <AlertTriangle className="h-4 w-4" aria-hidden={true} />
+            <span>危险操作</span>
+          </div>
+          <p className="text-fg-secondary">重启会中断控制台，重置可能导致工作区状态丢失。两项操作均需二次确认。</p>
         </div>
-        <p className="text-fg-secondary">
-          所有破坏性维护操作均需二次确认。重启控制台会停止并由监督进程拉起新控制台进程；工作区重置在当前隔离运行时暂未开放时会保留现场并提示。
-        </p>
-        <div className="flex flex-wrap gap-2 pt-1">
+        <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="danger" disabled={busy} onClick={handleQueueRestart}>
             <RotateCcw className="h-3.5 w-3.5" />
             重启控制台进程

@@ -368,7 +368,7 @@ export const ConversationsPage: React.FC = () => {
     <div className="space-y-4">
       <PageHeader
         title="会话"
-        description="全量会话工作台与单会话控制总入口：点击任意会话行可打开右侧检视抽屉调整互动、恢复、人设与路由。"
+        description="点击任意行在右侧抽屉调整互动、恢复、人设与路由"
         actions={
           <div className="flex items-center gap-2">
             <Button

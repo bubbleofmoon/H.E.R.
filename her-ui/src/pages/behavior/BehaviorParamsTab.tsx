@@ -56,7 +56,7 @@ function RetiredModeRepair() {
   };
 
   return (
-    <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
+    <div className="space-y-3">
       <Callout tone="warn" compact>全局参与模式已停用。请选择替代模式并确认修复。</Callout>
       <Select aria-label="替代参与模式" value={mode} disabled={modeSaving} onChange={e => setMode(e.target.value)}>
         <option value="">请选择替代模式</option>
@@ -204,15 +204,21 @@ export const BehaviorParamsTab: React.FC = () => {
     });
   };
 
-  const renderSettingCardItem = (item: SettingItemView) => (
+  const renderSettingCardItem = (item: SettingItemView, idx: number) => (
     <div
       key={item.key}
       data-tool-key={item.group === 'tools' ? item.key : undefined}
-      className="rounded-md border border-hairline bg-subtle/35 p-3"
+      className={`min-w-0 ${
+        idx === 0
+          ? ''
+          : idx === 1
+            ? 'max-md:border-t max-md:border-hairline max-md:pt-3'
+            : 'border-t border-hairline pt-3'
+      }`}
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge tone="neutral">{formatAppliesLabel(item.applies)}</Badge>
+          <span className="text-micro text-fg-muted">{formatAppliesLabel(item.applies)}</span>
           {!settingValuesEqual(item.value, item.default) && (
             <Badge tone="accent">已自定义</Badge>
           )}
@@ -239,7 +245,7 @@ export const BehaviorParamsTab: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="运行模式、参与度与活动状态"
           subtitle="实时控制运行时模式、角色是否主动发言，以及社交调度暂停开关"
@@ -257,14 +263,14 @@ export const BehaviorParamsTab: React.FC = () => {
         />
 
         {runtimeError && !retiredMode && (
-          <Callout tone="danger" role="alert" compact className="mb-3">
+          <Callout tone="danger" role="alert" compact className="mx-4 mt-4">
             {runtimeError}
           </Callout>
         )}
 
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid gap-4 p-4 md:grid-cols-2">
           {retiredMode ? <RetiredModeRepair /> : (
-            <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
+            <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-compact font-semibold text-fg">运行模式</span>
                 <div className="flex items-center gap-1.5">
@@ -313,7 +319,7 @@ export const BehaviorParamsTab: React.FC = () => {
                 )}
 
                 {conflict && (
-                  <p className="text-caption text-warn-fg" role="status">
+                  <p className="text-compact text-warn-fg" role="status">
                     模式或预设已在别处变更。请核对已保存的值，放弃旧草稿后重新编辑。
                   </p>
                 )}
@@ -334,7 +340,7 @@ export const BehaviorParamsTab: React.FC = () => {
             </div>
           )}
 
-          <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
+          <div className="space-y-3 md:border-l md:border-hairline md:pl-4">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-compact font-semibold text-fg">
@@ -381,12 +387,12 @@ export const BehaviorParamsTab: React.FC = () => {
         </div>
       </Card>
 
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="全局规则与会话设置"
           subtitle="在规则集里调整全局开关。要为某个群或好友单独设置，请先选择会话，再打开详情。"
         />
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2 p-4">
           <Button type="button" variant="secondary" disabled={savingPage || runtimeBusy} onClick={() => navigate('rules')}>
             全局规则集
           </Button>
@@ -396,7 +402,7 @@ export const BehaviorParamsTab: React.FC = () => {
         </div>
       </Card>
 
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="唤醒与回复节奏"
           subtitle="wait.*、wake.* 与 reply rhythm 分组设置"
@@ -405,13 +411,13 @@ export const BehaviorParamsTab: React.FC = () => {
         {wakeAndReplySettings.length === 0 ? (
           <EmptyState title="暂无唤醒或回复设置" description="请确认后端设置索引已就绪。" />
         ) : (
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-x-6 gap-y-5 p-4 md:grid-cols-2">
             {wakeAndReplySettings.map(renderSettingCardItem)}
           </div>
         )}
       </Card>
 
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="发送与限流配额"
           subtitle="send limits 分组消息分段与速率上限设置"
@@ -420,13 +426,13 @@ export const BehaviorParamsTab: React.FC = () => {
         {sendSettings.length === 0 ? (
           <EmptyState title="暂无发送设置" />
         ) : (
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-x-6 gap-y-5 p-4 md:grid-cols-2">
             {sendSettings.map(renderSettingCardItem)}
           </div>
         )}
       </Card>
 
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="工具开关（tools.*）"
           subtitle="按中英文名称、键名、说明或开关状态筛选"
@@ -443,51 +449,53 @@ export const BehaviorParamsTab: React.FC = () => {
             />
           }
         />
-        <div className="mb-3 max-w-sm">
-          <SearchInput
-            value={toolSearch}
-            onChange={setToolSearch}
-            placeholder="搜索 tools.* 键名或说明…"
-          />
-        </div>
-        {settingsAvailable && (
-          <p className="mb-3 text-compact text-fg-muted" aria-live="polite">
-            显示 {toolSettings.length} / {toolIndex.length} 项
-          </p>
-        )}
-        {!settingsAvailable && authLoading ? (
-          <EmptyState title="正在加载工具开关" description="正在读取工具目录，请稍候。" />
-        ) : !settingsAvailable ? (
-          <EmptyState title="工具设置读取失败" description="暂时无法读取工具开关，请稍后重试。" />
-        ) : toolIndex.length === 0 ? (
-          <EmptyState title="暂无工具开关" description="当前设置目录中没有工具开关。" />
-        ) : toolSettings.length === 0 ? (
-          <EmptyState
-            title="没有匹配的工具开关"
-            description="尝试清空搜索词或切换状态筛选。"
-            action={
-              toolSearch || toolFilter !== 'all' ? (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => {
-                    setToolSearch('');
-                    setToolFilter('all');
-                  }}
-                >
-                  清空筛选
-                </Button>
-              ) : undefined
-            }
-          />
-        ) : (
-          <div className="grid gap-3 md:grid-cols-2">
-            {toolSettings.map(renderSettingCardItem)}
+        <div className="space-y-3 p-4">
+          <div className="max-w-sm">
+            <SearchInput
+              value={toolSearch}
+              onChange={setToolSearch}
+              placeholder="搜索 tools.* 键名或说明…"
+            />
           </div>
-        )}
+          {settingsAvailable && (
+            <p className="text-compact text-fg-muted" aria-live="polite">
+              显示 {toolSettings.length} / {toolIndex.length} 项
+            </p>
+          )}
+          {!settingsAvailable && authLoading ? (
+            <EmptyState title="正在加载工具开关" description="正在读取工具目录，请稍候。" />
+          ) : !settingsAvailable ? (
+            <EmptyState title="工具设置读取失败" description="暂时无法读取工具开关，请稍后重试。" />
+          ) : toolIndex.length === 0 ? (
+            <EmptyState title="暂无工具开关" description="当前设置目录中没有工具开关。" />
+          ) : toolSettings.length === 0 ? (
+            <EmptyState
+              title="没有匹配的工具开关"
+              description="尝试清空搜索词或切换状态筛选。"
+              action={
+                toolSearch || toolFilter !== 'all' ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setToolSearch('');
+                      setToolFilter('all');
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <div className="grid gap-x-6 gap-y-5 border-t border-hairline pt-4 md:grid-cols-2">
+              {toolSettings.map(renderSettingCardItem)}
+            </div>
+          )}
+        </div>
       </Card>
 
-      <Card className="p-4">
+      <Card>
         <CardHeader
           title="媒体、语音与表情包参数"
           subtitle="media.*、voice.* 与 sticker.* 全局运行参数"
@@ -504,57 +512,55 @@ export const BehaviorParamsTab: React.FC = () => {
         {mediaVoiceStickerSettings.length === 0 ? (
           <EmptyState title="暂无媒体、语音或表情包设置" />
         ) : (
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-x-6 gap-y-5 p-4 md:grid-cols-2">
             {mediaVoiceStickerSettings.map(renderSettingCardItem)}
           </div>
         )}
       </Card>
 
-      <Card className="p-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Sliders className="h-4 w-4 text-fg-muted" />
-            <div>
-              <h2 className="text-section font-semibold text-fg">
-                高级参数（主动发言与告警）
-              </h2>
-              <p className="text-compact text-fg-muted">
-                包含 proactive.* 与 alerts 组共 {advancedSettings.length} 项设置
-              </p>
-            </div>
-          </div>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setShowAdvanced((prev) => !prev)}
-          >
-            {showAdvanced ? (
-              <>
-                <ChevronDown className="h-3.5 w-3.5" />
-                收起高级参数
-              </>
-            ) : (
-              <>
-                <ChevronRight className="h-3.5 w-3.5" />
-                展开高级参数
-              </>
-            )}
-          </Button>
-        </div>
+      <Card>
+        <CardHeader
+          title={
+            <span className="flex items-center gap-2">
+              <Sliders className="h-4 w-4 text-fg-muted" aria-hidden={true} />
+              高级参数（主动发言与告警）
+            </span>
+          }
+          subtitle={`包含 proactive.* 与 alerts 组共 ${advancedSettings.length} 项设置`}
+          actions={
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setShowAdvanced((prev) => !prev)}
+            >
+              {showAdvanced ? (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  收起高级参数
+                </>
+              ) : (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                  展开高级参数
+                </>
+              )}
+            </Button>
+          }
+        />
         {showAdvanced && (
-          <div className="mt-4 grid gap-3 md:grid-cols-2">
+          <div className="grid gap-x-6 gap-y-5 p-4 md:grid-cols-2">
             {advancedSettings.map(renderSettingCardItem)}
           </div>
         )}
       </Card>
 
-      <Card danger className="p-4">
+      <Card danger>
         <CardHeader
           title="危险操作"
           subtitle="重置 socialV2 运行时状态（不会删除持久化记忆库与设置）"
           actions={<AlertTriangle className="h-4 w-4 text-danger-fg" />}
         />
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4">
           <p className="text-compact leading-relaxed text-fg-secondary">
             将清空运行时缓存、丢弃待处理提示词、注销活动会话并恢复暂停开关。该端点仅在选定运行时模式下可用。
           </p>

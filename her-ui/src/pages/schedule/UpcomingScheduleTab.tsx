@@ -541,8 +541,12 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                 <th className="px-4 py-2.5 font-medium">ID / 类别</th>
                 <th className="px-3 py-2.5 font-medium">创建方 / 会话</th>
                 <th className="px-3 py-2.5 font-medium">内容 / 动作</th>
-                <th className="px-3 py-2.5 font-medium">下次执行 ({zoneLabel}) / 重复</th>
-                <th className="px-3 py-2.5 font-medium">状态 / 上次结果</th>
+                <th className="px-3 py-2.5 font-medium">
+                  下次执行 ({zoneLabel})<span className="sr-only"> / 重复</span>
+                </th>
+                <th className="px-3 py-2.5 font-medium">
+                  状态<span className="sr-only"> / 上次结果</span>
+                </th>
                 <th className="px-4 py-2.5 text-right font-medium">操作</th>
               </tr>
             </thead>
@@ -637,7 +641,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-right">
-                      <div className="inline-flex flex-wrap justify-end gap-1">
+                      <div className="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                         {entry.actions.includes('approve') && (
                           <Button
                             size="sm"
@@ -765,14 +769,14 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
             }
             subtitle="对应 schedule 分组注册设置项，修改后通过底部栏统一保存"
           />
-          <div className="space-y-4 p-4">
+          <div className="divide-y divide-hairline">
             {scheduleSettings.length === 0 ? (
-              <div className="text-compact text-fg-muted">未加载到 schedule 设置项</div>
+              <div className="px-4 py-6 text-center text-compact text-fg-muted">未加载到 schedule 设置项</div>
             ) : (
               scheduleSettings.map((setting) => (
                 <div
                   key={setting.key}
-                  className="rounded-md border border-hairline p-3"
+                  className="p-4"
                 >
                   <SettingField
                     setting={setting}

@@ -421,169 +421,169 @@ export const PersonaLibraryTab: React.FC = () => {
           }
         />
 
-        <div className="space-y-3 p-4">
-          {createOpen && (
-            <Card className="bg-subtle/40 p-3.5">
-              <form className="space-y-2.5" onSubmit={(e) => void handleCreate(e)}>
-                <div className="flex items-center justify-between">
-                  <span className="text-compact font-semibold text-fg">新建人设</span>
-                  <Button size="sm" variant="ghost" onClick={() => setCreateOpen(false)}>
-                    收起
-                  </Button>
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <TextInput
-                    type="text"
-                    maxLength={40}
-                    disabled={busy}
-                    value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
-                    placeholder="人设名称（单行，≤ 40 字符）*"
-                    aria-label="新建人设名称"
-                  />
-                  <Select
-                    disabled={busy}
-                    value={newNeediness}
-                    onChange={(e) => setNewNeediness(Number(e.target.value))}
-                    aria-label="新建人设粘人度"
-                  >
-                    <option value={0}>粘人度 0 · 独立克制</option>
-                    <option value={1}>粘人度 1 · 适度回应</option>
-                    <option value={2}>粘人度 2 · 较常惦记</option>
-                    <option value={3}>粘人度 3 · 高度依赖</option>
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap gap-1.5">
-                    {newAliases.map((alias, idx) => (
-                      <span
-                        key={`${alias}-${idx}`}
-                        className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-surface pl-2 pr-0.5 py-0.5 text-micro"
-                      >
-                        <span>{alias}</span>
-                        <IconButton
-                          size="sm"
-                          variant="ghost"
-                          disabled={busy}
-                          label={`移除新建别名 ${alias}`}
-                          onClick={() =>
-                            setNewAliases((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          className="text-fg-muted hover:text-danger-fg"
-                        >
-                          <X className="h-3 w-3" aria-hidden={true} />
-                        </IconButton>
-                      </span>
-                    ))}
-                  </div>
-                  <div className="flex gap-1.5">
-                    <TextInput
-                      type="text"
-                      maxLength={40}
-                      disabled={busy || newAliases.length >= 10}
-                      value={newAliasDraft}
-                      onChange={(e) => setNewAliasDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleAddCreateAlias();
-                        }
-                      }}
-                      placeholder="唤醒别名（最多 10 个，可逐个添加；留空默认使用人设名）"
-                      aria-label="添加新建人设别名"
-                    />
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={busy || newAliases.length >= 10 || !newAliasDraft.trim()}
-                      onClick={handleAddCreateAlias}
-                    >
-                      添加别名
-                    </Button>
-                  </div>
-                </div>
-
-                <Textarea
-                  rows={4}
-                  mono
-                  maxLength={20000}
-                  disabled={busy}
-                  value={newCore}
-                  onChange={(e) => setNewCore(e.target.value)}
-                  placeholder="人设核心 (core, ≤ 20000 字符) *"
-                  aria-label="人设核心 (core)"
-                />
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <Textarea
-                    rows={3}
-                    mono
-                    maxLength={20000}
-                    disabled={busy}
-                    value={newCompact}
-                    onChange={(e) => setNewCompact(e.target.value)}
-                    placeholder="精简人设 (compact, ≤ 20000 字符，可选)"
-                    aria-label="精简人设 (compact)"
-                  />
-                  <Textarea
-                    rows={3}
-                    mono
-                    maxLength={20000}
-                    disabled={busy}
-                    value={newNotes}
-                    onChange={(e) => setNewNotes(e.target.value)}
-                    placeholder="人设资料 (notes, ≤ 20000 字符，可选)"
-                    aria-label="人设资料 (notes)"
-                  />
-                </div>
-                <TextInput
-                  type="text"
-                  maxLength={160}
-                  disabled={busy}
-                  value={newFailureLine}
-                  onChange={(e) => setNewFailureLine(e.target.value)}
-                  placeholder="终端失败提示语 (failureLine, 单行 ≤ 160 字符，可选)"
-                  aria-label="新建人设终端失败提示语"
-                />
-                <div className="flex justify-end gap-2">
-                  <Button size="sm" variant="primary" type="submit" disabled={busy}>
-                    创建人设
-                  </Button>
-                </div>
-              </form>
-            </Card>
-          )}
-
-          {dupTarget && (
-            <Card className="bg-subtle/40 p-3">
-              <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => void handleDuplicate(e)}>
-                <span className="text-compact font-medium text-fg">
-                  复制「{dupTarget.sourceName}」为：
-                </span>
+        {createOpen && (
+          <div className="border-b border-hairline bg-subtle/40 px-4 py-3.5">
+            <form className="space-y-2.5" onSubmit={(e) => void handleCreate(e)}>
+              <div className="flex items-center justify-between">
+                <span className="text-compact font-semibold text-fg">新建人设</span>
+                <Button size="sm" variant="ghost" onClick={() => setCreateOpen(false)}>
+                  收起
+                </Button>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <TextInput
                   type="text"
                   maxLength={40}
-                  value={dupName}
-                  onChange={(e) => setDupName(e.target.value)}
-                  placeholder="输入新人设名称…"
-                  aria-label="输入副本名称"
-                  className="max-w-xs"
+                  disabled={busy}
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="人设名称（单行，≤ 40 字符）*"
+                  aria-label="新建人设名称"
                 />
-                <Button size="sm" variant="primary" type="submit" disabled={busy}>
-                  确认复制
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setDupTarget(null)}>
-                  取消
-                </Button>
-              </form>
-            </Card>
-          )}
+                <Select
+                  disabled={busy}
+                  value={newNeediness}
+                  onChange={(e) => setNewNeediness(Number(e.target.value))}
+                  aria-label="新建人设粘人度"
+                >
+                  <option value={0}>粘人度 0 · 独立克制</option>
+                  <option value={1}>粘人度 1 · 适度回应</option>
+                  <option value={2}>粘人度 2 · 较常惦记</option>
+                  <option value={3}>粘人度 3 · 高度依赖</option>
+                </Select>
+              </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap gap-1.5">
+                  {newAliases.map((alias, idx) => (
+                    <span
+                      key={`${alias}-${idx}`}
+                      className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-surface pl-2 pr-0.5 py-0.5 text-micro"
+                    >
+                      <span>{alias}</span>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        label={`移除新建别名 ${alias}`}
+                        onClick={() =>
+                          setNewAliases((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="text-fg-muted hover:text-danger-fg"
+                      >
+                        <X className="h-3 w-3" aria-hidden={true} />
+                      </IconButton>
+                    </span>
+                  ))}
+                </div>
+                <div className="flex gap-1.5">
+                  <TextInput
+                    type="text"
+                    maxLength={40}
+                    disabled={busy || newAliases.length >= 10}
+                    value={newAliasDraft}
+                    onChange={(e) => setNewAliasDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCreateAlias();
+                      }
+                    }}
+                    placeholder="唤醒别名（最多 10 个，可逐个添加；留空默认使用人设名）"
+                    aria-label="添加新建人设别名"
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={busy || newAliases.length >= 10 || !newAliasDraft.trim()}
+                    onClick={handleAddCreateAlias}
+                  >
+                    添加别名
+                  </Button>
+                </div>
+              </div>
+
+              <Textarea
+                rows={4}
+                mono
+                maxLength={20000}
+                disabled={busy}
+                value={newCore}
+                onChange={(e) => setNewCore(e.target.value)}
+                placeholder="人设核心 (core, ≤ 20000 字符) *"
+                aria-label="人设核心 (core)"
+              />
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Textarea
+                  rows={3}
+                  mono
+                  maxLength={20000}
+                  disabled={busy}
+                  value={newCompact}
+                  onChange={(e) => setNewCompact(e.target.value)}
+                  placeholder="精简人设 (compact, ≤ 20000 字符，可选)"
+                  aria-label="精简人设 (compact)"
+                />
+                <Textarea
+                  rows={3}
+                  mono
+                  maxLength={20000}
+                  disabled={busy}
+                  value={newNotes}
+                  onChange={(e) => setNewNotes(e.target.value)}
+                  placeholder="人设资料 (notes, ≤ 20000 字符，可选)"
+                  aria-label="人设资料 (notes)"
+                />
+              </div>
+              <TextInput
+                type="text"
+                maxLength={160}
+                disabled={busy}
+                value={newFailureLine}
+                onChange={(e) => setNewFailureLine(e.target.value)}
+                placeholder="终端失败提示语 (failureLine, 单行 ≤ 160 字符，可选)"
+                aria-label="新建人设终端失败提示语"
+              />
+              <div className="flex justify-end gap-2">
+                <Button size="sm" variant="primary" type="submit" disabled={busy}>
+                  创建人设
+                </Button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {dupTarget && (
+          <div className="border-b border-hairline bg-subtle/40 px-4 py-3.5">
+            <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => void handleDuplicate(e)}>
+              <span className="text-compact font-medium text-fg">
+                复制「{dupTarget.sourceName}」为：
+              </span>
+              <TextInput
+                type="text"
+                maxLength={40}
+                value={dupName}
+                onChange={(e) => setDupName(e.target.value)}
+                placeholder="输入新人设名称…"
+                aria-label="输入副本名称"
+                className="max-w-xs"
+              />
+              <Button size="sm" variant="primary" type="submit" disabled={busy}>
+                确认复制
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setDupTarget(null)}>
+                取消
+              </Button>
+            </form>
+          </div>
+        )}
+
+        <div className="space-y-3 p-4">
+          {(personaData?.personas.length ?? 0) > 0 && (
             <div className="w-full max-w-xs">
               <SearchInput value={search} onChange={setSearch} placeholder="筛选人设名称或 ID…" />
             </div>
-          </div>
+          )}
 
           {error && (
             <Callout tone="danger" role="alert">
@@ -592,16 +592,12 @@ export const PersonaLibraryTab: React.FC = () => {
           )}
 
           {!loading && (personaData?.personas.length ?? 0) === 0 ? (
-            <EmptyState
-              title="暂无人设"
-              description="可点击下方按钮新建人设。"
-              action={
-                <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
-                  <Plus className="h-3.5 w-3.5" aria-hidden={true} />
-                  创建首份人设
-                </Button>
-              }
-            />
+            createOpen ? null : (
+              <EmptyState
+                title="暂无人设"
+                description="点击右上角「新建人设」创建首份人设。"
+              />
+            )
           ) : !loading && filteredPersonas.length === 0 ? (
             <EmptyState
               title="没有匹配的人设"
@@ -782,7 +778,7 @@ export const PersonaLibraryTab: React.FC = () => {
 
             {wakeMatched && wakeData && (
               <>
-                <div className="grid grid-cols-1 gap-2 rounded-md border border-hairline bg-subtle/40 p-2.5">
+                <div className="grid grid-cols-1 gap-2 border-t border-hairline pt-3">
                   <div>
                     <span className="text-micro text-fg-muted">生效唤醒词：</span>
                     <span className="font-medium text-fg">
@@ -801,52 +797,54 @@ export const PersonaLibraryTab: React.FC = () => {
                   {wakeData.log.length === 0 ? (
                     <div className="text-micro text-fg-muted">暂无唤醒词变更记录</div>
                   ) : (
-                    wakeData.log
-                      .slice()
-                      .reverse()
-                      .map((entry) => (
-                        <div
-                          key={entry.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline px-2.5 py-1.5"
-                        >
-                          <div className="min-w-0 space-y-0.5 text-micro">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-semibold">#{entry.id}</span>
-                              <Badge tone="neutral">{entry.by}</Badge>
-                              <span className="tabular-nums text-fg-muted">
-                                {formatDateTimeMs(entry.at)}
-                              </span>
-                            </div>
-                            <div className="text-fg-secondary">
-                              {entry.added.keywords.length > 0 && (
-                                <span className="mr-2">+词: {entry.added.keywords.join(', ')}</span>
-                              )}
-                              {entry.removed.keywords.length > 0 && (
-                                <span className="mr-2">-词: {entry.removed.keywords.join(', ')}</span>
-                              )}
-                              {entry.added.dropNames.length > 0 && (
-                                <span className="mr-2">
-                                  +屏蔽: {entry.added.dropNames.join(', ')}
+                    <div className="divide-y divide-hairline">
+                      {wakeData.log
+                        .slice()
+                        .reverse()
+                        .map((entry) => (
+                          <div
+                            key={entry.id}
+                            className="flex flex-wrap items-center justify-between gap-2 py-2"
+                          >
+                            <div className="min-w-0 space-y-0.5 text-micro">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono font-semibold">#{entry.id}</span>
+                                <Badge tone="neutral">{entry.by}</Badge>
+                                <span className="tabular-nums text-fg-muted">
+                                  {formatDateTimeMs(entry.at)}
                                 </span>
-                              )}
-                              {entry.removed.dropNames.length > 0 && (
-                                <span>-屏蔽: {entry.removed.dropNames.join(', ')}</span>
-                              )}
+                              </div>
+                              <div className="text-fg-secondary">
+                                {entry.added.keywords.length > 0 && (
+                                  <span className="mr-2">+词: {entry.added.keywords.join(', ')}</span>
+                                )}
+                                {entry.removed.keywords.length > 0 && (
+                                  <span className="mr-2">-词: {entry.removed.keywords.join(', ')}</span>
+                                )}
+                                {entry.added.dropNames.length > 0 && (
+                                  <span className="mr-2">
+                                    +屏蔽: {entry.added.dropNames.join(', ')}
+                                  </span>
+                                )}
+                                {entry.removed.dropNames.length > 0 && (
+                                  <span>-屏蔽: {entry.removed.dropNames.join(', ')}</span>
+                                )}
+                              </div>
                             </div>
+                            {entry.by !== 'undo' && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={busy || !wakeMatched}
+                                onClick={() => handleUndoWakeLog(wakeData.conversation, entry.id)}
+                              >
+                                <RotateCcw className="h-3 w-3" aria-hidden={true} />
+                                撤销
+                              </Button>
+                            )}
                           </div>
-                          {entry.by !== 'undo' && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              disabled={busy || !wakeMatched}
-                              onClick={() => handleUndoWakeLog(wakeData.conversation, entry.id)}
-                            >
-                              <RotateCcw className="h-3 w-3" aria-hidden={true} />
-                              撤销
-                            </Button>
-                          )}
-                        </div>
-                      ))
+                        ))}
+                    </div>
                   )}
                 </div>
               </>
@@ -854,31 +852,26 @@ export const PersonaLibraryTab: React.FC = () => {
           </div>
         </Card>
 
-        <div className="space-y-4">
-          <Card>
-            <CardHeader
-              title={
-                <span className="flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-accent-fg" aria-hidden={true} />
-                  <span>人设自改建议与策略</span>
-                </span>
-              }
-              subtitle="在「自改建议」标签页查看待审建议、切换 auto/manual 模式、编辑上限与一键撤销。"
-              actions={
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => setActiveTab('persona', 'suggestions')}
-                >
-                  前往自改建议
-                </Button>
-              }
-            />
-            <div className="p-4 text-compact text-fg-muted">
-              每个人设的自改模式（auto / manual）、每周上限、30 天漂移暂停阈值、独立校验记录与一键撤销均可在「自改建议」标签页统一管理。
+        <Card className="self-start">
+          <div className="flex items-start justify-between gap-3 px-4 py-3.5">
+            <div className="min-w-0 flex-1">
+              <h2 className="flex items-center gap-2 text-section font-semibold text-fg">
+                <Sparkles className="h-4 w-4 text-accent-fg" aria-hidden={true} />
+                <span>人设自改建议与策略</span>
+              </h2>
+              <p className="mt-0.5 text-compact text-fg-muted">
+                查看待审建议、切换 auto/manual 模式、编辑上限与一键撤销。
+              </p>
             </div>
-          </Card>
-        </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setActiveTab('persona', 'suggestions')}
+            >
+              前往自改建议
+            </Button>
+          </div>
+        </Card>
       </div>
     </div>
   );
