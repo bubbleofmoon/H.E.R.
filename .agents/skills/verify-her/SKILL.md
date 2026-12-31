@@ -1,83 +1,70 @@
 ---
 name: verify-her
-description: "Launch, health-check, drive, capture proof from, and clean up an isolated HER console (`her-cli --console-serve`) and CLI runtime. Use when verifying console routes, mode transitions, conversation admission, turn recovery views, or lifecycle CLI commands without touching production or live QQ/model/TTS services."
+description: Verify HER headless console HTTP and her-cli behavior using isolated Windows or Linux fixtures. Use for access, browser authentication, modes, audited settings, paused turns, backup restore, process isolation, CLI diagnostics, refusals and source inventory reconciliation.
 ---
 
 # Verify HER
 
-Drives the real `her-cli` binary against a disposable runtime root on a loopback ephemeral port with `HER_TEST_BLOCK_PUBLIC_HOSTS=1`. Never targets production (`C:/qqbot`) or live QQ/model/TTS services.
-
-For full browser UI checks, use the existing Playwright suite in `her/tests/ui` (`npm --prefix her/tests/ui test`, see `her-ui/AGENTS.md` and `docs/agents/rust-validation.md`).
-
 ## Launch
 
-Build `her-ui` (`npm --prefix her-ui run build`) and `her-cli` (`HER_REQUIRE_UI_DIST=1`, `cargo build --locked --manifest-path her/Cargo.toml --bin her-cli`) through the host slot first (on the configured remote builder when working from a thin local workstation).
-
-Then start an isolated console instance:
+Use Node 20 or newer, a same-revision her-cli and two fresh, disjoint directories in authorized ticket storage outside the checkout. Use the parity-clock build for the full restore drive. For SQLite readback use a Node version exposing `node:sqlite` or Python 3 with sqlite3.
 
 ```sh
-node .agents/skills/verify-her/scripts/verify-her.mjs launch \
-  --cli <path-to-her-cli> \
-  --run-dir <disposable-run-dir> \
-  --evidence-dir <persistent-evidence-dir> \
-  --state <disposable-run-dir>/state.json
+node .agents/skills/verify-her/scripts/verify-her.mjs launch --cli "$CLI" --run-dir "$RUN" --evidence-dir "$EVIDENCE" --state "$RUN/state.json"
 ```
 
-`launch` refuses protected paths (`C:/qqbot`, inherited `HER_INSTALL_ROOT` / `HER_RUNTIME_ROOT`, or paths overlapping `--evidence-dir`) and non-empty `--run-dir` before writing anything. `--state` must be a dedicated file placed directly inside `--run-dir` or `--evidence-dir`, and cannot use reserved basenames (`.verify-her-owned.json`, `console.stderr.log`, `proof.json`, `console-status-and-mode`, `conversation-admission`, `turn-recovery-and-pause`, or `backup-and-settings`). It writes `.verify-her-owned.json`, seeds `config/config.json`, `dependencies.json` (loopback port `1` stubs), `data/mode.json`, `data/social-v2.json`, `data/lifecycle/desired-state.json` (`DesiredRecord` v1), `resources/audio`, and `user/dsh`, chooses an ephemeral loopback port on `127.0.0.1`, launches `her-cli --runtime-root <dir> --console-serve --console-port <port>` (`detached: true`, `windowsHide: true`), waits until `GET /api/health` returns `ok: true` with matching `pid` and `port`, and confirms authenticated `GET /api/status` returns HTTP `200` (terminating the child if startup fails).
+Run from the source checkout or supply `--commit` with the built revision. The helper records the executable digest and uses the selected binary's development-root guard. It checks the default install root and any inherited `HER_INSTALL_ROOT` separately. It rejects protected, redirected and overlapping paths, including evidence under an owned run. State defaults to `state.json` directly under the run directory.
+
+The runtime and install root are siblings inside the run directory. Child environments use an OS allowlist, a `PATH` limited to validated tool directories, disposable home and temp paths, a run ID, a pinned install root and `HER_TEST_BLOCK_PUBLIC_HOSTS=1`. Dependencies use loopback port 1 for refusal only. The helper reserves and releases a nonzero loopback port, launches the hidden console and retries a lost reservation.
 
 ## Doctor
 
-Run this read-only check before driving or whenever behavior looks unexpected:
-
 ```sh
-node .agents/skills/verify-her/scripts/verify-her.mjs doctor \
-  --state <disposable-run-dir>/state.json
+node .agents/skills/verify-her/scripts/verify-her.mjs doctor --state "$RUN/state.json"
 ```
 
-Checks recorded PID liveness, disposable runtime root presence, `GET /api/health` matching `pid` and `port`, and authenticated `GET /api/status` returning HTTP `200`. Exits `0` only when all checks pass.
+Require exit zero. Check the manifest, marker, executable hash, process creation stamp, health PID and port, authenticated status, migrated settings, owner, dependencies and fixture run ID. Inspect `doctor.json` on failure. Never point this helper at an existing installation.
 
 ## Drive
 
-Read [features/README.md](./features/README.md) first, then drive a mapped feature through real HTTP routes and `her-cli` commands:
+Choose a scripted row in the [feature index](./features/README.md). Run sequentially. Each drive checks readiness before and after. Authentication, recovery, backup and isolation use additional owned consoles with separate cleanup receipts.
 
 ```sh
-node .agents/skills/verify-her/scripts/verify-her.mjs drive \
-  --state <disposable-run-dir>/state.json \
-  --feature console-status-and-mode
+node .agents/skills/verify-her/scripts/verify-her.mjs drive --state "$RUN/state.json" --feature console-status-and-mode
 ```
 
-Mapped features:
-- `console-status-and-mode` ([features/console-status-and-mode.md](./features/console-status-and-mode.md))
-- `conversation-admission` ([features/conversation-admission.md](./features/conversation-admission.md))
-- `turn-recovery-and-pause` ([features/turn-recovery-and-pause.md](./features/turn-recovery-and-pause.md))
-- `backup-and-settings` ([features/backup-and-settings.md](./features/backup-and-settings.md))
+For manual recipes, use the same selected runtime and sanitized child environment. The following example in a Node ESM session from the repository root shows the client convention. Inspect selected non-sensitive fields only.
 
-Two instances can run side by side as long as each uses a unique `--run-dir`, `--evidence-dir`, and `--state` file; never share a runtime root between concurrent runs.
+```js
+const { loadState, doctor, api, cli } = await import('./.agents/skills/verify-her/scripts/runtime.mjs')
+const s = loadState(process.env.RUN + '/state.json')
+await doctor(s)
+console.log((await api(s, '/api/status')).mode)
+console.log(JSON.parse(cli(s, ['tasks', 'list', '--runtime-root', s.runtimeRoot])).tasks.map(t => t.id))
+```
+
+Pass a JSON body as the third argument for POST. For slang edits or deletion set `method` in the fourth argument to PATCH or DELETE. Machine calls use `x-console-token`. Browser writes require the canonical origin and JSON. Never supply the same root selector in both environment and arguments. For manual service starts include `--runtime-root R --console-port P` and exactly one startup mode.
 
 ## Evidence
 
-Each `drive` writes `<evidence-dir>/<feature>/proof.json`, and `launch` captures `<evidence-dir>/console.stderr.log`.
+Keep `manifest.json`, `doctor.json` and `cleanup.json` in the evidence directory. Each scripted feature writes `proof.json`, `actions.jsonl`, `before.json`, `after.json` and `side-effects.json` in its own subdirectory. Repeating a drive replaces that feature's latest proof. Use a fresh run for independent retention.
 
-Proof standards:
-- Drive real HTTP routes (`x-console-token`) and real `her-cli` subcommands, never test-only endpoints or direct internal state setters.
-- Capture both before and after states plus an independent second view (`data/mode.json`, `config/config.json`, or CLI JSON output).
-- Verify side effects are strictly inside `--run-dir` and no external hosts are contacted (`HER_TEST_BLOCK_PUBLIC_HOSTS=1`, stubbed `dependencies.json`).
+Review commit, executable SHA-256, platform, profile, action, expectation, observation, independent effects and stand-in limits. Only `pass` establishes the stated checks. Record failed assertions as `fail`, missing prerequisites as `blocked` and untouched manual cases as `not-run`. Keep raw credentials, cookies, archives, database copies and process output out of evidence. Treat the disposable state file as private.
 
 ## Cleanup
 
-Stop only the PID recorded in `--state` and delete only `--run-dir`. Proof artifacts in `--evidence-dir` survive teardown:
-
 ```sh
-node .agents/skills/verify-her/scripts/verify-her.mjs cleanup \
-  --state <disposable-run-dir>/state.json
+node .agents/skills/verify-her/scripts/verify-her.mjs cleanup --state "$RUN/state.json"
 ```
 
-Never kill processes by name or pattern. Always run `cleanup` even after a failed drive.
+Always clean up after a drive failure. The helper compares ownership records and matches PID with creation time before termination. It checks port release, removes only the owned run tree and verifies retained evidence. Cleanup refuses foreign ownership markers and nested `proof.json` files. If a drive was interrupted with a peer still present, verify its ownership and clean it up first using its own `peer/state.json`. Investigate mismatches without terminating unrelated processes or deleting evidence.
 
 ## Helpers
 
-- [scripts/verify-her.mjs](./scripts/verify-her.mjs): zero-dependency Node ESM helper implementing `launch`, `doctor`, `drive`, and `cleanup`.
+- [verify-her.mjs](./scripts/verify-her.mjs) dispatches launch, doctor, drive, reconcile and cleanup.
+- [runtime.mjs](./scripts/runtime.mjs) owns fixture creation, process identity, HTTP and CLI access and teardown.
+- [reconcile-inventory.mjs](./scripts/reconcile-inventory.mjs) compares Rust dispatch, policy, tasks and registry files with the feature guides. Run `node .agents/skills/verify-her/scripts/reconcile-inventory.mjs` or use the helper's `reconcile` command. Resolve every unmapped literal before accepting the index.
 
 ## Stand-in Gaps
 
-- This helper exercises the headless console HTTP API and `her-cli` against a disposable Linux/Windows runtime root. It does **not** prove Windows WebView2 desktop window creation, tray behavior (`docs/release-smoke.md`), elevated protected-settings ACLs, or real QQ/model/TTS transport.
+Static coverage does not prove execution. The loopback fixture does not establish general network confinement, live QQ, DSH, model or voice delivery, desktop sign-in, native scheduling, elevated ACLs or installed update behavior. Use offline companion fixtures for these checks. The recovery drive verifies ledger decisions only. The confirmed restore CLI alone receives fixed `HER_TEST_RESTORE_CONTROL=stdio` and `HER_TEST_RESTORE_HEALTH=pass`. The drive uses real archive and file transactions with parity process and health controls, followed by a separately owned console restart. Normal supervisor convergence and rollback require their own proof.
